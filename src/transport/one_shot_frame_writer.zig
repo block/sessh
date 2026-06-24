@@ -44,7 +44,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
     );
     errdefer context.task.deinit();
     context.task.setSourceReadiness(.any);
-    try context.task.requireSink(context.sink);
+    try context.task.requireSinkDrain(context.sink);
     try context.task.schedule(options.daemon_dispatcher);
 }
 
@@ -77,17 +77,14 @@ const OneShotFrameWriter = struct {
         _ = d;
         _ = task;
         // Keep ownership of the fd until the encoded frame is completely
-        // flushed. Sink write errors are surfaced by the dispatcher; this
-        // callback only observes successful drain and then closes the setup fd.
-        if (self.sink.takeWriteError()) |_| {
-            self.close();
-            return .done;
+        // flushed or the sink can no longer make progress.
+        switch (self.sink.finalWriteStatus()) {
+            .pending => return .pending,
+            .drained, .failed => {
+                self.close();
+                return .done;
+            },
         }
-        if (self.sink.hasPendingWrite()) {
-            return .pending;
-        }
-        self.close();
-        return .done;
     }
 };
 

@@ -71,12 +71,14 @@ pub fn findOrCreate(
     request: pb.ClientDaemonItem.SshTransportAcquire,
 ) !Acquire {
     const key = try pooled_ssh_identity.key(allocator, target, request);
-    errdefer allocator.free(key);
+    var key_owned = true;
+    errdefer if (key_owned) allocator.free(key);
 
     for (transports.items) |transport| {
         if (transport.state == .closed or transport.state == .closing) continue;
         if (!std.mem.eql(u8, transport.key, key)) continue;
         allocator.free(key);
+        key_owned = false;
         daemon_log.infof(
             allocator,
             "pooled ssh transport reusing host={s} pool={s} remote_namespace={s}",
@@ -87,15 +89,31 @@ pub fn findOrCreate(
 
     const transport = try allocator.create(Transport);
     errdefer allocator.destroy(transport);
+    var display_host: ?[]u8 = try allocator.dupe(u8, target.host);
+    errdefer if (display_host) |value| allocator.free(value);
+    var resolved_user: ?[]u8 = try allocator.dupe(u8, target.resolved_user);
+    errdefer if (resolved_user) |value| allocator.free(value);
+    var resolved_host: ?[]u8 = try allocator.dupe(u8, target.resolved_host);
+    errdefer if (resolved_host) |value| allocator.free(value);
+    var resolved_port: ?[]u8 = try allocator.dupe(u8, target.resolved_port);
+    errdefer if (resolved_port) |value| allocator.free(value);
+    var ssh_options: ?[]const []const u8 = try string_list.cloneOwned(allocator, target.options);
+    errdefer if (ssh_options) |value| string_list.freeOwned(allocator, value);
     transport.* = .{
         .allocator = allocator,
         .key = key,
-        .display_host = try allocator.dupe(u8, target.host),
-        .resolved_user = try allocator.dupe(u8, target.resolved_user),
-        .resolved_host = try allocator.dupe(u8, target.resolved_host),
-        .resolved_port = try allocator.dupe(u8, target.resolved_port),
-        .ssh_options = try string_list.cloneOwned(allocator, target.options),
+        .display_host = display_host.?,
+        .resolved_user = resolved_user.?,
+        .resolved_host = resolved_host.?,
+        .resolved_port = resolved_port.?,
+        .ssh_options = ssh_options.?,
     };
+    key_owned = false;
+    display_host = null;
+    resolved_user = null;
+    resolved_host = null;
+    resolved_port = null;
+    ssh_options = null;
     errdefer transport.deinit();
     try transports.append(allocator, transport);
     active_transports += 1;

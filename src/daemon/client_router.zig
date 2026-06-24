@@ -21,6 +21,7 @@ const transport_ssh = @import("../transport/ssh.zig");
 
 const hpb = protocol.hpb;
 const pb = protocol.pb;
+const proxy_fd_pass_only_fd_message = "passed file descriptor is only valid for proxy fd-pass open";
 
 pub const RegisterAcceptedClientOptions = struct {
     allocator: std.mem.Allocator,
@@ -127,7 +128,11 @@ const ClientContext = struct {
         self.task.clearSources();
         self.task.clearSinks();
         if (!self.close_after_write) try self.task.requireSource(self.source);
-        try self.task.requireSink(self.sink);
+        if (self.close_after_write) {
+            try self.task.requireSinkDrain(self.sink);
+        } else {
+            try self.task.requireSinkCapacity(self.sink);
+        }
     }
 };
 
@@ -152,9 +157,16 @@ fn readDaemonClientInner(
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !dispatch_io.DispatchTaskStatus {
     if (context.close_after_write) {
-        closeDaemonClient(context, daemon_dispatcher);
-        return .done;
+        switch (context.sink.finalWriteStatus()) {
+            .pending => return .pending,
+            .drained => {
+                closeDaemonClient(context, daemon_dispatcher);
+                return .done;
+            },
+            .failed => |err| return err,
+        }
     }
+    if (context.sink.takeWriteError()) |err| return err;
 
     while (true) {
         switch (try context.source.readFrame()) {
@@ -300,6 +312,10 @@ fn dispatcherConsumesInitialRequest(
 ) !bool {
     switch (frame.message_type) {
         .client_remote => {
+            if (frame.fd != null) {
+                _ = try (DaemonClientFrame{ .frame = frame }).rejectPassedFd(context, proxy_fd_pass_only_fd_message);
+                return true;
+            }
             var item = try protocol.decodeClientRemoteTerminalEmulatorItem(context.allocator, frame.payload);
             defer item.deinit(context.allocator);
             const item_payload = item.payload orelse {
@@ -315,11 +331,22 @@ fn dispatcherConsumesInitialRequest(
             var item = try protocol.decodePayload(pb.ClientDaemonItem, context.allocator, frame.payload);
             defer item.deinit(context.allocator);
             const item_payload = item.payload orelse {
-                try queueProtocolError(context, "empty client daemon item");
+                if (frame.fd != null) {
+                    _ = try (DaemonClientFrame{ .frame = frame }).rejectPassedFd(context, proxy_fd_pass_only_fd_message);
+                } else {
+                    try queueProtocolError(context, "empty client daemon item");
+                }
                 return true;
             };
             switch (item_payload) {
-                else => return false,
+                .proxy_fd_pass_open => return false,
+                else => {
+                    if (frame.fd != null) {
+                        _ = try (DaemonClientFrame{ .frame = frame }).rejectPassedFd(context, proxy_fd_pass_only_fd_message);
+                        return true;
+                    }
+                    return false;
+                },
             }
         },
         else => return false,
@@ -344,7 +371,7 @@ fn transferInitialRequestToDispatcherOwner(
 ) !TransferInitialRequestResult {
     const frame = event.frame;
     if (frame.message_type == .client_remote) {
-        if (try event.rejectPassedFd(context, "passed file descriptor is only valid for proxy fd-pass open")) return .close;
+        if (try event.rejectPassedFd(context, proxy_fd_pass_only_fd_message)) return .close;
         var item = try protocol.decodeClientRemoteTerminalEmulatorItem(context.allocator, frame.payload);
         defer item.deinit(context.allocator);
         const item_payload = item.payload orelse return .not_transferred;
@@ -394,7 +421,7 @@ fn transferInitialRequestToDispatcherOwner(
     }
 
     if (frame.message_type == .daemon_tunnel) {
-        if (try event.rejectPassedFd(context, "passed file descriptor is only valid for proxy fd-pass open")) return .close;
+        if (try event.rejectPassedFd(context, proxy_fd_pass_only_fd_message)) return .close;
         if (try handleTransportControlFrameQueued(context, frame.message_type, frame.payload)) return .consumed;
         if (try handleDaemonTunnelControlFrame(context, daemon_dispatcher, frame.*)) return .consumed;
         var initial_frames = [_]protocol.OwnedFrame{frame.*};
@@ -416,7 +443,7 @@ fn transferInitialRequestToDispatcherOwner(
     const item_payload = item.payload orelse return .not_transferred;
     switch (item_payload) {
         .ssh_transport_acquire => |request| {
-            if (try event.rejectPassedFd(context, "passed file descriptor is only valid for proxy fd-pass open")) return .close;
+            if (try event.rejectPassedFd(context, proxy_fd_pass_only_fd_message)) return .close;
             daemon_log.infof(context.allocator, "ssh transport requested", .{});
             context.releaseDispatchHandles();
             try transport_ssh.registerPooledSshTransportFromDaemon(.{
@@ -430,7 +457,7 @@ fn transferInitialRequestToDispatcherOwner(
             return .transferred;
         },
         .proxy_diagnostics_open => |request| {
-            if (try event.rejectPassedFd(context, "passed file descriptor is only valid for proxy fd-pass open")) return .close;
+            if (try event.rejectPassedFd(context, proxy_fd_pass_only_fd_message)) return .close;
             daemon_log.infof(context.allocator, "proxy diagnostics requested guid={s}", .{request.proxy_guid});
             context.releaseDispatchHandles();
             try proxy_diagnostics_router.registerOpenFromDaemon(.{
@@ -641,4 +668,64 @@ fn queueProtocolError(context: *ClientContext, message: []const u8) !void {
         .code = "PROTOCOL_ERROR",
         .message = message,
     });
+}
+
+test "initial terminal frame with passed fd is rejected before quiet consumption" {
+    const protocol_test_helpers = @import("../protocol/test_helpers.zig");
+    const allocator = std.testing.allocator;
+
+    var d = try dispatcher.Dispatcher.init(allocator);
+    defer d.deinit();
+
+    const output = try std.posix.pipe();
+    defer {
+        _ = c.close(output[0]);
+        _ = c.close(output[1]);
+    }
+    const passed = try std.posix.pipe();
+    var passed_read = core_fds.OwnedFd.init(passed[0]);
+    defer passed_read.deinit();
+    defer _ = c.close(passed[1]);
+
+    const payload = try protocol.encodeClientRemotePayload(allocator, .{
+        .terminal_emulator = .{ .payload = .{ .resize = .{
+            .terminal_rows = 24,
+            .terminal_cols = 80,
+        } } },
+    });
+    var frame = protocol.OwnedFrame{
+        .message_type = .client_remote,
+        .payload = payload,
+        .fd = passed_read.take(),
+    };
+    defer frame.deinit(allocator);
+
+    var active_local_clients: usize = 0;
+    var context = ClientContext{
+        .allocator = allocator,
+        .blocking = core_blocking.fromTest(),
+        .terminal_remote_exe = "",
+        .proxy_remote_exe = "",
+        .identity = .{ .pid = 0, .start_time = "", .socket_path = "" },
+        .active_local_clients = &active_local_clients,
+        .fd = output[1],
+        .sink = try d.frameSink(.{ .allocator = allocator, .fd = output[1] }),
+        .stage = .waiting_request,
+    };
+    defer context.sink.deinit();
+
+    const action = try handleDaemonClientFrame(&context, &d, .{ .frame = &frame });
+    try std.testing.expectEqual(DaemonClientFrameAction.consumed, action);
+    try std.testing.expect(context.close_after_write);
+    try std.testing.expect(frame.fd == null);
+    try std.testing.expect(c.fcntl(passed[0], c.F.GETFD, @as(c_int, 0)) < 0);
+
+    try std.testing.expectEqual(dispatch_io.SinkWriteStatus.drained, try context.sink.frame().writeReady());
+    var error_frame = try protocol_test_helpers.readFrameForTest(allocator, output[0]);
+    defer error_frame.deinit(allocator);
+    try std.testing.expectEqual(protocol.MessageType.error_message, error_frame.message_type);
+    var message = try protocol.decodePayload(hpb.Error, allocator, error_frame.payload);
+    defer message.deinit(allocator);
+    try std.testing.expectEqualStrings("PROTOCOL_ERROR", message.code);
+    try std.testing.expectEqualStrings(proxy_fd_pass_only_fd_message, message.message);
 }

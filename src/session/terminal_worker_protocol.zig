@@ -47,7 +47,10 @@ pub fn decodePendingClientFrame(
         .client_remote => {
             var item = try protocol.decodeClientRemoteTerminalEmulatorItem(allocator, frame.payload);
             errdefer item.deinit(allocator);
-            if (item.payload == null) return .unexpected_empty_terminal_item;
+            if (item.payload == null) {
+                item.deinit(allocator);
+                return .unexpected_empty_terminal_item;
+            }
             return .{ .terminal_item = item };
         },
         else => return .unexpected_first_action,
@@ -98,6 +101,20 @@ test "pending client protocol rejects non terminal first action" {
     var decoded = try decodePendingClientFrame(allocator, &frame);
     defer decoded.deinit(allocator);
     try std.testing.expectEqual(PendingClientFrame.unexpected_first_action, decoded);
+}
+
+test "pending client protocol rejects and releases empty terminal item" {
+    const allocator = std.testing.allocator;
+    const item_payload = try protocol.encodeTerminalEmulatorItemPayload(allocator, .{});
+    defer allocator.free(item_payload);
+
+    var frame = protocol.OwnedFrame{
+        .message_type = .client_remote,
+        .payload = item_payload,
+    };
+    var decoded = try decodePendingClientFrame(allocator, &frame);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(PendingClientFrame.unexpected_empty_terminal_item, decoded);
 }
 
 test "pending client protocol decodes transport control without writing" {

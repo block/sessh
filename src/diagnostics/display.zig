@@ -162,7 +162,7 @@ pub fn formatDelay(delay_ms: u64, buf: []u8) ![]const u8 {
 }
 
 pub fn formatSwitchDelay(delay_ms: u64, buf: []u8) ![]const u8 {
-    const seconds = @max(@divTrunc(delay_ms + 999, 1000), 1);
+    const seconds = @max(@divTrunc(delay_ms, 1000) + @intFromBool(delay_ms % 1000 != 0), 1);
     return std.fmt.bufPrint(buf, "{}sec", .{seconds});
 }
 
@@ -186,6 +186,9 @@ test "formatDelay uses compact reconnect labels" {
     try std.testing.expectEqualStrings("1min", try formatDelay(60_000, &buf));
     try std.testing.expectEqualStrings("10min", try formatDelay(600_000, &buf));
     try std.testing.expectEqualStrings("60sec", try formatSwitchDelay(60_000, &buf));
+
+    var large_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("18446744073709552sec", try formatSwitchDelay(std.math.maxInt(u64), &large_buf));
 }
 
 test "title state restores remote fallback title when no app title is present" {

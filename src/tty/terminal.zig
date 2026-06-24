@@ -211,7 +211,7 @@ pub const EscapeFilter = struct {
         // hatch for sending a literal tilde. Preserve that contract so sessh
         // controls feel like OpenSSH controls rather than global hotkeys.
         var written: usize = 0;
-        for (input, 0..) |byte, index| {
+        for (input) |byte| {
             if (self.pending_tilde) {
                 self.pending_tilde = false;
                 if (byte == '.') return .{ .bytes = out[0..written], .end = .disconnect };
@@ -228,7 +228,7 @@ pub const EscapeFilter = struct {
                 self.at_line_start = false;
             }
 
-            if ((self.at_line_start or index == 0) and byte == '~') {
+            if (self.at_line_start and byte == '~') {
                 self.pending_tilde = true;
                 continue;
             }
@@ -282,8 +282,15 @@ test "EscapeFilter handles ssh line-start escapes" {
 
     filter = .{ .at_line_start = false };
     result = filter.filter("~.\n", &out);
-    try std.testing.expectEqualStrings("", result.bytes);
-    try std.testing.expectEqual(FilterEnd.disconnect, result.end.?);
+    try std.testing.expectEqualStrings("~.\n", result.bytes);
+    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
+
+    filter = .{};
+    result = filter.filter("echo ", &out);
+    try std.testing.expectEqualStrings("echo ", result.bytes);
+    result = filter.filter("~.\n", &out);
+    try std.testing.expectEqualStrings("~.\n", result.bytes);
+    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
 }
 
 /// Restores local tty mode even when the remote PTY leaves itself in raw/no-echo

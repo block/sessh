@@ -78,13 +78,21 @@ const RemoteStreamView = struct {
 
     fn requireIo(self: RemoteStreamView, task: *dispatcher.DispatchTask) !void {
         if (self.endpoint.source.isInitialized()) try task.requireSource(self.endpoint.source);
-        if (self.endpoint.sink.isInitialized()) try task.requireSink(self.endpoint.sink);
+        if (self.endpoint.sink.isInitialized()) {
+            try task.requireSinkCapacity(self.endpoint.sink);
+            if (self.endpoint.sink.hasPendingWrite()) try task.requireSinkDrain(self.endpoint.sink);
+        }
     }
 
     fn readySource(self: RemoteStreamView) ?dispatcher.Source {
         if (!self.endpoint.source.isInitialized()) return null;
         if (!self.endpoint.source.hasReadyUnit()) return null;
         return self.endpoint.source;
+    }
+
+    fn takeSinkWriteError(self: RemoteStreamView) ?anyerror {
+        if (!self.endpoint.sink.isInitialized()) return null;
+        return self.endpoint.sink.takeWriteError();
     }
 
     fn noteCleanupRecorded(self: RemoteStreamView) void {
@@ -143,6 +151,15 @@ const MuxRemoteStreams = struct {
             const source = view.readySource() orelse continue;
             self.next_ready_cursor = (ordinal + 1) % total;
             return .{ .stream = view.ref, .source = source };
+        }
+        return null;
+    }
+
+    fn takeSinkWriteError(self: *MuxRemoteStreams) ?anyerror {
+        var ordinal: usize = 0;
+        while (ordinal < self.streamCount()) : (ordinal += 1) {
+            const view = self.viewAtOrdinal(ordinal);
+            if (view.takeSinkWriteError()) |err| return err;
         }
         return null;
     }
@@ -301,6 +318,10 @@ fn runMuxConnectionTask(
     // frames/events from worker processes. Both directions can enqueue writes
     // to `mux_sink`; requiring that Sink on the task lets Dispatcher apply
     // backpressure before scheduling more reads.
+    if (connection.mux_sink.takeWriteError() != null or connection.remote_streams.takeSinkWriteError() != null) {
+        connection.deinit(daemon_dispatcher);
+        return .done;
+    }
     switch (readMuxConnectionInner(connection, daemon_dispatcher) catch |err| {
         daemon_log.infof(connection.allocator, "daemon mux connection failed error={t}", .{err});
         connection.deinit(daemon_dispatcher);
@@ -358,7 +379,8 @@ fn refreshMuxConnectionTask(connection: *MuxConnection, daemon_dispatcher: *disp
     connection.task.clearSources();
     connection.task.clearSinks();
     try connection.task.requireSource(connection.mux_source);
-    try connection.task.requireSink(connection.mux_sink);
+    try connection.task.requireSinkCapacity(connection.mux_sink);
+    if (connection.mux_sink.hasPendingWrite()) try connection.task.requireSinkDrain(connection.mux_sink);
     try connection.remote_streams.requireSources(&connection.task);
     try connection.task.schedule(daemon_dispatcher);
 }
@@ -372,11 +394,15 @@ fn handleMuxConnectionFrame(
     daemon_dispatcher: *dispatcher.Dispatcher,
     frame: protocol.OwnedFrame,
 ) !void {
-    defer refreshMuxConnectionTask(connection, daemon_dispatcher) catch |err| {
-        daemon_log.infof(connection.allocator, "daemon mux watch update failed error={t}", .{err});
-        connection.deinit(daemon_dispatcher);
-    };
+    try handleMuxConnectionFrameInner(connection, daemon_dispatcher, frame);
+    try refreshMuxConnectionTask(connection, daemon_dispatcher);
+}
 
+fn handleMuxConnectionFrameInner(
+    connection: *MuxConnection,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    frame: protocol.OwnedFrame,
+) !void {
     if (try handleMuxTransportControlFrame(connection, frame.message_type, frame.payload)) return;
     if (frame.message_type != .daemon_tunnel) return error.UnexpectedDaemonMuxFrame;
 

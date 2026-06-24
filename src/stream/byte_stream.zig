@@ -83,14 +83,18 @@ pub const StreamState = struct {
     }
 
     pub fn resumeOutbound(self: *StreamState, offset: u64) !void {
-        self.outbound.peer_recv = offset;
+        if (offset < self.outbound.outbound_base) return error.StreamAckOutOfRange;
+        if (offset > self.outbound.outboundNext()) return error.StreamAckOutOfRange;
         try self.dropOutboundThrough(offset);
+        self.outbound.peer_recv = offset;
         self.outbound.outbound_sent_next = offset;
     }
 
     pub fn ackOutbound(self: *StreamState, offset: u64) !void {
-        self.outbound.peer_recv = offset;
+        if (offset < self.outbound.outbound_base) return;
+        if (offset > self.outbound.outboundNext()) return error.StreamAckOutOfRange;
         try self.dropOutboundThrough(offset);
+        if (self.outbound.peer_recv < offset) self.outbound.peer_recv = offset;
         if (self.outbound.outbound_sent_next < offset) self.outbound.outbound_sent_next = offset;
         if (self.outbound.outbound_eof_sent and offset == self.outbound.outboundNext()) {
             self.outbound.outbound_eof_acked = true;
@@ -123,6 +127,7 @@ pub const StreamState = struct {
             new_offset = queued_next;
         }
 
+        if (self.inbound.inbound_eof or self.inbound_eof_pending) return error.StreamDataAfterEof;
         if (new_offset != queued_next) return error.StreamOffsetGap;
         try self.inbound_pending.appendSlice(self.allocator, new_data);
         return new_data.len;
@@ -215,6 +220,44 @@ test "byte stream rejects ACK beyond buffered outbound data" {
     try std.testing.expectError(error.StreamAckOutOfRange, state.ackOutbound(4));
 }
 
+test "byte stream ignores stale ACKs without moving the peer cursor backwards" {
+    var state = StreamState.init(.{
+        .allocator = std.testing.allocator,
+        .guid = "p-test",
+        .proxy_host = "host",
+        .proxy_port = 22,
+    });
+    defer state.deinit();
+
+    try state.appendOutbound("abcdef");
+    state.outbound.outbound_sent_next = 6;
+    try state.ackOutbound(4);
+    try state.ackOutbound(2);
+
+    try std.testing.expectEqual(@as(u64, 4), state.outbound.outbound_base);
+    try std.testing.expectEqual(@as(u64, 4), state.outbound.peer_recv);
+    try std.testing.expectEqual(@as(u64, 6), state.outbound.outbound_sent_next);
+    try std.testing.expectEqualStrings("ef", state.outbound.outbound.items);
+}
+
+test "byte stream rejects replacement resume before retained outbound data" {
+    var state = StreamState.init(.{
+        .allocator = std.testing.allocator,
+        .guid = "p-test",
+        .proxy_host = "host",
+        .proxy_port = 22,
+    });
+    defer state.deinit();
+
+    try state.appendOutbound("abcdef");
+    try state.ackOutbound(4);
+
+    try std.testing.expectError(error.StreamAckOutOfRange, state.resumeOutbound(2));
+    try std.testing.expectEqual(@as(u64, 4), state.outbound.outbound_base);
+    try std.testing.expectEqual(@as(u64, 4), state.outbound.peer_recv);
+    try std.testing.expectEqualStrings("ef", state.outbound.outbound.items);
+}
+
 test "byte stream queues duplicate inbound data without moving backwards" {
     var state = StreamState.init(.{
         .allocator = std.testing.allocator,
@@ -303,6 +346,26 @@ test "byte stream marks inbound eof only at current offset" {
     try state.noteInboundDelivered(3);
     try state.markInboundEof(3);
     try std.testing.expect(state.inbound.inbound_eof);
+}
+
+test "byte stream ignores duplicate inbound data after eof and rejects new data" {
+    var state = StreamState.init(.{
+        .allocator = std.testing.allocator,
+        .guid = "p-test",
+        .proxy_host = "host",
+        .proxy_port = 22,
+    });
+    defer state.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), try state.queueInboundData(0, "abc"));
+    try state.markInboundEof(3);
+    try std.testing.expectEqual(@as(usize, 0), try state.queueInboundData(0, "abc"));
+    try std.testing.expectError(error.StreamDataAfterEof, state.queueInboundData(3, "d"));
+
+    try state.noteInboundDelivered(3);
+    try std.testing.expect(state.inbound.inbound_eof);
+    try std.testing.expectEqual(@as(usize, 0), try state.queueInboundData(0, "abc"));
+    try std.testing.expectError(error.StreamDataAfterEof, state.queueInboundData(3, "d"));
 }
 
 test "byte stream cleanup releases outbound buffer" {

@@ -55,14 +55,14 @@ pub fn registerOpenFromDaemon(options: RegisterOpenFromDaemonOptions) !void {
     errdefer allocator.destroy(context);
     const guid = try guid_ref.canonicalProxyGuid(allocator, options.open.proxy_guid);
     errdefer allocator.free(guid);
-    try registerVisible(allocator, guid, context);
-    errdefer unregisterVisible(fd);
     try core_fds.setNonBlocking(fd);
     context.* = .{
         .allocator = allocator,
         .fd = fd,
         .guid = guid,
     };
+    try registerVisible(allocator, guid, context);
+    errdefer unregisterVisible(fd);
     context.source = try options.daemon_dispatcher.frameSource(fd);
     errdefer context.source.deinit();
     context.sink = try options.daemon_dispatcher.frameSink(.{ .allocator = allocator, .fd = fd });
@@ -73,8 +73,9 @@ pub fn registerOpenFromDaemon(options: RegisterOpenFromDaemonOptions) !void {
         context,
         readVisibleConnection,
     );
+    errdefer context.task.deinit();
     try context.task.requireSource(context.source);
-    try context.task.requireSink(context.sink);
+    try context.task.requireSinkCapacity(context.sink);
     try context.task.schedule(options.daemon_dispatcher);
 }
 
@@ -122,6 +123,10 @@ fn readVisibleConnectionInner(
     // Diagnostics clients are optional side channels for visible proxy UI. They
     // receive connection events from the daemon but must never be allowed to
     // block the daemon's pooled SSH transport or proxy streams.
+    if (connection.sink.takeWriteError() != null) {
+        connection.deinit(daemon_dispatcher);
+        return;
+    }
     while (true) {
         switch (try connection.source.readFrame()) {
             .blocked => return,
@@ -292,6 +297,10 @@ test "routes diagnostics and retry by proxy guid" {
 
     var visible: [2]c.fd_t = undefined;
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &visible) != 0) return error.SocketPairFailed;
+    var visible_daemon_fd_open = true;
+    defer {
+        if (visible_daemon_fd_open) _ = c.close(visible[0]);
+    }
     defer _ = c.close(visible[1]);
 
     var stream: [2]c.fd_t = undefined;
@@ -300,23 +309,20 @@ test "routes diagnostics and retry by proxy guid" {
     defer _ = c.close(stream[1]);
 
     defer {
-        unregisterVisible(visible[0]);
+        if (visibleConnection(guid)) |visible_context| visible_context.deinit(&d);
         unregisterStream(stream[0]);
         registrations.deinit(allocator);
         registrations = .empty;
     }
 
-    const visible_context = try allocator.create(VisibleConnection);
-    const visible_guid = try allocator.dupe(u8, guid);
-    visible_context.* = .{
+    try registerOpenFromDaemon(.{
         .allocator = allocator,
+        .daemon_dispatcher = &d,
         .fd = visible[0],
-        .guid = visible_guid,
-        .frame_source = dispatch_io.FrameSource.init(allocator, visible[0]),
-        .writer = dispatch_io.FrameSink.init(.{ .allocator = allocator, .fd = -1 }),
-    };
-    defer visible_context.deinit(null);
-    try registerVisible(allocator, guid, visible_context);
+        .open = .{ .proxy_guid = guid },
+    });
+    visible_daemon_fd_open = false;
+    const visible_context = visibleConnection(guid) orelse return error.MissingProxyDiagnosticsPayload;
 
     var stream_sink = TestSink{
         .fd = stream[0],
@@ -346,7 +352,7 @@ test "routes diagnostics and retry by proxy guid" {
             .payload = stderr_payload,
         },
     });
-    _ = try visible_context.writer.writeReadyTo(visible[0]);
+    _ = try visible_context.sink.frame().writeReadyTo(visible[0]);
 
     var visible_frame = try protocol_test_helpers.readFrameForTest(allocator, visible[1]);
     defer visible_frame.deinit(allocator);

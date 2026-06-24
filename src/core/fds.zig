@@ -46,6 +46,12 @@ fn fdIsExcepted(fd: c.fd_t, except_fds: []const c.fd_t) bool {
     return false;
 }
 
+/// Permanently marks the open file description non-blocking.
+///
+/// `F_SETFL` changes the open file description shared by duplicated fds and
+/// child processes. Use this only when this code owns the fd's mode for its
+/// lifetime. For borrowed descriptors, prefer `StatusFlagsGuard`; dispatcher
+/// byte/frame sources and sinks already use temporary non-blocking IO.
 pub fn setNonBlocking(fd: c.fd_t) !void {
     const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
     if (flags < 0) return error.FcntlFailed;

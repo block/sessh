@@ -163,7 +163,7 @@ const SesshOptionParser = struct {
         } else if (std.mem.eql(u8, arg, "--diagnostics-file")) {
             self.common.diagnostics_file = try self.requiredNonEmptyValue(error.MissingDiagnosticsFile);
         } else if (std.mem.eql(u8, arg, "--capture-tty-transcript")) {
-            self.common.capture_tty_transcript = try self.requiredValue(error.MissingTtyTranscriptPath);
+            self.common.capture_tty_transcript = try self.requiredNonEmptyValue(error.MissingTtyTranscriptPath);
         } else {
             return error.MissingHost;
         }
@@ -354,6 +354,10 @@ test "parse rejects missing public sessh option values before host" {
         },
         .{
             .args = &.{ "sessh", "--capture-tty-transcript", "--log-level", "debug", "example.com" },
+            .expected_error = error.MissingTtyTranscriptPath,
+        },
+        .{
+            .args = &.{ "sessh", "--capture-tty-transcript", "", "example.com" },
             .expected_error = error.MissingTtyTranscriptPath,
         },
     };

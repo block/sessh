@@ -12,18 +12,18 @@ pub const StreamLiveness = struct {
     pub fn init(now_ms: u64) StreamLiveness {
         return .{
             .last_incoming_ms = now_ms,
-            .next_ping_ms = now_ms + default_ping_interval_ms,
+            .next_ping_ms = now_ms +| default_ping_interval_ms,
         };
     }
 
     pub fn noteIncoming(self: *StreamLiveness, now_ms: u64) void {
         self.last_incoming_ms = now_ms;
-        self.next_ping_ms = now_ms + self.ping_interval_ms;
+        self.next_ping_ms = now_ms +| self.ping_interval_ms;
     }
 
     pub fn pollTimeoutMs(self: *const StreamLiveness, now_ms: u64, requested_timeout_ms: i32) i32 {
         var deadline_ms = self.next_ping_ms;
-        const unresponsive_deadline_ms = self.last_incoming_ms + self.unresponsive_after_ms;
+        const unresponsive_deadline_ms = self.last_incoming_ms +| self.unresponsive_after_ms;
         if (unresponsive_deadline_ms < deadline_ms) deadline_ms = unresponsive_deadline_ms;
         const liveness_timeout_ms: i32 = if (deadline_ms <= now_ms)
             if (requested_timeout_ms >= 0 and self.timedOut(now_ms)) requested_timeout_ms else 0
@@ -42,7 +42,7 @@ pub const StreamLiveness = struct {
     }
 
     pub fn notePingSent(self: *StreamLiveness, now_ms: u64) void {
-        self.next_ping_ms = now_ms + self.ping_interval_ms;
+        self.next_ping_ms = now_ms +| self.ping_interval_ms;
     }
 };
 
@@ -62,4 +62,18 @@ test "stream liveness schedules probes before declaring unresponsive" {
     liveness.noteIncoming(11_000);
     try std.testing.expect(!liveness.timedOut(11_000));
     try std.testing.expectEqual(@as(i32, 1_000), liveness.pollTimeoutMs(11_000, -1));
+}
+
+test "stream liveness saturates deadlines near integer limit" {
+    const near_max = std.math.maxInt(u64) - 10;
+    var liveness = StreamLiveness.init(near_max);
+    try std.testing.expectEqual(std.math.maxInt(u64), liveness.next_ping_ms);
+    try std.testing.expectEqual(@as(i32, 10), liveness.pollTimeoutMs(near_max, -1));
+
+    liveness.notePingSent(std.math.maxInt(u64) - 5);
+    try std.testing.expectEqual(std.math.maxInt(u64), liveness.next_ping_ms);
+
+    liveness.noteIncoming(std.math.maxInt(u64) - 2);
+    try std.testing.expectEqual(std.math.maxInt(u64), liveness.next_ping_ms);
+    try std.testing.expect(!liveness.timedOut(std.math.maxInt(u64)));
 }

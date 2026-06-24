@@ -219,8 +219,8 @@ fn registerOneShotTerminalDebugControl(options: OneShotTerminalDebugControlRegis
     );
     control.task.setSourceReadiness(.any);
     try control.task.requireSource(control.worker_source);
-    try control.task.requireSink(control.worker_sink);
-    try control.task.requireSink(control.client_sink);
+    try control.task.requireSinkDrain(control.worker_sink);
+    try control.task.requireSinkDrain(control.client_sink);
     try control.task.schedule(options.daemon_dispatcher);
 }
 
@@ -257,12 +257,15 @@ const OneShotTerminalDebugControl = struct {
         _: *dispatcher.Dispatcher,
         _: *dispatcher.DispatchTask,
     ) !dispatch_io.DispatchTaskStatus {
-        if (self.worker_sink.takeWriteError() != null or self.client_sink.takeWriteError() != null) {
-            self.deinit();
-            return .done;
-        }
-
-        if (!self.response_queued and !self.worker_sink.hasPendingWrite()) {
+        if (!self.response_queued) {
+            switch (self.worker_sink.finalWriteStatus()) {
+                .pending => return .pending,
+                .failed => {
+                    self.deinit();
+                    return .done;
+                },
+                .drained => {},
+            }
             var frame = switch (try self.worker_source.readFrame()) {
                 .blocked => return .pending,
                 .eof => {
@@ -276,9 +279,14 @@ const OneShotTerminalDebugControl = struct {
             self.response_queued = true;
         }
 
-        if (self.response_queued and !self.client_sink.hasPendingWrite()) {
-            self.deinit();
-            return .done;
+        if (self.response_queued) {
+            switch (self.client_sink.finalWriteStatus()) {
+                .pending => return .pending,
+                .drained, .failed => {
+                    self.deinit();
+                    return .done;
+                },
+            }
         }
         return .pending;
     }

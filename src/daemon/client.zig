@@ -185,7 +185,7 @@ const DaemonLogSubscriber = struct {
                 handleDaemonLogEvent,
             );
             try self.task.requireSource(self.source);
-            try self.task.requireSink(self.sink);
+            try self.task.requireSinkCapacity(self.sink);
         }
         try self.task.schedule(self.dispatcher);
         _ = try self.blocking.loop();
@@ -221,6 +221,10 @@ fn handleDaemonLogEvent(
     // `sessh --daemon-log` first writes a subscription request, then switches
     // the same socket to a read-only stream of log frames. Keeping both phases
     // in one watch avoids a helper thread just to tail daemon output.
+    if (subscriber.sink.takeWriteError()) |err| {
+        subscriber.stop(err);
+        return .done;
+    }
     while (true) {
         switch (try subscriber.source.readFrame()) {
             .blocked => return .pending,

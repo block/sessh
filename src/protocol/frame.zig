@@ -92,9 +92,9 @@ pub fn encodeFrameWithAttachedKindAndBytes(
     allocator: std.mem.Allocator,
     options: AttachedFrameOptions,
 ) ![]u8 {
-    // The outer frame length covers the protobuf message plus any attached raw
-    // bytes. SCM_RIGHTS uses a one-byte attached marker so the receiver knows
-    // exactly which frame carried the fd.
+    // The length prefix covers the protobuf message. Attached raw bytes follow
+    // that message, and SCM_RIGHTS uses a one-byte attached marker so the
+    // receiver knows exactly which frame carried the fd.
     const message = try encodeMessagePayload(allocator, .{
         .message_type = options.message_type,
         .payload = options.payload,

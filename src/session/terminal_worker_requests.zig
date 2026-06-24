@@ -168,17 +168,23 @@ pub fn readSessionCreateRequest(payload: []const u8) !SessionCreateRequest {
         command_argv_initialized += 1;
     }
 
+    const resize_payload = try resizePayloadFromMessage(resize);
+    const session_guid = try app_allocator.allocator().dupe(u8, open.session_guid);
+    errdefer app_allocator.allocator().free(session_guid);
+    const shell_command_owned = if (shell_command) |command|
+        try app_allocator.allocator().dupe(u8, command)
+    else
+        null;
+    errdefer if (shell_command_owned) |command| app_allocator.allocator().free(command);
+
     return .{
-        .resize = try resizePayloadFromMessage(resize),
+        .resize = resize_payload,
         .scrollback_row_count = message.scrollback_row_limit,
         .environment = environment,
         .query_default_colors = query_default_colors,
-        .session_guid = try app_allocator.allocator().dupe(u8, open.session_guid),
+        .session_guid = session_guid,
         .command_argv = command_argv,
-        .shell_command = if (shell_command) |command|
-            try app_allocator.allocator().dupe(u8, command)
-        else
-            null,
+        .shell_command = shell_command_owned,
         .tty_settings = request_tty_settings,
         .reap_ms = message.reap_ms,
         .capture_tty_transcript = open.capture_tty_transcript,
@@ -213,13 +219,18 @@ fn applySessionEnvironmentEntry(environment: *SessionEnvironment, entry: pb.Envi
     errdefer app_allocator.allocator().free(name);
     const value = try app_allocator.allocator().dupeZ(u8, entry.value);
     errdefer app_allocator.allocator().free(value);
+    var shell: ?[]u8 = null;
+    errdefer if (shell) |owned| app_allocator.allocator().free(owned);
+    if (std.mem.eql(u8, entry.name, "SHELL") and entry.value.len > 0 and environment.shell == null) {
+        shell = try app_allocator.allocator().dupe(u8, entry.value);
+    }
     try environment.entries.append(app_allocator.allocator(), .{
         .name = name,
         .value = value,
     });
-
-    if (std.mem.eql(u8, entry.name, "SHELL") and entry.value.len > 0 and environment.shell == null) {
-        environment.shell = try app_allocator.allocator().dupe(u8, entry.value);
+    if (shell) |owned| {
+        environment.shell = owned;
+        shell = null;
     }
 }
 
@@ -249,6 +260,7 @@ fn readDefaultColors(colors: pb.TerminalEmulatorItem.SessionCreate.DefaultColors
 }
 
 pub fn resizePayloadFromMessage(message: pb.TerminalEmulatorItem.Resize) !ResizePayload {
+    if (message.terminal_rows == 0 or message.terminal_cols == 0) return error.InvalidTerminalSize;
     if (message.terminal_rows > std.math.maxInt(u16) or
         message.terminal_cols > std.math.maxInt(u16))
     {
@@ -306,5 +318,16 @@ test "resize payload rejects impossible viewport offsets" {
         .terminal_rows = 24,
         .terminal_cols = 80,
         .viewport_offset = -2,
+    }));
+}
+
+test "resize payload rejects zero terminal dimensions" {
+    try std.testing.expectError(error.InvalidTerminalSize, resizePayloadFromMessage(.{
+        .terminal_rows = 0,
+        .terminal_cols = 80,
+    }));
+    try std.testing.expectError(error.InvalidTerminalSize, resizePayloadFromMessage(.{
+        .terminal_rows = 24,
+        .terminal_cols = 0,
     }));
 }

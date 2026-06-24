@@ -37,6 +37,8 @@ pub const SourceReadStatus = enum {
 };
 
 pub const SinkWriteStatus = enum {
+    /// The fd cannot accept bytes right now. This is transient and must not be
+    /// recorded as a sink failure.
     blocked,
     progress,
     drained,
@@ -152,7 +154,7 @@ pub const ByteSink = struct {
     max_pending_bytes: usize,
     low_watermark: usize,
     drained_ready: bool = false,
-    write_error: ?anyerror = null,
+    terminal_write_error: ?anyerror = null,
 
     pub fn init(options: ByteSinkOptions) ByteSink {
         return .{
@@ -181,7 +183,7 @@ pub const ByteSink = struct {
     }
 
     pub fn writeBytes(self: *ByteSink, bytes: []const u8) !void {
-        if (self.write_error != null) return error.ByteSinkFailed;
+        if (self.terminal_write_error != null) return error.ByteSinkFailed;
         if (bytes.len > self.max_pending_bytes or self.pendingBytes() > self.max_pending_bytes - bytes.len) {
             return error.ByteSinkFull;
         }
@@ -215,7 +217,11 @@ pub const ByteSink = struct {
     }
 
     pub fn hasReadyUnit(self: *const ByteSink) bool {
-        return self.drained_ready or self.write_error != null;
+        return self.drained_ready or self.terminal_write_error != null;
+    }
+
+    pub fn hasWriteError(self: *const ByteSink) bool {
+        return self.terminal_write_error != null;
     }
 
     pub fn takeReadyUnit(self: *ByteSink) bool {
@@ -225,12 +231,12 @@ pub const ByteSink = struct {
     }
 
     pub fn markWriteError(self: *ByteSink, err: anyerror) void {
-        self.write_error = err;
+        self.terminal_write_error = err;
     }
 
     pub fn takeWriteError(self: *ByteSink) ?anyerror {
-        const err = self.write_error orelse return null;
-        self.write_error = null;
+        const err = self.terminal_write_error orelse return null;
+        self.terminal_write_error = null;
         return err;
     }
 };
@@ -482,7 +488,7 @@ pub const FrameSink = struct {
     max_pending_bytes: usize,
     low_watermark: usize,
     drained_ready: bool = false,
-    write_error: ?anyerror = null,
+    terminal_write_error: ?anyerror = null,
 
     pub fn init(options: FrameSinkOptions) FrameSink {
         return .{
@@ -608,7 +614,7 @@ pub const FrameSink = struct {
     }
 
     fn appendEntry(self: *FrameSink, entry: FrameSinkEntry, override_limit: ?usize) !void {
-        if (self.write_error != null) return error.FrameSinkFailed;
+        if (self.terminal_write_error != null) return error.FrameSinkFailed;
         const limit = override_limit orelse self.max_pending_bytes;
         const entry_len = entry.pendingBytes();
         if (entry_len > limit or self.pendingBytes() > limit - entry_len) {
@@ -619,7 +625,11 @@ pub const FrameSink = struct {
     }
 
     pub fn hasReadyUnit(self: *const FrameSink) bool {
-        return self.drained_ready or self.write_error != null;
+        return self.drained_ready or self.terminal_write_error != null;
+    }
+
+    pub fn hasWriteError(self: *const FrameSink) bool {
+        return self.terminal_write_error != null;
     }
 
     pub fn takeReadyUnit(self: *FrameSink) bool {
@@ -629,12 +639,12 @@ pub const FrameSink = struct {
     }
 
     pub fn markWriteError(self: *FrameSink, err: anyerror) void {
-        self.write_error = err;
+        self.terminal_write_error = err;
     }
 
     pub fn takeWriteError(self: *FrameSink) ?anyerror {
-        const err = self.write_error orelse return null;
-        self.write_error = null;
+        const err = self.terminal_write_error orelse return null;
+        self.terminal_write_error = null;
         return err;
     }
 };
@@ -893,6 +903,24 @@ test "sink defaults are finite" {
     try std.testing.expect(default_frame_sink_low_watermark < default_frame_sink_max_pending_bytes);
 }
 
+test "byte sink write errors are separate from capacity" {
+    var sink = ByteSink.init(.{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .max_pending_bytes = 64,
+        .low_watermark = 0,
+    });
+    defer sink.deinit();
+
+    try sink.writeBytes("pending");
+    try std.testing.expect(!sink.belowWatermark());
+    sink.markWriteError(error.WriteFailed);
+    try std.testing.expect(!sink.belowWatermark());
+    try std.testing.expect(sink.hasReadyUnit());
+    try std.testing.expect(sink.hasWriteError());
+    try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
+}
+
 test "frame source and sink preserve frame order" {
     const posix = std.posix;
     const pipe = try posix.pipe();
@@ -956,6 +984,26 @@ test "frame sink rejects writes above its pending limit" {
     const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
     defer std.testing.allocator.free(payload);
     try std.testing.expectError(error.FrameSinkFull, sink.writeFrame(.client_daemon, payload));
+}
+
+test "frame sink write errors are separate from capacity" {
+    var sink = FrameSink.init(.{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .max_pending_bytes = 1024,
+        .low_watermark = 0,
+    });
+    defer sink.deinit();
+
+    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
+    defer std.testing.allocator.free(payload);
+    try sink.writeFrame(.client_daemon, payload);
+    try std.testing.expect(!sink.belowWatermark());
+    sink.markWriteError(error.WriteFailed);
+    try std.testing.expect(!sink.belowWatermark());
+    try std.testing.expect(sink.hasReadyUnit());
+    try std.testing.expect(sink.hasWriteError());
+    try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
 }
 
 test "frame sink can send an SCM_RIGHTS frame" {

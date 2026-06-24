@@ -428,7 +428,7 @@ pub const Renderer = struct {
         // OSC 8 opens or closes a hyperlink annotation. Empty URI closes the
         // current link so later cells are plain text again.
         try self.write("\x1b]8;;");
-        if (uri) |value| try self.write(value);
+        if (uri) |value| try self.writeSanitizedOscText(value);
         try self.write("\x1b\\");
     }
 
@@ -615,6 +615,26 @@ test "render row wraps hyperlink cells in OSC 8" {
     const len = try posix.read(fds[0], &buf);
     try std.testing.expectEqualStrings(
         "\x1b[0m\x1b]8;;https://example.test/\x1b\\link\x1b]8;;\x1b\\\x1b[0m",
+        buf[0..len],
+    );
+}
+
+test "render row sanitizes hyperlink URI OSC text" {
+    const fds = try posix.pipe();
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    const renderer = Renderer.withCapabilities(core_blocking.fromTest(), fds[1], Capabilities.xterm_compatible);
+    const cells = [_]Cell{.{
+        .text = "link",
+        .hyperlink = "https://example.test/\x1b\\oops\x07",
+    }};
+    try renderer.renderRow(.{ .cells = &cells });
+
+    var buf: [256]u8 = undefined;
+    const len = try posix.read(fds[0], &buf);
+    try std.testing.expectEqualStrings(
+        "\x1b[0m\x1b]8;;https://example.test/ \\oops \x1b\\link\x1b]8;;\x1b\\\x1b[0m",
         buf[0..len],
     );
 }

@@ -79,6 +79,9 @@ pub fn readSomeNonBlockingWithOptions(fd: c.fd_t, buf: []u8, options: ReadSomeOp
 pub fn writeSomeNonBlocking(fd: c.fd_t, bytes: []const u8) !WriteSomeResult {
     if (bytes.len == 0) return .{ .wrote = 0 };
 
+    // This is the write-failure classification boundary for ordinary fds:
+    // EAGAIN is transient capacity, EINTR is invisible retry, and every other
+    // failed write is terminal for dispatcher sinks.
     var flags_guard = core_fds.StatusFlagsGuard.setNonBlocking(fd) catch return error.WriteFailed;
     defer flags_guard.restore();
 

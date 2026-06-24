@@ -67,7 +67,7 @@ pub fn subscribe(
     );
     errdefer subscriber.write_task.deinit();
     subscriber.write_task.setSourceReadiness(.any);
-    try subscriber.write_task.requireSink(subscriber.sink);
+    try subscriber.write_task.requireSinkDrain(subscriber.sink);
     errdefer {
         subscriber.fd = -1;
         subscriber.deinit();

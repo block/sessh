@@ -19,12 +19,19 @@ pub fn printPayload(blocking: core_blocking.Blocking, payload: []const u8) !void
 }
 
 pub fn parse(payload: []const u8) !Payload {
-    var decoded = try protocol.decodePayload(hpb.Error, app_allocator.allocator(), payload);
-    defer decoded.deinit(app_allocator.allocator());
+    const allocator = app_allocator.allocator();
+    var decoded = try protocol.decodePayload(hpb.Error, allocator, payload);
+    defer decoded.deinit(allocator);
+    const code = try allocator.dupe(u8, decoded.code);
+    errdefer allocator.free(code);
+    const message = try allocator.dupe(u8, decoded.message);
+    errdefer allocator.free(message);
+    const hint = try allocator.dupe(u8, decoded.hint orelse "");
+    errdefer allocator.free(hint);
     return .{
-        .code = try app_allocator.allocator().dupe(u8, decoded.code),
-        .message = try app_allocator.allocator().dupe(u8, decoded.message),
-        .hint = try app_allocator.allocator().dupe(u8, decoded.hint orelse ""),
+        .code = code,
+        .message = message,
+        .hint = hint,
     };
 }
 

@@ -163,9 +163,6 @@ const StreamActiveClient = struct {
         state.outbound.outbound_eof_sent = false;
         try core_fds.setNonBlocking(transport_fds.read);
         try core_fds.setNonBlocking(transport_fds.write);
-        if (options.source.fd >= 0) try core_fds.setNonBlocking(options.source.fd);
-        if (options.sink.fd >= 0) try core_fds.setNonBlocking(options.sink.fd);
-        if (options.reconnect_input_fd >= 0) try core_fds.setNonBlocking(options.reconnect_input_fd);
         if (options.replacement_listen_fd >= 0) try core_fds.setNonBlocking(options.replacement_listen_fd);
         const now_ms = nowMillis();
         const d = dispatcher.get();
@@ -427,8 +424,14 @@ const StreamActiveClient = struct {
         task.clearSources();
         task.clearSinks();
         if (self.canReadTransport()) try task.requireSource(self.transport_source);
-        if (self.hasPendingTransportWrite()) try task.requireSink(self.transport_writer);
-        if (self.local_sink.isInitialized() and self.local_sink.hasPendingWrite()) try task.requireSink(self.local_sink);
+        if (self.hasPendingTransportWrite()) {
+            try task.requireSinkCapacity(self.transport_writer);
+            try task.requireSinkDrain(self.transport_writer);
+        }
+        if (self.local_sink.isInitialized() and self.local_sink.hasPendingWrite()) {
+            try task.requireSinkCapacity(self.local_sink);
+            try task.requireSinkDrain(self.local_sink);
+        }
 
         if (self.local_source.isInitialized() and
             !self.state.outbound.outbound_eof and
@@ -450,6 +453,8 @@ const StreamActiveClient = struct {
 
     fn handleStepReady(self: *StreamActiveClient) !StreamStepOutcome {
         const state = self.state;
+        if (self.transport_writer.takeWriteError() != null) return .transport_closed;
+        if (self.local_sink.isInitialized() and self.local_sink.takeWriteError() != null) return .complete;
         if (self.replacement_source.isInitialized()) {
             if (self.replacement_source.takeFdEvent()) |replacement_event| {
                 if (replacement_event.readable) {
@@ -476,19 +481,20 @@ const StreamActiveClient = struct {
             }
         }
 
+        var made_progress = false;
         if (self.hasPendingTransportWrite()) {
-            return switch (self.drainTransportWrites() catch return .transport_closed) {
-                .blocked => .idle,
-                .progress, .drained => .progress,
-            };
+            switch (self.drainTransportWrites() catch return .transport_closed) {
+                .blocked => {},
+                .progress, .drained => made_progress = true,
+            }
         }
         if (self.pending_sink_delivery_len != 0 or (self.local_sink.isInitialized() and self.local_sink.hasPendingWrite())) {
-            const made_progress = self.drainSinkWrites() catch |err| switch (err) {
+            const sink_progress = self.drainSinkWrites() catch |err| switch (err) {
                 error.StreamSinkClosed => return .complete,
                 else => return err,
             };
             _ = self.drainTransportWrites() catch return .transport_closed;
-            return if (made_progress) .progress else .idle;
+            if (sink_progress) made_progress = true;
         }
 
         if (self.transport_source.hasReadyUnit()) {
@@ -515,7 +521,7 @@ const StreamActiveClient = struct {
             return .progress;
         }
 
-        if (self.local_source.isInitialized() and self.local_source.hasReadyUnit()) {
+        if (!self.hasPendingTransportWrite() and self.local_source.isInitialized() and self.local_source.hasReadyUnit()) {
             _ = try self.readLocalSource();
             try self.drainReadyLocalSource();
             if (try self.completeAfterSourceReset()) return .complete;
@@ -525,7 +531,7 @@ const StreamActiveClient = struct {
             }
             return .progress;
         }
-        return .idle;
+        return if (made_progress) .progress else .idle;
     }
 
     fn handleStepTimer(self: *StreamActiveClient) !StreamStepOutcome {
@@ -794,7 +800,6 @@ const DisconnectedReplacementWait = struct {
         options: *const StreamActiveClientOptions,
     ) !DisconnectedReplacementWait {
         if (replacement_listen_fd >= 0) try core_fds.setNonBlocking(replacement_listen_fd);
-        if (options.source.fd >= 0) try core_fds.setNonBlocking(options.source.fd);
         const d = dispatcher.get();
         return .{
             .state = state,
@@ -883,8 +888,6 @@ pub fn runLocalStream(
 ) !u8 {
     const Transport = @TypeOf(start_transport.start() catch unreachable);
     var control_fd = options.control_fd;
-    if (control_fd >= 0) core_fds.setNonBlocking(control_fd) catch {};
-    if (options.reconnect_input_fd >= 0) core_fds.setNonBlocking(options.reconnect_input_fd) catch {};
 
     var state = StreamState.init(.{
         .allocator = allocator,
@@ -1088,7 +1091,6 @@ fn disconnectedSourceClosed(
 ) !bool {
     if (source_fd < 0) return false;
     _ = blocking;
-    try core_fds.setNonBlocking(source_fd);
     const d = dispatcher.get();
     var source = try d.byteSource(source_fd, max_chunk_bytes);
     defer source.deinit();
@@ -1208,7 +1210,7 @@ fn handleMuxStreamFrame(
         },
         .open_ok => |open_ok| {
             state.peer_ready = true;
-            try handleAck(state, open_ok.recv_next_offset);
+            try handleResumeOffset(state, open_ok.recv_next_offset);
             try active_client.queuePending();
         },
         .ack => |ack| try handleAck(state, ack.recv_next_offset),
@@ -1535,19 +1537,19 @@ const ReconnectInputDispatcherPoll = struct {
         self.io_task.clearSources();
         if (self.control.interrupt) |local_interrupt| {
             if (local_interrupt.read_fd >= 0) {
-                try core_fds.setNonBlocking(local_interrupt.read_fd);
                 self.interrupt_source = try d.fdSource(local_interrupt.read_fd, .{ .readable = true });
                 try self.io_task.requireSource(self.interrupt_source);
             }
         }
         if (reconnectInputPollEnabled(self.control.input_control)) {
-            if (self.control.source_fd >= 0) {
-                try core_fds.setNonBlocking(self.control.source_fd);
+            if (self.control.source_fd >= 0 and
+                !self.control.state.outbound.outbound_eof and
+                self.control.state.bufferedBytes() < max_buffered_bytes)
+            {
                 self.input_source = try d.byteSource(self.control.source_fd, max_chunk_bytes);
                 try self.io_task.requireSource(self.input_source);
             }
             if (self.control.reconnect_input_fd >= 0) {
-                try core_fds.setNonBlocking(self.control.reconnect_input_fd);
                 self.reconnect_source = try d.byteSource(self.control.reconnect_input_fd, max_chunk_bytes);
                 try self.io_task.requireSource(self.reconnect_source);
             }
@@ -1763,8 +1765,6 @@ const test_support = if (builtin.is_test) struct {
         if (transport_read_fd >= 0) try core_fds.setNonBlocking(transport_read_fd);
         if (transport_write_fd >= 0) try core_fds.setNonBlocking(transport_write_fd);
         const d = dispatcher.get();
-        if (options.source.fd >= 0) try core_fds.setNonBlocking(options.source.fd);
-        if (options.sink.fd >= 0) try core_fds.setNonBlocking(options.sink.fd);
         return .{
             .state = state,
             .transport_fds = .{
@@ -1803,6 +1803,13 @@ const test_support = if (builtin.is_test) struct {
                 else => return error.WriteFailed,
             }
         }
+    }
+
+    fn fdIsNonBlocking(fd: c.fd_t) !bool {
+        const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+        if (flags < 0) return error.FcntlFailed;
+        const nonblocking_flag = @as(c_int, @bitCast(c.O{ .NONBLOCK = true }));
+        return (flags & nonblocking_flag) != 0;
     }
 
     fn expectNoReadable(blocking: core_blocking.Blocking, fd: c.fd_t) !void {
@@ -1886,6 +1893,112 @@ test "stream sender sends only newly appended bytes on a live transport" {
     try state.appendOutbound("second");
     try test_frames.sendPending(&state, fds[1]);
     try test_support.expectProxyDataFrame(fds[0], 5, "second");
+}
+
+test "stream open ok on replacement transport resets resend cursor" {
+    const transport_out = try posix.pipe();
+    defer posix.close(transport_out[0]);
+    defer posix.close(transport_out[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    try state.appendOutbound("hello");
+    state.outbound.outbound_sent_next = 5;
+
+    const payload = try protocol.encodeMuxStreamFramePayload(std.testing.allocator, protocol.muxStreamOpenOkFrame(proxy_mux_stream_id, 0));
+    const options = StreamActiveClientOptions{ .blocking = core_blocking.fromTest() };
+    var active_client = try test_support.activeClient(&state, transport_out[1], options);
+    defer active_client.deinit();
+
+    try handleTransportFrame(&active_client, &options, .{
+        .message_type = .daemon_tunnel,
+        .payload = payload,
+    });
+    try test_support.drainActiveClient(&active_client);
+
+    var pollfds = [_]posix.pollfd{.{
+        .fd = transport_out[0],
+        .events = posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 1), try posix.poll(&pollfds, 0));
+    try test_support.expectProxyDataFrame(transport_out[0], 0, "hello");
+}
+
+test "stream reads transport frame while transport write is backpressured" {
+    const transport_in = try posix.pipe();
+    defer posix.close(transport_in[0]);
+    defer posix.close(transport_in[1]);
+    const transport_out = try posix.pipe();
+    defer posix.close(transport_out[0]);
+    defer posix.close(transport_out[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    try test_support.fillPipe(transport_out[1]);
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    try state.appendOutbound("hello");
+    state.outbound.outbound_sent_next = 5;
+
+    var active_client = try test_support.activeClientWithTransport(
+        &state,
+        transport_in[0],
+        transport_out[1],
+        .{ .blocking = core_blocking.fromTest() },
+    );
+    defer active_client.deinit();
+    try active_client.writeDaemonTunnelPayload(.{ .ping = .{} });
+
+    const payload = try encodeMuxAckPayload(std.testing.allocator, 5);
+    defer std.testing.allocator.free(payload);
+    try protocol_test_helpers.sendFrameBlocking(transport_in[1], .daemon_tunnel, payload);
+
+    try std.testing.expectEqual(StreamStepOutcome.progress, try active_client.step(1_000));
+    try std.testing.expectEqual(@as(u64, 5), state.outbound.outbound_base);
+    try std.testing.expectEqualStrings("", state.outbound.outbound.items);
+}
+
+test "stream active client leaves local fd status flags unchanged" {
+    const source = try posix.pipe();
+    defer posix.close(source[0]);
+    defer posix.close(source[1]);
+    const sink = try posix.pipe();
+    defer posix.close(sink[0]);
+    defer posix.close(sink[1]);
+    const transport_in = try posix.pipe();
+    defer posix.close(transport_in[0]);
+    defer posix.close(transport_in[1]);
+    const transport_out = try posix.pipe();
+    defer posix.close(transport_out[0]);
+    defer posix.close(transport_out[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    try std.testing.expect(!try test_support.fdIsNonBlocking(source[0]));
+    try std.testing.expect(!try test_support.fdIsNonBlocking(sink[1]));
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    var active_client = try StreamActiveClient.init(
+        &state,
+        .{
+            .read = transport_in[0],
+            .write = transport_out[1],
+        },
+        .{
+            .blocking = core_blocking.fromTest(),
+            .source = .{ .fd = source[0] },
+            .sink = .{ .fd = sink[1] },
+        },
+    );
+    defer active_client.deinit();
+
+    try std.testing.expect(!try test_support.fdIsNonBlocking(source[0]));
+    try std.testing.expect(!try test_support.fdIsNonBlocking(sink[1]));
 }
 
 test "stream receiver keeps suffix from overlapping data frame" {

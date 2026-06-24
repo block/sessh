@@ -11,10 +11,19 @@ const terminal = @import("../tty/terminal.zig");
 /// should stay identical. These helpers write local reconnect status; the
 /// caller still decides what title is safe to restore afterward.
 pub fn formatDelay(delay_ms: u64, buf: []u8) ![]const u8 {
-    const seconds = @max(@divTrunc(delay_ms + 999, 1000), 1);
+    const seconds = roundedUpSeconds(delay_ms);
     if (seconds < 60) return std.fmt.bufPrint(buf, "{}sec", .{seconds});
-    const minutes = @divTrunc(seconds + 59, 60);
+    const minutes = roundedUpMinutes(seconds);
     return std.fmt.bufPrint(buf, "{}min", .{minutes});
+}
+
+fn roundedUpSeconds(delay_ms: u64) u64 {
+    const seconds = @divTrunc(delay_ms, 1000) + @intFromBool(delay_ms % 1000 != 0);
+    return @max(seconds, 1);
+}
+
+fn roundedUpMinutes(seconds: u64) u64 {
+    return @divTrunc(seconds, 60) + @intFromBool(seconds % 60 != 0);
 }
 
 pub const Controls = struct {
@@ -105,6 +114,9 @@ test "retry title uses compact reconnect delay" {
     try std.testing.expectEqualStrings("1min until retry connect", try retryTitle(60_000, &buf));
     try std.testing.expectEqualStrings("5sec retry CTRL-R", try retryNowTitle(5_000, &buf));
     try std.testing.expectEqualStrings("1min retry CTRL-R", try retryNowTitle(60_000, &buf));
+
+    var large_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("307445734561826min", try formatDelay(std.math.maxInt(u64), &large_buf));
 }
 
 test "retry status includes available controls" {

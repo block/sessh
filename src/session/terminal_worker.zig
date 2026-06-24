@@ -292,18 +292,29 @@ const DispatcherTerminalWorker = struct {
         self.fd_task.clearSinks();
         const session = &self.terminal_worker.session;
         if (self.session_watch.active()) try self.fd_task.requireSource(self.session_watch.source);
-        if (session.alive and session.pty_sink.isInitialized()) try self.fd_task.requireSink(session.pty_sink);
+        if (session.alive and session.hasPendingPtyInput()) {
+            try self.fd_task.requireSinkCapacity(session.pty_sink);
+            try self.fd_task.requireSinkDrain(session.pty_sink);
+        }
         if (self.listen_watch.active()) try self.fd_task.requireSource(self.listen_watch.source);
         const clock = terminalWorkerPollClock(&self.terminal_worker);
         const visible_client = &self.terminal_worker.visible_client;
         if (visible_client.active and visible_client.debug_unresponsive_until_ms <= clock.monotonic_ms) {
             if (!visible_client.close_after_flush) try self.fd_task.requireSource(visible_client.source);
-            try self.fd_task.requireSink(visible_client.sink);
+            if (visible_client.close_after_flush) {
+                try self.fd_task.requireSinkDrain(visible_client.sink);
+            } else {
+                try self.fd_task.requireSinkCapacity(visible_client.sink);
+            }
         }
         const pending_client = &self.terminal_worker.pending_client;
         if (pending_client.active) {
             if (!pending_client.close_after_flush) try self.fd_task.requireSource(pending_client.source);
-            try self.fd_task.requireSink(pending_client.sink);
+            if (pending_client.close_after_flush) {
+                try self.fd_task.requireSinkDrain(pending_client.sink);
+            } else {
+                try self.fd_task.requireSinkCapacity(pending_client.sink);
+            }
         }
         if (self.fd_task.sources.items.len == 0 and self.fd_task.sinks.items.len == 0) {
             self.fd_task.cancel();
@@ -682,6 +693,7 @@ fn handleDispatcherTerminalWorkerFd(
 ) !dispatch_io.DispatchTaskStatus {
     _ = task;
     worker.runMaintenance();
+    handleSessionPtyWriteError(&worker.terminal_worker);
     if (!worker.terminal_worker.running) {
         worker.finish(daemon_dispatcher);
         return .done;
@@ -835,6 +847,10 @@ fn handlePendingWorkerClientReady(terminal_worker: *TerminalWorker) void {
 fn flushPendingWorkerClientOutput(terminal_worker: *TerminalWorker) void {
     const pending_client = &terminal_worker.pending_client;
     if (!pending_client.active) return;
+    if (pending_client.sink.takeWriteError() != null) {
+        pending_client.close();
+        return;
+    }
     if (!pending_client.hasPendingWrite() and pending_client.close_after_flush) {
         pending_client.close();
     }
@@ -1045,6 +1061,10 @@ fn sendSessionNotFound(pending_client: *PendingWorkerClient) !void {
 fn flushVisibleClientOutput(terminal_worker: *TerminalWorker) void {
     const visible_client = &terminal_worker.visible_client;
     if (!visible_client.active) return;
+    if (visible_client.sink.takeWriteError() != null) {
+        disconnectVisibleClient(terminal_worker);
+        return;
+    }
     if (visible_client.debug_unresponsive_until_ms != 0) {
         const now_ms = terminalWorkerMonotonicMs(terminal_worker);
         if (visible_client.debug_unresponsive_until_ms > now_ms) return;
@@ -1054,6 +1074,12 @@ fn flushVisibleClientOutput(terminal_worker: *TerminalWorker) void {
     if (!visible_client.hasPendingWrite() and visible_client.close_after_flush) {
         disconnectVisibleClient(terminal_worker);
     }
+}
+
+fn handleSessionPtyWriteError(terminal_worker: *TerminalWorker) void {
+    const session = &terminal_worker.session;
+    if (!session.alive or !session.pty_sink.isInitialized()) return;
+    if (session.pty_sink.takeWriteError() != null) endSessionFromPtyClose(terminal_worker);
 }
 
 fn handleDebugSeverConnectionRequest(terminal_worker: *TerminalWorker, pending_client: *PendingWorkerClient) !void {

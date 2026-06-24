@@ -184,7 +184,9 @@ pub fn drainMasterNonBlocking(options: anytype) !DrainResult {
     var result = DrainResult{};
     while (result.read_count < limits.max_reads and result.byte_count < limits.max_bytes) {
         var buf: [4096]u8 = undefined;
-        switch (try readMasterNonBlocking(options.fd, &buf)) {
+        const remaining_byte_budget = limits.max_bytes - result.byte_count;
+        const read_buf = buf[0..@min(buf.len, remaining_byte_budget)];
+        switch (try readMasterNonBlocking(options.fd, read_buf)) {
             .bytes => |bytes| {
                 result.read_count += 1;
                 result.byte_count += bytes.len;
@@ -360,6 +362,28 @@ test "drain master reads available PTY output while process is still alive" {
 
     try std.testing.expectEqualStrings("PTY_MASTER_DRAIN", context.bytes.items);
     try std.testing.expect(!result.eof);
+}
+
+test "drain master caps reads to remaining byte limit" {
+    const pipe = try posix.pipe();
+    defer posix.close(pipe[0]);
+    defer posix.close(pipe[1]);
+
+    try core_blocking.fromTest().writeAll(pipe[1], "abcdef");
+
+    var context = testing.DrainContext{ .allocator = std.testing.allocator };
+    defer context.deinit();
+    const result = try drainMasterNonBlocking(.{
+        .fd = pipe[0],
+        .context = &context,
+        .on_bytes = testing.appendDrainBytes,
+        .limits = DrainLimits{ .max_bytes = 3 },
+    });
+
+    try std.testing.expectEqual(@as(usize, 1), result.read_count);
+    try std.testing.expectEqual(@as(usize, 3), result.byte_count);
+    try std.testing.expect(result.limited);
+    try std.testing.expectEqualStrings("abc", context.bytes.items);
 }
 
 test "spawn applies portable tty settings before exec" {

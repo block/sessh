@@ -288,6 +288,13 @@ const SinkStorage = union(enum) {
         };
     }
 
+    fn hasWriteError(self: *const SinkStorage) bool {
+        return switch (self.*) {
+            .byte => |sink| sink.hasWriteError(),
+            .frame => |sink| sink.hasWriteError(),
+        };
+    }
+
     fn takeReadyUnit(self: *SinkStorage) bool {
         return switch (self.*) {
             .byte => |sink| sink.takeReadyUnit(),
@@ -330,6 +337,12 @@ const SinkKind = enum {
 };
 
 const SinkSlots = slot_holder.SlotHolder(SinkStorage);
+
+pub const FinalWriteStatus = union(enum) {
+    pending,
+    drained,
+    failed: anyerror,
+};
 
 /// Stable handle to one Dispatcher-owned output object.
 ///
@@ -404,6 +417,11 @@ pub const Sink = struct {
         return storage.hasReadyUnit();
     }
 
+    pub fn hasWriteError(self: Sink) bool {
+        const storage = sinkStorage(self) orelse return false;
+        return storage.hasWriteError();
+    }
+
     pub fn takeReadyUnit(self: Sink) bool {
         const storage = sinkStorage(self) orelse return false;
         return storage.takeReadyUnit();
@@ -412,6 +430,18 @@ pub const Sink = struct {
     pub fn takeWriteError(self: Sink) ?anyerror {
         const storage = sinkStorage(self) orelse return null;
         return storage.takeWriteError();
+    }
+
+    /// Status helper for tasks that have queued their last write.
+    ///
+    /// Pair this with `DispatchTask.requireSinkDrain()`: `.pending` means keep
+    /// waiting, `.drained` means it is safe to close normally, and `.failed`
+    /// means the sink can no longer make progress and should be closed or
+    /// escalated.
+    pub fn finalWriteStatus(self: Sink) FinalWriteStatus {
+        if (self.takeWriteError()) |err| return .{ .failed = err };
+        if (self.hasPendingWrite()) return .pending;
+        return .drained;
     }
 
     pub fn descriptor(self: Sink) ?c.fd_t {
@@ -439,19 +469,33 @@ fn sinkStorage(sink: Sink) ?*SinkStorage {
     return handle.get();
 }
 
+const SinkDependencyKind = enum {
+    capacity,
+    drain,
+};
+
+const SinkDependency = struct {
+    sink: Sink,
+    kind: SinkDependencyKind,
+};
+
 /// Unit of work scheduled by the Dispatcher.
 ///
-/// A task can require Sources, require Sinks to be below their low-watermark,
-/// and/or set a timer. It runs only when those conditions are satisfied. The
-/// owner stores the DispatchTask field and controls its lifetime; deiniting the
-/// task cancels any pending schedule entry.
+/// A task can require Sources, require Sinks for capacity/drain dependencies,
+/// and/or set a timer. Capacity dependencies hold back Source polling while the
+/// sink is over its low-watermark. Drain dependencies wake a task when queued
+/// output finishes. Terminal sink write errors implicitly wake any task that
+/// depends on that sink for either reason.
+///
+/// The owner stores the DispatchTask field and controls its lifetime; deiniting
+/// the task cancels any pending schedule entry.
 pub const DispatchTask = struct {
     allocator: std.mem.Allocator = undefined,
     ctx: *anyopaque = undefined,
     runFn: *const fn (*anyopaque, *Dispatcher, *DispatchTask) anyerror!dispatch_io.DispatchTaskStatus = undefined,
     initialized: bool = false,
     sources: std.ArrayList(Source) = .empty,
-    sinks: std.ArrayList(Sink) = .empty,
+    sinks: std.ArrayList(SinkDependency) = .empty,
     source_readiness: SourceReadiness = .all,
     not_before_ms: ?u64 = null,
     scheduled_dispatcher: ?*Dispatcher = null,
@@ -516,13 +560,24 @@ pub const DispatchTask = struct {
         try self.sources.append(self.allocator, source);
     }
 
-    pub fn requireSink(self: *DispatchTask, sink: Sink) !void {
+    pub fn requireSinkCapacity(self: *DispatchTask, sink: Sink) !void {
+        try self.requireSinkDependency(sink, .capacity);
+    }
+
+    pub fn requireSinkDrain(self: *DispatchTask, sink: Sink) !void {
+        try self.requireSinkDependency(sink, .drain);
+    }
+
+    fn requireSinkDependency(self: *DispatchTask, sink: Sink, kind: SinkDependencyKind) !void {
         self.requireInitialized();
         if (!sink.isInitialized()) @panic("uninitialized Sink required by DispatchTask");
         for (self.sinks.items) |existing| {
-            if (existing.eql(sink)) return;
+            if (existing.kind == kind and existing.sink.eql(sink)) return;
         }
-        try self.sinks.append(self.allocator, sink);
+        try self.sinks.append(self.allocator, .{
+            .sink = sink,
+            .kind = kind,
+        });
     }
 
     pub fn clearSources(self: *DispatchTask) void {
@@ -702,6 +757,8 @@ pub const Dispatcher = struct {
     }
 
     pub fn fdSource(self: *Dispatcher, fd: c.fd_t, events: FdEvents) !Source {
+        // Raw fd sources only poll readiness. They do not perform IO and do not
+        // imply ownership of the fd's status flags.
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
             if (storage.sourceKind() != .fd) @panic("fd already registered as non-fd Source");
@@ -726,6 +783,9 @@ pub const Dispatcher = struct {
     };
 
     pub fn byteSourceWithOptions(self: *Dispatcher, options: ByteSourceOptions) !Source {
+        // Byte/frame dispatcher IO performs temporary non-blocking syscalls
+        // internally; callers do not need to persistently mutate O_NONBLOCK
+        // unless they own the fd mode outside the Dispatcher too.
         const fd = options.fd;
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
@@ -747,6 +807,8 @@ pub const Dispatcher = struct {
     }
 
     pub fn frameSource(self: *Dispatcher, fd: c.fd_t) !Source {
+        // See byteSourceWithOptions: registering a dispatcher frame source
+        // owns buffered read state, not persistent fd status flags.
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
             if (storage.sourceKind() != .frame) @panic("fd already registered as non-frame Source");
@@ -762,6 +824,9 @@ pub const Dispatcher = struct {
     }
 
     pub fn byteSink(self: *Dispatcher, options: dispatch_io.ByteSinkOptions) !Sink {
+        // Dispatcher sinks own queued write state. Low-level write helpers
+        // decide temporary would-block versus terminal failure without requiring
+        // persistent non-blocking mode on borrowed fds.
         if (self.sinkHandleForFd(options.fd)) |sink| {
             const storage = sinkStorage(sink).?;
             if (storage.sinkKind() != .byte) @panic("fd already registered as non-byte Sink");
@@ -777,6 +842,8 @@ pub const Dispatcher = struct {
     }
 
     pub fn frameSink(self: *Dispatcher, options: dispatch_io.FrameSinkOptions) !Sink {
+        // See byteSink: frame sinks serialize protocol writes without taking
+        // ownership of fd status flags.
         if (self.sinkHandleForFd(options.fd)) |sink| {
             const storage = sinkStorage(sink).?;
             if (storage.sinkKind() != .frame) @panic("fd already registered as non-frame Sink");
@@ -900,7 +967,10 @@ pub const Dispatcher = struct {
         self.task_poll_refs.clearRetainingCapacity();
 
         for (self.dispatch_tasks.items) |task| {
-            for (task.sinks.items) |sink| {
+            for (task.sinks.items, 0..) |dependency, index| {
+                const sink = dependency.sink;
+                if (taskHasEarlierSinkDependency(task, index, sink)) continue;
+                if (sink.hasWriteError()) continue;
                 if (!sink.hasPendingWrite()) continue;
                 const fd = sink.fd() orelse continue;
                 try self.task_poll_refs.append(self.allocator, .{ .sink = sink });
@@ -911,7 +981,7 @@ pub const Dispatcher = struct {
                 });
             }
 
-            if (!taskOtherwiseReadyForSourcePoll(task, now_ms)) continue;
+            if (!taskReadyForSourcePoll(task, now_ms)) continue;
             for (task.sources.items) |source| {
                 if (source.hasReadyUnit()) continue;
                 const fd = source.fd() orelse continue;
@@ -938,6 +1008,9 @@ pub const Dispatcher = struct {
                 .sink => |sink| {
                     if ((pollfd.revents & (posix.POLL.OUT | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
                         _ = sink.writeReady() catch |err| {
+                            // `writeReady` reports transient no-capacity as
+                            // SinkWriteStatus.blocked. Any error here is a
+                            // terminal sink failure for task scheduling.
                             sink.markWriteError(err);
                             continue;
                         };
@@ -959,7 +1032,11 @@ pub const Dispatcher = struct {
                 0
             else
                 (index + 1) % self.dispatch_tasks.items.len;
-            for (task.sinks.items) |sink| _ = sink.takeReadyUnit();
+            for (task.sinks.items, 0..) |dependency, dependency_index| {
+                const sink = dependency.sink;
+                if (taskHasEarlierSinkDependency(task, dependency_index, sink)) continue;
+                _ = sink.takeReadyUnit();
+            }
             const status = try task.runFn(task.ctx, self, task);
             if (status == .done) {
                 self.removeTaskPointer(task, true);
@@ -994,28 +1071,65 @@ pub const Dispatcher = struct {
     }
 };
 
-fn taskOtherwiseReadyForSourcePoll(task: *const DispatchTask, now_ms: u64) bool {
+fn taskReadyForSourcePoll(task: *const DispatchTask, now_ms: u64) bool {
+    if (taskHasSinkWriteError(task)) return false;
     if (task.not_before_ms) |deadline| {
         if (deadline > now_ms) return false;
     }
-    for (task.sinks.items) |sink| {
-        if (!sink.belowWatermark()) return false;
+    return taskSinksHaveCapacity(task);
+}
+
+fn taskSinksHaveCapacity(task: *const DispatchTask) bool {
+    for (task.sinks.items) |dependency| {
+        if (dependency.kind != .capacity) continue;
+        if (!dependency.sink.belowWatermark()) return false;
     }
     return true;
 }
 
+fn taskHasSinkWriteError(task: *const DispatchTask) bool {
+    for (task.sinks.items) |dependency| {
+        if (dependency.sink.hasWriteError()) return true;
+    }
+    return false;
+}
+
+fn taskHasDrainDependency(task: *const DispatchTask) bool {
+    for (task.sinks.items) |dependency| {
+        if (dependency.kind == .drain) return true;
+    }
+    return false;
+}
+
+fn taskHasReadySinkDrain(task: *const DispatchTask) bool {
+    for (task.sinks.items) |dependency| {
+        if (dependency.kind != .drain) continue;
+        if (!dependency.sink.hasWriteError() and dependency.sink.hasReadyUnit()) return true;
+    }
+    return false;
+}
+
+fn taskHasEarlierSinkDependency(task: *const DispatchTask, index: usize, sink: Sink) bool {
+    for (task.sinks.items[0..index]) |dependency| {
+        if (dependency.sink.eql(sink)) return true;
+    }
+    return false;
+}
+
 fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
-    if (!taskOtherwiseReadyForSourcePoll(task, now_ms)) return false;
+    if (taskHasSinkWriteError(task)) return true;
+    if (task.not_before_ms) |deadline| {
+        if (deadline > now_ms) return false;
+    }
+    if (!taskSinksHaveCapacity(task)) return false;
     switch (task.source_readiness) {
         .all => {
             for (task.sources.items) |source| {
                 if (!source.hasReadyUnit()) return false;
             }
-            if (task.sources.items.len == 0 and task.sinks.items.len != 0) {
-                for (task.sinks.items) |sink| {
-                    if (sink.hasReadyUnit()) return true;
-                }
-                return false;
+            if (task.sources.items.len == 0) {
+                if (taskHasDrainDependency(task)) return taskHasReadySinkDrain(task);
+                return task.sinks.items.len == 0;
             }
             return true;
         },
@@ -1023,9 +1137,7 @@ fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
             for (task.sources.items) |source| {
                 if (source.hasReadyUnit()) return true;
             }
-            for (task.sinks.items) |sink| {
-                if (sink.hasReadyUnit()) return true;
-            }
+            if (taskHasReadySinkDrain(task)) return true;
             if (task.sources.items.len == 0 and task.sinks.items.len == 0) return true;
             return false;
         },
@@ -1191,7 +1303,7 @@ test "dispatcher wakes any-ready task after sink drains" {
     var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     task.setSourceReadiness(.any);
-    try task.requireSink(sink);
+    try task.requireSinkDrain(sink);
     try task.schedule(&d);
 
     _ = try d.loopForBlocking();
@@ -1202,7 +1314,7 @@ test "dispatcher wakes any-ready task after sink drains" {
     try std.testing.expectEqual(@as(u8, 'x'), buf[0]);
 }
 
-test "sink-only all-ready task waits for sink readiness" {
+test "sink-only all-ready task waits for sink drain" {
     const Context = struct {
         sink: Sink,
         runs: usize = 0,
@@ -1227,7 +1339,7 @@ test "sink-only all-ready task waits for sink readiness" {
     var context = Context{ .sink = sink };
     var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
-    try task.requireSink(sink);
+    try task.requireSinkDrain(sink);
     try task.schedule(&d);
 
     try std.testing.expectEqual(@as(usize, 0), try d.runOnce());
@@ -1240,6 +1352,45 @@ test "sink-only all-ready task waits for sink readiness" {
     var buf: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try posix.read(fds[0], &buf));
     try std.testing.expectEqual(@as(u8, 'y'), buf[0]);
+}
+
+test "sink write error wakes owner without granting capacity" {
+    const Context = struct {
+        sink: Sink,
+        saw_error: bool = false,
+
+        fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = task;
+            if (self.sink.takeWriteError()) |_| {
+                self.saw_error = true;
+                d.stop();
+                return .done;
+            }
+            return error.ExpectedWriteError;
+        }
+    };
+
+    var d = try Dispatcher.init(std.testing.allocator);
+    defer d.deinit();
+    var sink = try d.byteSink(.{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .low_watermark = 0,
+    });
+    defer sink.deinit();
+    try sink.writeBytes("pending");
+    try std.testing.expect(!sink.belowWatermark());
+    sink.markWriteError(error.WriteFailed);
+    try std.testing.expect(!sink.belowWatermark());
+
+    var context = Context{ .sink = sink };
+    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    defer task.deinit();
+    try task.requireSinkCapacity(sink);
+    try task.schedule(&d);
+
+    try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
+    try std.testing.expect(context.saw_error);
 }
 
 test "dispatcher rotates ready task order" {

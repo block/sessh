@@ -235,7 +235,7 @@ fn parseXtermModifiedKey(input: []const u8, start: usize) XtermModifiedKeyParse 
     const prefix = "\x1b[27;";
     if (input.len - start < prefix.len) {
         const available = input[start..];
-        if (available.len >= 3 and std.mem.eql(u8, available, prefix[0..available.len])) return .incomplete;
+        if (available.len >= 2 and std.mem.eql(u8, available, prefix[0..available.len])) return .incomplete;
         return .not_modified;
     }
     if (!std.mem.eql(u8, input[start .. start + prefix.len], prefix)) return .not_modified;
@@ -489,6 +489,37 @@ test "split xterm modified key input is held and translated after completion" {
         .out = &out,
     });
     try std.testing.expectEqualStrings("\x1b[13;2u", out.items);
+}
+
+test "xterm modified key input split at CSI prefix is held for kitty translation" {
+    var pending = PendingInput{};
+    const mode = ModeState{
+        .terminal_modes = .{ .kitty_keyboard_flags = 7 },
+        .terminal_modes_initialized = true,
+    };
+    const session = WindowSize{ .rows = 24, .cols = 80 };
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.testing.allocator);
+
+    try translate(std.testing.allocator, .{
+        .pending = &pending,
+        .mode = mode,
+        .session_size = session,
+        .bytes = "\x1b[",
+        .out = &out,
+    });
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expect(!pending.isEmpty());
+
+    try translate(std.testing.allocator, .{
+        .pending = &pending,
+        .mode = mode,
+        .session_size = session,
+        .bytes = "27;2;13~",
+        .out = &out,
+    });
+    try std.testing.expectEqualStrings("\x1b[13;2u", out.items);
+    try std.testing.expect(pending.isEmpty());
 }
 
 test "xterm modified key input passes through when kitty keyboard is inactive" {

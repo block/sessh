@@ -155,11 +155,15 @@ const BridgeFramePipe = struct {
     fn schedule(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !void {
         self.task = dispatcher.dispatchTask(BridgeFramePipe, self.allocator, self, runBridgeFramePipeTask);
         try self.task.requireSource(self.source);
-        try self.task.requireSink(self.sink);
+        try self.task.requireSinkCapacity(self.sink);
         try self.task.schedule(stdio_dispatcher);
     }
 
     fn run(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !dispatch_io.DispatchTaskStatus {
+        if (self.sink.takeWriteError() != null) {
+            stdio_dispatcher.stop();
+            return .done;
+        }
         switch (self.source.readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 stdio_dispatcher.stop();

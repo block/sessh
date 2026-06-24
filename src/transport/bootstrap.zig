@@ -320,17 +320,37 @@ fn loadArtifactEntryForPlatform(
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
 
+    const id = try std.fmt.allocPrint(
+        allocator,
+        "sessh-{s}-{s}-{s}",
+        .{ config.version, platform.os, platform.arch },
+    );
+    errdefer allocator.free(id);
+    const os = try allocator.dupe(u8, platform.os);
+    errdefer allocator.free(os);
+    const arch = try allocator.dupe(u8, platform.arch);
+    errdefer allocator.free(arch);
+    const owned_path = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned_path);
+
     return .{
-        .id = try std.fmt.allocPrint(
-            allocator,
-            "sessh-{s}-{s}-{s}",
-            .{ config.version, platform.os, platform.arch },
-        ),
-        .os = try allocator.dupe(u8, platform.os),
-        .arch = try allocator.dupe(u8, platform.arch),
-        .path = try allocator.dupe(u8, path),
+        .id = id,
+        .os = os,
+        .arch = arch,
+        .path = owned_path,
         .hash_hex = std.fmt.bytesToHex(digest, .lower),
     };
+}
+
+fn loadArtifactEntryForPlatformWithAllocator(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+) !void {
+    var entry = try loadArtifactEntryForPlatform(allocator, path, .{
+        .os = "linux",
+        .arch = "x86_64",
+    });
+    defer entry.deinit(allocator);
 }
 
 pub fn parseMissingPlatform(line: []const u8) !Platform {
@@ -526,6 +546,20 @@ test "packaged artifact set loads from platform executable directory" {
         return error.MissingArtifactEntry;
     };
     try std.testing.expectEqualStrings(zero_hash, entry.hash_hex[0..]);
+}
+
+test "loadArtifactEntryForPlatform cleans up allocation failures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "sessh", .data = "artifact" });
+    const artifact_path = try tmp.dir.realpathAlloc(std.testing.allocator, "sessh");
+    defer std.testing.allocator.free(artifact_path);
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        loadArtifactEntryForPlatformWithAllocator,
+        .{artifact_path},
+    );
 }
 
 test "sessh-dev uses development artifact upload" {

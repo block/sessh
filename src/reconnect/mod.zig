@@ -21,7 +21,7 @@ pub const NextAttemptAction = enum {
 
 pub fn nextAttempt(attempt: usize, action: NextAttemptAction) usize {
     return switch (action) {
-        .increment => attempt + 1,
+        .increment => attempt +| 1,
         .reset => 0,
     };
 }
@@ -40,4 +40,5 @@ test "delayMs follows the documented backoff schedule" {
 test "nextAttempt can reset after explicit reconnect acknowledgement" {
     try std.testing.expectEqual(@as(usize, 0), nextAttempt(4, .reset));
     try std.testing.expectEqual(@as(usize, 5), nextAttempt(4, .increment));
+    try std.testing.expectEqual(std.math.maxInt(usize), nextAttempt(std.math.maxInt(usize), .increment));
 }

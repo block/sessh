@@ -229,7 +229,11 @@ test "namespace executables are written beside socket namespace" {
 
 test "namespace executables are not rewritten while namespace lock is held" {
     const allocator = std.testing.allocator;
-    const dir_name = "1.dev.exec-lock-test";
+    const dir_name = try std.fmt.allocPrint(allocator, "1.dev.exec-lock-test.{}", .{c.getpid()});
+    defer allocator.free(dir_name);
+    const lock_path = try socket_namespace.lockPath(allocator, dir_name);
+    defer allocator.free(lock_path);
+    defer std.fs.deleteFileAbsolute(lock_path) catch {};
 
     var owner_lock = try tryAcquireNamespaceLock(allocator, dir_name);
     defer owner_lock.deinit();

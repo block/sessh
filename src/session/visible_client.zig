@@ -552,7 +552,9 @@ const ReconnectTerminalWorkerLoop = struct {
         self.task.clearSources();
         self.task.clearSinks();
         if (self.phase != .done) try self.task.requireSource(self.source);
-        if (self.sink.hasPendingWrite()) try self.task.requireSink(self.sink);
+        if (self.sink.hasPendingWrite()) {
+            try self.task.requireSinkDrain(self.sink);
+        }
         if (self.phase == .done and !self.sink.hasPendingWrite()) {
             self.task.cancel();
         } else {
@@ -1326,14 +1328,14 @@ const VisibleTerminalLoop = struct {
         self.input_task = dispatcher_mod.dispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, runInputTask);
         try self.input_task.requireSource(self.input_source);
         if (self.worker_fds.write >= 0) {
-            try self.input_task.requireSink(self.worker_sink);
+            try self.input_task.requireSinkCapacity(self.worker_sink);
         }
-        try self.input_task.requireSink(self.stdout_sink);
+        try self.input_task.requireSinkCapacity(self.stdout_sink);
         try self.input_task.schedule(self.dispatcher);
 
         self.worker_task = dispatcher_mod.dispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopWorker);
         try self.worker_task.requireSource(self.worker_source);
-        try self.worker_task.requireSink(self.stdout_sink);
+        try self.worker_task.requireSinkCapacity(self.stdout_sink);
         try self.worker_task.schedule(self.dispatcher);
 
         self.timer_task = dispatcher_mod.timerDispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopTimer);
@@ -1346,6 +1348,24 @@ const VisibleTerminalLoop = struct {
     fn setEnd(self: *VisibleTerminalLoop, end: VisibleClientEnd) void {
         self.end = end;
         if (!self.stdout_sink.hasPendingWrite()) self.dispatcher.stop();
+    }
+
+    fn stopAfterStdoutWriteFailed(self: *VisibleTerminalLoop) void {
+        self.session.visible_client_end_restore.clearRetainingCapacity();
+        self.end = .client_hangup;
+        self.dispatcher.stop();
+    }
+
+    fn handleSinkWriteErrors(self: *VisibleTerminalLoop) !bool {
+        if (self.worker_sink.takeWriteError()) |_| {
+            self.setEnd(try finishVisibleClientAfterTerminalWorkerWriteFailed(self));
+            return true;
+        }
+        if (self.stdout_sink.takeWriteError()) |_| {
+            self.stopAfterStdoutWriteFailed();
+            return true;
+        }
+        return false;
     }
 
     fn updateTimer(self: *VisibleTerminalLoop) !void {
@@ -1529,6 +1549,7 @@ const VisibleTerminalLoop = struct {
         _: *dispatcher_mod.Dispatcher,
         _: *dispatcher_mod.DispatchTask,
     ) !dispatch_io.DispatchTaskStatus {
+        _ = try self.handleSinkWriteErrors();
         if (self.end == null) {
             try self.handleQueuedInput();
             if (self.worker_sink.hasPendingWrite() and self.worker_fds.write < 0) {
@@ -1557,7 +1578,9 @@ fn handleVisibleTerminalLoopWorker(
     task: *dispatcher_mod.DispatchTask,
 ) !dispatch_io.DispatchTaskStatus {
     _ = task;
-    if (loop.mode == .escape_help) {
+    if (try loop.handleSinkWriteErrors()) {
+        // handled below by the common after-event path
+    } else if (loop.mode == .escape_help) {
         if (try drainEscapeHelpTerminalWorkerFrames(loop)) |end| {
             try loop.clearEscapeHelpOverlay();
             loop.setEnd(try loop.finishVisibleClient(end));

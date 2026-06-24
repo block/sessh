@@ -1303,11 +1303,15 @@ fn rowCellsAlloc(
         const raw = raw_cells[index];
         if (raw.wide == .spacer_tail) continue;
 
+        const text = try cellTextAlloc(allocator, raw, graphemes[index]);
+        errdefer allocator.free(text);
+        const hyperlink = try hyperlinkUriAlloc(allocator, pin, index);
+        errdefer if (hyperlink) |uri| allocator.free(uri);
         try result.append(allocator, .{
-            .text = try cellTextAlloc(allocator, raw, graphemes[index]),
+            .text = text,
             .display_width = @intCast(raw.gridWidth()),
             .attrs = attrsFromStyle(styleForCell(raw, styles[index])),
-            .hyperlink = try hyperlinkUriAlloc(allocator, pin, index),
+            .hyperlink = hyperlink,
         });
     }
 
@@ -1335,11 +1339,15 @@ fn cloneRowAlloc(allocator: std.mem.Allocator, row: RenderedRow) !RenderedRow {
     }
 
     for (row.cells, 0..) |cell, index| {
+        const text = try allocator.dupe(u8, cell.text);
+        errdefer allocator.free(text);
+        const hyperlink = if (cell.hyperlink) |uri| try allocator.dupe(u8, uri) else null;
+        errdefer if (hyperlink) |uri| allocator.free(uri);
         cells[index] = .{
-            .text = try allocator.dupe(u8, cell.text),
+            .text = text,
             .display_width = cell.display_width,
             .attrs = cell.attrs,
-            .hyperlink = if (cell.hyperlink) |uri| try allocator.dupe(u8, uri) else null,
+            .hyperlink = hyperlink,
         };
         cells_filled += 1;
     }
@@ -1411,11 +1419,15 @@ fn rowCellsFromPageAlloc(allocator: std.mem.Allocator, pin: ghostty_vt.Pin) ![]R
         else
             ghostty_vt.Style{};
 
+        const text = try cellTextAlloc(allocator, raw, grapheme);
+        errdefer allocator.free(text);
+        const hyperlink = try hyperlinkUriAlloc(allocator, pin, index);
+        errdefer if (hyperlink) |uri| allocator.free(uri);
         try result.append(allocator, .{
-            .text = try cellTextAlloc(allocator, raw, grapheme),
+            .text = text,
             .display_width = @intCast(raw.gridWidth()),
             .attrs = attrsFromStyle(styleForCell(raw, style)),
-            .hyperlink = try hyperlinkUriAlloc(allocator, pin, index),
+            .hyperlink = hyperlink,
         });
     }
 

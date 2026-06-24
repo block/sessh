@@ -83,11 +83,52 @@ const DispatcherFrameRelay = struct {
             // Keep the relay alive until those queued writes drain; otherwise
             // the surviving peer sees a closed socket instead of the final
             // protocol frame.
-            if (self.left_sink.hasPendingWrite() or self.right_sink.hasPendingWrite()) return .pending;
-            self.deinit();
-            return .done;
+            switch (self.finalWritesStatus()) {
+                .pending => {
+                    try self.configureTask();
+                    return .pending;
+                },
+                .drained, .failed => {
+                    self.deinit();
+                    return .done;
+                },
+            }
         }
         return .pending;
+    }
+
+    fn finalWritesStatus(self: *DispatcherFrameRelay) dispatcher.FinalWriteStatus {
+        var pending = false;
+        switch (self.left_sink.finalWriteStatus()) {
+            .pending => pending = true,
+            .drained => {},
+            .failed => |err| return .{ .failed = err },
+        }
+        switch (self.right_sink.finalWriteStatus()) {
+            .pending => pending = true,
+            .drained => {},
+            .failed => |err| return .{ .failed = err },
+        }
+        return if (pending) .pending else .drained;
+    }
+
+    fn configureTask(self: *DispatcherFrameRelay) !void {
+        self.task.clearSources();
+        self.task.clearSinks();
+        if (self.closing) {
+            if (self.left_sink.hasPendingWrite()) {
+                try self.task.requireSinkDrain(self.left_sink);
+            }
+            if (self.right_sink.hasPendingWrite()) {
+                try self.task.requireSinkDrain(self.right_sink);
+            }
+            return;
+        }
+
+        try self.task.requireSource(self.left_source);
+        try self.task.requireSource(self.right_source);
+        try self.task.requireSinkCapacity(self.left_sink);
+        try self.task.requireSinkCapacity(self.right_sink);
     }
 
     fn forwardReadyFrames(
@@ -146,10 +187,7 @@ pub fn registerFrameRelayWithInitialWrites(options: FrameRelayRegistration) !voi
 
     relay.task = dispatcher.dispatchTask(DispatcherFrameRelay, allocator, relay, DispatcherFrameRelay.runTask);
     relay.task.setSourceReadiness(.any);
-    try relay.task.requireSource(relay.left_source);
-    try relay.task.requireSource(relay.right_source);
-    try relay.task.requireSink(relay.left_sink);
-    try relay.task.requireSink(relay.right_sink);
+    try relay.configureTask();
     try relay.task.schedule(d);
 }
 
