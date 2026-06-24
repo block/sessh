@@ -217,10 +217,7 @@ fn registerOneShotTerminalDebugControl(options: OneShotTerminalDebugControlRegis
         control,
         OneShotTerminalDebugControl.run,
     );
-    control.task.setSourceReadiness(.any);
-    try control.task.requireSource(control.worker_source);
-    try control.task.requireSinkDrain(control.worker_sink);
-    try control.task.requireSinkDrain(control.client_sink);
+    try control.configureTask(&control.task);
     try control.task.schedule(options.daemon_dispatcher);
 }
 
@@ -233,6 +230,17 @@ const OneShotTerminalDebugControl = struct {
     client_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     response_queued: bool = false,
+
+    fn configureTask(self: *OneShotTerminalDebugControl, task: *dispatcher.DispatchTask) !void {
+        task.clearSources();
+        task.clearSinks();
+        if (!self.response_queued) {
+            try task.requireSource(self.worker_source);
+            try task.requireSinkDrain(self.worker_sink);
+        } else {
+            try task.requireSinkDrain(self.client_sink);
+        }
+    }
 
     fn deinit(self: *OneShotTerminalDebugControl) void {
         self.task.deinit();
@@ -255,7 +263,7 @@ const OneShotTerminalDebugControl = struct {
     fn run(
         self: *OneShotTerminalDebugControl,
         _: *dispatcher.Dispatcher,
-        _: *dispatcher.DispatchTask,
+        task: *dispatcher.DispatchTask,
     ) !dispatch_io.DispatchTaskStatus {
         if (!self.response_queued) {
             switch (self.worker_sink.finalWriteStatus()) {
@@ -277,6 +285,7 @@ const OneShotTerminalDebugControl = struct {
             defer frame.deinit(self.allocator);
             try self.client_sink.writeOwnedFrame(&frame);
             self.response_queued = true;
+            try self.configureTask(task);
         }
 
         if (self.response_queued) {

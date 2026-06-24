@@ -153,7 +153,6 @@ pub const ByteSink = struct {
     written: usize = 0,
     max_pending_bytes: usize,
     low_watermark: usize,
-    drained_ready: bool = false,
     terminal_write_error: ?anyerror = null,
 
     pub fn init(options: ByteSinkOptions) ByteSink {
@@ -187,7 +186,6 @@ pub const ByteSink = struct {
         if (bytes.len > self.max_pending_bytes or self.pendingBytes() > self.max_pending_bytes - bytes.len) {
             return error.ByteSinkFull;
         }
-        self.drained_ready = false;
         if (self.written == self.bytes.items.len) {
             self.bytes.clearRetainingCapacity();
             self.written = 0;
@@ -196,7 +194,6 @@ pub const ByteSink = struct {
     }
 
     pub fn writeReady(self: *ByteSink) !SinkWriteStatus {
-        const had_pending = self.hasPendingWrite();
         var made_progress = false;
         while (self.written < self.bytes.items.len) {
             const remaining = self.bytes.items[self.written..];
@@ -212,22 +209,11 @@ pub const ByteSink = struct {
         }
         self.bytes.clearRetainingCapacity();
         self.written = 0;
-        if (had_pending) self.drained_ready = true;
         return .drained;
-    }
-
-    pub fn hasReadyUnit(self: *const ByteSink) bool {
-        return self.drained_ready or self.terminal_write_error != null;
     }
 
     pub fn hasWriteError(self: *const ByteSink) bool {
         return self.terminal_write_error != null;
-    }
-
-    pub fn takeReadyUnit(self: *ByteSink) bool {
-        if (!self.drained_ready) return false;
-        self.drained_ready = false;
-        return true;
     }
 
     pub fn markWriteError(self: *ByteSink, err: anyerror) void {
@@ -487,7 +473,6 @@ pub const FrameSink = struct {
     entries: std.ArrayList(FrameSinkEntry) = .empty,
     max_pending_bytes: usize,
     low_watermark: usize,
-    drained_ready: bool = false,
     terminal_write_error: ?anyerror = null,
 
     pub fn init(options: FrameSinkOptions) FrameSink {
@@ -595,7 +580,6 @@ pub const FrameSink = struct {
     }
 
     pub fn writeReady(self: *FrameSink) !SinkWriteStatus {
-        const had_pending = self.hasPendingWrite();
         var made_progress = false;
         while (self.entries.items.len != 0) {
             const entry = &self.entries.items[0];
@@ -609,7 +593,6 @@ pub const FrameSink = struct {
                 },
             }
         }
-        if (had_pending) self.drained_ready = true;
         return .drained;
     }
 
@@ -620,22 +603,11 @@ pub const FrameSink = struct {
         if (entry_len > limit or self.pendingBytes() > limit - entry_len) {
             return error.FrameSinkFull;
         }
-        self.drained_ready = false;
         try self.entries.append(self.allocator, entry);
-    }
-
-    pub fn hasReadyUnit(self: *const FrameSink) bool {
-        return self.drained_ready or self.terminal_write_error != null;
     }
 
     pub fn hasWriteError(self: *const FrameSink) bool {
         return self.terminal_write_error != null;
-    }
-
-    pub fn takeReadyUnit(self: *FrameSink) bool {
-        if (!self.drained_ready) return false;
-        self.drained_ready = false;
-        return true;
     }
 
     pub fn markWriteError(self: *FrameSink, err: anyerror) void {
@@ -916,7 +888,6 @@ test "byte sink write errors are separate from capacity" {
     try std.testing.expect(!sink.belowWatermark());
     sink.markWriteError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
-    try std.testing.expect(sink.hasReadyUnit());
     try std.testing.expect(sink.hasWriteError());
     try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
 }
@@ -1001,7 +972,6 @@ test "frame sink write errors are separate from capacity" {
     try std.testing.expect(!sink.belowWatermark());
     sink.markWriteError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
-    try std.testing.expect(sink.hasReadyUnit());
     try std.testing.expect(sink.hasWriteError());
     try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
 }
