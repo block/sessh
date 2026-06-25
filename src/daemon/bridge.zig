@@ -108,7 +108,7 @@ const StdioBridge = struct {
 const BridgeFramePipe = struct {
     allocator: std.mem.Allocator,
     source: dispatcher.Source,
-    sink: dispatcher.Sink,
+    sink: dispatcher.FrameSink,
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
     fn init(
@@ -146,7 +146,7 @@ const BridgeFramePipe = struct {
             stdio_dispatcher.stop();
             return .done;
         }
-        switch (self.source.readFrame() catch |err| switch (err) {
+        switch (self.source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 stdio_dispatcher.stop();
                 return .done;

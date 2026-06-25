@@ -27,14 +27,14 @@ pub const VisibleClient = struct {
     active: bool = false,
     close_after_flush: bool = false,
     presentation: visible_client_presentation.PresentationState = .{},
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     input_pending: input_translation.PendingInput = .{},
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
     capture_tty_transcript: bool = false,
 
     pub fn pendingBytes(self: *const VisibleClient) usize {
         if (!self.sink.isInitialized()) return 0;
-        return self.sink.frame().pendingBytes();
+        return self.sink.pendingBytes();
     }
 
     pub fn hasPendingWrite(self: *const VisibleClient) bool {
@@ -71,7 +71,7 @@ pub const VisibleClient = struct {
         );
         defer app_allocator.allocator().free(attached);
         if (!self.sink.isInitialized()) return error.VisibleClientWriterMissing;
-        self.sink.frame().writeFrameWithAttachedBytesBounded(.{
+        self.sink.writeFrameWithAttachedBytesBounded(.{
             .message_type = .client_remote,
             .payload = envelope,
             .attached_bytes = attached,
@@ -90,7 +90,7 @@ pub const VisibleClient = struct {
 
     pub fn writeFrame(self: *VisibleClient, message_type: protocol.MessageType, payload: []const u8) !void {
         if (!self.sink.isInitialized()) return error.VisibleClientWriterMissing;
-        self.sink.frame().writeFrameBounded(.{
+        self.sink.writeFrameBounded(.{
             .message_type = message_type,
             .payload = payload,
             .max_pending_bytes = max_output_pending_bytes,
@@ -102,17 +102,17 @@ pub const VisibleClient = struct {
 
     pub fn readReady(self: *VisibleClient) !dispatch_io.SourceReadStatus {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
-        return self.source.frame().readReady();
+        return self.source.frameSource().readReady();
     }
 
     pub fn popFrame(self: *VisibleClient) ?protocol.OwnedFrame {
         if (!self.source.isInitialized()) return null;
-        return self.source.frame().popFrame();
+        return self.source.frameSource().popFrame();
     }
 
     pub fn readFrame(self: *VisibleClient) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
-        return self.source.readFrame();
+        return self.source.frameSource().readFrame();
     }
 };
 
@@ -120,7 +120,7 @@ pub const PendingWorkerClient = struct {
     fd: c.fd_t = -1,
     active: bool = false,
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     close_after_flush: bool = false,
 
     pub fn start(self: *PendingWorkerClient, daemon_dispatcher: *dispatcher.Dispatcher, fd: c.fd_t) !void {
@@ -180,27 +180,27 @@ pub const PendingWorkerClient = struct {
 
     pub fn queueTerminalEmulatorFrame(self: *PendingWorkerClient, payload: protocol.TerminalEmulatorPayload) !void {
         if (!self.sink.isInitialized()) return error.PendingWorkerClientWriterMissing;
-        try self.sink.frame().writeTerminalEmulatorPayload(payload);
+        try self.sink.writeTerminalEmulatorPayload(payload);
     }
 
     pub fn writeDaemonTunnelPayload(self: *PendingWorkerClient, payload: protocol.DaemonTunnelPayload) !void {
         if (!self.sink.isInitialized()) return error.PendingWorkerClientWriterMissing;
-        try self.sink.frame().writeDaemonTunnelPayload(payload);
+        try self.sink.writeDaemonTunnelPayload(payload);
     }
 
     pub fn readReady(self: *PendingWorkerClient) !dispatch_io.SourceReadStatus {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
-        return self.source.frame().readReady();
+        return self.source.frameSource().readReady();
     }
 
     pub fn popFrame(self: *PendingWorkerClient) ?protocol.OwnedFrame {
         if (!self.source.isInitialized()) return null;
-        return self.source.frame().popFrame();
+        return self.source.frameSource().popFrame();
     }
 
     pub fn readFrame(self: *PendingWorkerClient) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
-        return self.source.readFrame();
+        return self.source.frameSource().readFrame();
     }
 
     fn writeFrame(self: *PendingWorkerClient, message_type: protocol.MessageType, payload: []const u8) !void {
@@ -249,7 +249,7 @@ test "pending worker client drains queued error before close" {
     try pending.queueProtocolError("bad request");
     pending.close_after_flush = true;
     try std.testing.expect(pending.hasPendingWrite());
-    try std.testing.expectEqual(dispatch_io.SinkWriteStatus.drained, try pending.sink.frame().writeReady());
+    try std.testing.expectEqual(dispatch_io.SinkWriteStatus.drained, try pending.sink.writeReady());
     try std.testing.expect(!pending.hasPendingWrite());
 
     var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, pipe[0]);

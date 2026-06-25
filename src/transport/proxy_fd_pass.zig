@@ -163,9 +163,9 @@ const Adapter = struct {
     raw_fd: c.fd_t,
     framed_fd: c.fd_t,
     raw_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    raw_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    raw_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     frame_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    frame_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    frame_sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     raw_read_closed: bool = false,
     raw_write_closed: bool = false,
@@ -262,8 +262,8 @@ const Adapter = struct {
     }
 
     fn drainSinks(self: *Adapter) !void {
-        if (self.raw_sink.hasPendingWrite()) _ = try self.raw_sink.byte().writeReady();
-        if (self.frame_sink.hasPendingWrite()) _ = try self.frame_sink.frame().writeReady();
+        if (self.raw_sink.hasPendingWrite()) _ = try self.raw_sink.writeReady();
+        if (self.frame_sink.hasPendingWrite()) _ = try self.frame_sink.writeReady();
         if (self.pending_raw_delivery_len != 0 and !self.raw_sink.hasPendingWrite()) {
             self.inbound_next_byte +|= @as(u64, @intCast(self.pending_raw_delivery_len));
             self.pending_raw_delivery_len = 0;
@@ -275,7 +275,7 @@ const Adapter = struct {
 
     fn readRaw(self: *Adapter) !void {
         if (self.raw_read_closed or self.frame_sink.hasPendingWrite()) return;
-        const read = self.raw_source.readBytes() orelse return;
+        const read = self.raw_source.byteSource().read() orelse return;
         switch (read) {
             .bytes => |bytes| {
                 try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
@@ -290,7 +290,7 @@ const Adapter = struct {
 
     fn readFrame(self: *Adapter) !void {
         if (self.frame_read_closed or self.raw_sink.hasPendingWrite()) return;
-        const frame = switch (self.frame_source.readFrame() catch |err| switch (err) {
+        const frame = switch (self.frame_source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 self.frame_read_closed = true;
                 return;
@@ -339,7 +339,7 @@ const Adapter = struct {
                     }
                     chunk = chunk[already_delivered..];
                 }
-                try self.raw_sink.byte().writeBytes(chunk);
+                try self.raw_sink.writeBytes(chunk);
                 self.pending_raw_delivery_len = chunk.len;
             },
             .ack => {},
@@ -348,7 +348,7 @@ const Adapter = struct {
 
     fn queueProxyItem(self: *Adapter, item: pb.ProxyStreamItem) !void {
         if (item.payload == null) return error.StreamUnexpectedFrame;
-        try self.frame_sink.frame().writeClientRemotePayload(.{ .proxy = item });
+        try self.frame_sink.writeClientRemotePayload(.{ .proxy = item });
     }
 
     fn closeRawWriteIfReady(self: *Adapter) void {

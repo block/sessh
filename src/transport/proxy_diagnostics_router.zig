@@ -84,7 +84,7 @@ const VisibleConnection = struct {
     fd: c.fd_t = -1,
     guid: []u8,
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
     fn deinit(self: *VisibleConnection, daemon_dispatcher: ?*dispatcher.Dispatcher) void {
@@ -128,7 +128,7 @@ fn readVisibleConnectionInner(
         return;
     }
     while (true) {
-        switch (try connection.source.readFrame()) {
+        switch (try connection.source.frameSource().readFrame()) {
             .blocked => return,
             .eof => {
                 connection.deinit(daemon_dispatcher);
@@ -280,7 +280,7 @@ test "routes diagnostics and retry by proxy guid" {
     const protocol_test_helpers = @import("../protocol/test_helpers.zig");
     const TestSink = struct {
         fd: c.fd_t,
-        writer: dispatch_io.FrameSink,
+        writer: dispatch_io.FrameSinkState,
 
         fn writeFrame(ctx: *anyopaque, daemon_dispatcher: *dispatcher.Dispatcher, frame: protocol.OwnedFrame) !void {
             _ = daemon_dispatcher;
@@ -326,7 +326,7 @@ test "routes diagnostics and retry by proxy guid" {
 
     var stream_sink = TestSink{
         .fd = stream[0],
-        .writer = dispatch_io.FrameSink.init(.{ .allocator = allocator, .fd = -1 }),
+        .writer = dispatch_io.FrameSinkState.init(.{ .allocator = allocator, .fd = -1 }),
     };
     defer stream_sink.writer.deinit();
     try registerStream(.{
@@ -352,7 +352,7 @@ test "routes diagnostics and retry by proxy guid" {
             .payload = stderr_payload,
         },
     });
-    _ = try visible_context.sink.frame().writeReadyTo(visible[0]);
+    _ = try visible_context.sink.writeReadyTo(visible[0]);
 
     var visible_frame = try protocol_test_helpers.readFrameForTest(allocator, visible[1]);
     defer visible_frame.deinit(allocator);

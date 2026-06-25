@@ -28,7 +28,7 @@ pub const Session = struct {
     alive: bool = false,
     pending_plain_output: std.ArrayList(u8) = .empty,
     pending_plain_starts_at_boundary: bool = false,
-    pty_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    pty_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     synchronized_output_since_ms: i64 = 0,
     pty_eof_wait_started_ms: i64 = 0,
 
@@ -68,7 +68,7 @@ pub const Session = struct {
 
     pub fn queuedPtyInputBytes(self: *const Session) usize {
         if (!self.pty_sink.isInitialized()) return 0;
-        return self.pty_sink.byte().pendingBytes();
+        return self.pty_sink.pendingBytes();
     }
 
     pub fn queuePtyInput(self: *Session, bytes: []const u8) !void {

@@ -131,7 +131,7 @@ pub fn printDaemonLog(blocking: core_blocking.Blocking, allocator: std.mem.Alloc
     try subscriber.run();
 }
 
-fn writeDaemonLogRequest(sink: dispatcher.Sink, allocator: std.mem.Allocator) !void {
+fn writeDaemonLogRequest(sink: dispatcher.FrameSink, allocator: std.mem.Allocator) !void {
     const payload = try protocol.encodeClientDaemonPayload(allocator, .{ .log_request = .{} });
     defer allocator.free(payload);
     try sink.writeFrame(.client_daemon, payload);
@@ -144,7 +144,7 @@ const DaemonLogSubscriber = struct {
     daemon_fd: c.fd_t,
     output_fd: c.fd_t,
     source: dispatcher.Source,
-    sink: dispatcher.Sink,
+    sink: dispatcher.FrameSink,
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     err: ?anyerror = null,
 
@@ -226,7 +226,7 @@ fn handleDaemonLogEvent(
         return .done;
     }
     while (true) {
-        switch (try subscriber.source.readFrame()) {
+        switch (try subscriber.source.frameSource().readFrame()) {
             .blocked => return .pending,
             .frame => |frame| {
                 var owned_frame = frame;

@@ -45,7 +45,7 @@ pub const ProxyMuxContext = struct {
     exe: []const u8,
     identity: daemon_identity.DaemonIdentity,
     streams: *std.ArrayList(ProxyMuxStream),
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     daemon_dispatcher: ?*dispatcher.Dispatcher,
 };
 
@@ -67,7 +67,7 @@ pub fn closeProxyMuxStreams(
             });
         } else {
             var moved_stream = stream;
-            moved_stream.endpoint.close(null);
+            moved_stream.endpoint.close();
         }
     }
     streams.deinit(allocator);
@@ -84,11 +84,11 @@ pub fn closeProxyMuxStream(options: CloseProxyMuxStreamOptions) void {
     var moved_stream = options.stream;
     if (moved_stream.endpoint.fd >= 0 and options.send_startup_failed and !moved_stream.cleanup_recorded) {
         sendProxyStartupFailedAndClose(options.allocator, &moved_stream, options.daemon_dispatcher) catch {
-            moved_stream.endpoint.close(options.daemon_dispatcher);
+            moved_stream.endpoint.close();
         };
         return;
     }
-    moved_stream.endpoint.close(options.daemon_dispatcher);
+    moved_stream.endpoint.close();
 }
 
 pub fn handleProxyMuxEnvelope(
@@ -196,8 +196,8 @@ fn handleProxyMuxPayloadOpen(
         .process = daemon_cleanup.makeRemoteProcessIdentity(ctx.identity, canonical),
     } });
     try queueProxyMuxFrame(ctx.mux_writer, protocol.muxEnvelopeOpenOk(stream_id));
-    if (ctx.daemon_dispatcher) |d| {
-        _ = try drainProxyProcessWrites(&ctx.streams.items[index], d);
+    if (ctx.daemon_dispatcher != null) {
+        _ = try drainProxyProcessWrites(&ctx.streams.items[index]);
     }
 }
 
@@ -221,7 +221,7 @@ fn forwardProxyMuxPayloadToProxyRemote(
 
 pub const ForwardProxyRemoteFrameToMuxOptions = struct {
     allocator: std.mem.Allocator,
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream: *ProxyMuxStream,
     frame: *protocol.OwnedFrame,
 };
@@ -240,10 +240,9 @@ pub fn forwardProxyRemoteFrameToMux(options: ForwardProxyRemoteFrameToMuxOptions
                 .proxy => |proxy| proxy,
                 else => return error.StreamUnexpectedFrame,
             };
-            try queueProxyMuxItem(mux_writer, stream.stream_id, protocol.proxyMuxPayloadItem(
-                stream.stream_id,
+            try queueProxyMuxItem(mux_writer, stream.stream_id, protocol.clientRemoteItemPayload(
                 stream.outbound_next_index,
-                proxy_item,
+                .{ .proxy = proxy_item },
             ));
             stream.outbound_next_index +|= 1;
         },
@@ -301,7 +300,7 @@ fn removeProxyMuxStream(
         });
     } else {
         var moved_stream = stream;
-        moved_stream.endpoint.close(null);
+        moved_stream.endpoint.close();
     }
 }
 
@@ -318,7 +317,7 @@ fn sendProxyStartupFailedAndClose(
         "proxy cleanup record was not acknowledged",
     ));
     defer allocator.free(payload);
-    const fd = stream.endpoint.takeFd(daemon_dispatcher);
+    const fd = stream.endpoint.takeFd();
     if (fd < 0) return;
     try one_shot_frame_writer.registerFrameAndClose(.{
         .allocator = allocator,
@@ -331,9 +330,8 @@ fn sendProxyStartupFailedAndClose(
 
 pub fn drainProxyProcessWrites(
     stream: *ProxyMuxStream,
-    daemon_dispatcher: *dispatcher.Dispatcher,
 ) !dispatch_io.SinkWriteStatus {
-    return stream.endpoint.drainWrites(daemon_dispatcher);
+    return stream.endpoint.drainWrites();
 }
 
 fn queueProxyProcessItem(
@@ -352,14 +350,14 @@ fn queueProxyProcessItem(
 }
 
 fn queueProxyMuxFrame(
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     message: pb.DaemonTunnelItem.MuxEnvelope,
 ) !void {
     try mux_writer.writeMuxEnvelope(message);
 }
 
 fn queueProxyMuxItem(
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream_id: u64,
     stream: pb.ClientRemoteItem,
 ) !void {

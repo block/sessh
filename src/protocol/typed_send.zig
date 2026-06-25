@@ -222,40 +222,6 @@ pub fn muxEnvelope(
     };
 }
 
-pub fn terminalMuxPayloadItem(
-    stream_id: u64,
-    index: u64,
-    item: pb.TerminalEmulatorItem,
-) pb.ClientRemoteItem {
-    _ = stream_id;
-    return clientRemoteItemPayload(index, .{ .terminal_emulator = item });
-}
-
-pub fn terminalMuxPayloadFromPayload(
-    stream_id: u64,
-    index: u64,
-    payload: TerminalEmulatorPayload,
-) pb.ClientRemoteItem {
-    return terminalMuxPayloadItem(stream_id, index, terminalEmulatorItem(payload));
-}
-
-pub fn proxyMuxPayloadItem(
-    stream_id: u64,
-    index: u64,
-    item: pb.ProxyStreamItem,
-) pb.ClientRemoteItem {
-    _ = stream_id;
-    return clientRemoteItemPayload(index, .{ .proxy = item });
-}
-
-pub fn proxyMuxPayloadFromPayload(
-    stream_id: u64,
-    index: u64,
-    payload: ProxyStreamPayload,
-) pb.ClientRemoteItem {
-    return proxyMuxPayloadItem(stream_id, index, proxyStreamItem(payload));
-}
-
 pub fn muxEnvelopeReset(
     client_stream_id: u64,
     code: []const u8,
@@ -285,13 +251,17 @@ test "mux envelope builders keep opaque content separate from stream payloads" {
     const eof = muxEnvelopeEof(7);
     try std.testing.expect(eof.message.? == .eof);
 
-    const terminal_payload = terminalMuxPayloadFromPayload(7, 29, .{ .session_hangup_request = .{} });
+    const terminal_payload = clientRemoteItemPayload(29, .{
+        .terminal_emulator = terminalEmulatorItem(.{ .session_hangup_request = .{} }),
+    });
     const payload = terminal_payload.message.?.payload;
     try std.testing.expectEqual(@as(u64, 29), payload.index);
     try std.testing.expect(payload.item.? == .terminal_emulator);
     try std.testing.expect(payload.item.?.terminal_emulator.payload.? == .session_hangup_request);
 
-    const proxy_payload = proxyMuxPayloadItem(8, 31, proxyStreamDataItem(37, "hello"));
+    const proxy_payload = clientRemoteItemPayload(31, .{
+        .proxy = proxyStreamDataItem(37, "hello"),
+    });
     const proxy = proxy_payload.message.?.payload;
     try std.testing.expectEqual(@as(u64, 31), proxy.index);
     try std.testing.expect(proxy.item.? == .proxy);

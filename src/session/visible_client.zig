@@ -496,7 +496,7 @@ const ReconnectTerminalWorkerLoop = struct {
     request: ReconnectTerminalWorkerRequest,
     dispatcher: *dispatcher_mod.Dispatcher,
     source: dispatcher_mod.Source,
-    sink: dispatcher_mod.Sink,
+    sink: dispatcher_mod.FrameSink,
     task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
     cancel_task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
     read_guard: core_fds.StatusFlagsGuard,
@@ -549,7 +549,7 @@ const ReconnectTerminalWorkerLoop = struct {
     fn run(self: *ReconnectTerminalWorkerLoop) !void {
         if (self.cancelled()) return error.ReconnectCancelled;
         self.request.session.pending_repaint.repaint_request_seq = try queueSessionOpen(
-            self.sink.frame(),
+            self.sink,
             terminal.currentWindowSize(),
             self.request.session,
             self.request.transport,
@@ -638,7 +638,7 @@ const ReconnectTerminalWorkerLoop = struct {
     fn step(self: *ReconnectTerminalWorkerLoop) !void {
         if (self.sink.takeWriteError()) |_| return error.RemoteTransportClosed;
         while (true) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return error.RemoteTransportClosed,
                 else => return err,
             }) {
@@ -769,7 +769,7 @@ const ReconnectRepaintWaitLoop = struct {
 
     fn step(self: *ReconnectRepaintWaitLoop) !void {
         while (self.session.pending_repaint.active()) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return error.RemoteTransportClosed,
                 else => return err,
             }) {
@@ -898,7 +898,7 @@ const LocalTransportDiagnosticsDrain = struct {
 
     fn drainReadable(self: *LocalTransportDiagnosticsDrain) !bool {
         while (true) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return true,
                 else => return err,
             }) {
@@ -1118,7 +1118,7 @@ fn sendSessionOpen(
 }
 
 fn queueSessionOpen(
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher_mod.FrameSink,
     size: WindowSize,
     session: *const VisibleClientSessionState,
     transport: ?pb.ClientDaemonItem.SshTransportAcquire,
@@ -1166,7 +1166,7 @@ fn sendTerminalEmulatorOpenForeground(
 }
 
 fn queueTerminalEmulatorOpen(
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher_mod.FrameSink,
     open: pb.TerminalEmulatorItem.Open,
     transport: ?pb.ClientDaemonItem.SshTransportAcquire,
 ) !void {
@@ -1201,7 +1201,7 @@ fn sendTerminalEmulatorPayloadForeground(
 }
 
 fn queueTerminalEmulatorPayload(
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher_mod.FrameSink,
     payload: protocol.TerminalEmulatorPayload,
 ) !void {
     try writer.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
@@ -1319,8 +1319,8 @@ const VisibleTerminalLoop = struct {
     connection_monitor: ConnectionMonitor,
     input_source: dispatcher_mod.Source,
     worker_source: dispatcher_mod.Source,
-    worker_sink: dispatcher_mod.Sink,
-    stdout_sink: dispatcher_mod.Sink,
+    worker_sink: dispatcher_mod.FrameSink,
+    stdout_sink: dispatcher_mod.ByteSink,
 
     fn init(params: VisibleTerminalRun) !VisibleTerminalLoop {
         // The visible terminal loop owns local stdin/stdout and one worker
@@ -1481,7 +1481,7 @@ const VisibleTerminalLoop = struct {
     // consumes one keypress to dismiss the overlay instead of forwarding it to
     // the remote PTY.
     fn handleQueuedInput(self: *VisibleTerminalLoop) !void {
-        const input_unit = self.input_source.readBytes() orelse return;
+        const input_unit = self.input_source.byteSource().read() orelse return;
         const input = switch (input_unit) {
             .bytes => |bytes| bytes,
             .eof => {
@@ -1500,7 +1500,7 @@ const VisibleTerminalLoop = struct {
         if (result.bytes.len > 0) {
             const paste_like = session.paste_like_input_classifier.classify(result.bytes.len);
             try visible_client_messages.writeInputChunks(.{
-                .writer = self.worker_sink.frame(),
+                .writer = self.worker_sink,
                 .bytes = result.bytes,
                 .session = session,
                 .paste_like = paste_like,
@@ -1510,7 +1510,7 @@ const VisibleTerminalLoop = struct {
         if (result.end) |end| switch (end) {
             .disconnect => self.setEnd(try self.finishVisibleClient(clientHangup())),
             .help => try self.enterEscapeHelpOverlay(),
-            .repaint => try visible_client_messages.writeScreenRepaint(self.worker_sink.frame(), session),
+            .repaint => try visible_client_messages.writeScreenRepaint(self.worker_sink, session),
         };
     }
 
@@ -1521,7 +1521,7 @@ const VisibleTerminalLoop = struct {
         }
         const session = self.session;
         try visible_client_messages.maybeWriteResize(.{
-            .writer = self.worker_sink.frame(),
+            .writer = self.worker_sink,
             .last_size = &self.last_size,
             .session = session,
         });
@@ -1550,7 +1550,7 @@ const VisibleTerminalLoop = struct {
 
     fn dismissEscapeHelpOverlay(self: *VisibleTerminalLoop) !void {
         try self.clearEscapeHelpOverlay();
-        try visible_client_messages.writeScreenRepaint(self.worker_sink.frame(), self.session);
+        try visible_client_messages.writeScreenRepaint(self.worker_sink, self.session);
     }
 
     fn clearEscapeHelpOverlay(self: *VisibleTerminalLoop) !void {
@@ -1768,7 +1768,7 @@ fn drainEscapeHelpTerminalWorkerFrames(loop: *VisibleTerminalLoop) !?VisibleClie
 // until the overlay is dismissed and a repaint restores a single screen truth.
 fn handleEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWorkerFrameAction {
     const session = loop.session;
-    var frame = switch (loop.worker_source.readFrame() catch |err| switch (err) {
+    var frame = switch (loop.worker_source.frameSource().readFrame() catch |err| switch (err) {
         error.TruncatedFrame => return .{ .end = .transport_closed },
         else => return err,
     }) {
@@ -1837,7 +1837,7 @@ fn finishVisibleClientAfterTerminalWorkerWriteFailed(loop: *VisibleTerminalLoop)
 // responsiveness monitoring.
 fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWorkerFrameAction {
     const session = loop.session;
-    var frame = switch (loop.worker_source.readFrame() catch |err| switch (err) {
+    var frame = switch (loop.worker_source.frameSource().readFrame() catch |err| switch (err) {
         error.TruncatedFrame => return .{ .end = .transport_closed },
         else => return err,
     }) {
@@ -1854,12 +1854,12 @@ fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalW
             switch (item_payload) {
                 .draw => |draw| {
                     if (!session.pending_repaint.active()) {
-                        try handleDrawMessage(draw, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink.byte(), .restore));
+                        try handleDrawMessage(draw, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
                     }
                     return .handled;
                 },
                 .repaint_response => |response| {
-                    _ = try handleRepaintResponseMessage(response, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink.byte(), .restore));
+                    _ = try handleRepaintResponseMessage(response, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
                     return .handled;
                 },
                 .tty_transcript_chunk => |chunk| {
@@ -1942,7 +1942,7 @@ const DrawApplyContext = struct {
     blocking: core_blocking.Blocking,
     session: *VisibleClientSessionState,
     initial_alignment: InitialAlignmentMode,
-    stdout_sink: ?*dispatch_io.ByteSink = null,
+    stdout_sink: ?dispatcher_mod.ByteSink = null,
 
     fn forSession(blocking: core_blocking.Blocking, session: *VisibleClientSessionState, initial_alignment: InitialAlignmentMode) DrawApplyContext {
         return .{
@@ -1955,7 +1955,7 @@ const DrawApplyContext = struct {
     fn forSessionSink(
         blocking: core_blocking.Blocking,
         session: *VisibleClientSessionState,
-        stdout_sink: *dispatch_io.ByteSink,
+        stdout_sink: dispatcher_mod.ByteSink,
         initial_alignment: InitialAlignmentMode,
     ) DrawApplyContext {
         return .{

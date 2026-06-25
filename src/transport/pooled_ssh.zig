@@ -472,7 +472,7 @@ fn readPooledSshTransportRemoteInner(
 
     if (transport.remote_read_paused) return;
     while (true) {
-        switch (transport.remote_source.readFrame() catch |err| switch (err) {
+        switch (transport.remote_source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
                 return;
@@ -505,7 +505,7 @@ fn readPooledSshTransportBootstrapLine(
     // framed tunnel exists. Accumulate one bounded line at a time from SSH
     // stdout, then feed it to the bootstrap state machine.
     while (transport.bootstrap_line.items.len < 4096) {
-        const read = transport.remote_source.readBytes() orelse return;
+        const read = transport.remote_source.byteSource().read() orelse return;
         switch (read) {
             .eof => {
                 failPooledSshTransportBootstrapRead(daemon_dispatcher, transport, error.EndOfStream);
@@ -627,16 +627,12 @@ fn startPooledSshTransportHandshake(
         .frame,
     );
     sendPooledSshTransportConnectionEvent(daemon_dispatcher, transport, .{ .daemon_connecting = .{} });
-    const request = helloRequest();
-    try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(request), request, pooledHelloWriteKind(request));
-}
-
-fn helloRequest() protocol.hpb.HelloRequest {
-    return .{
+    const request = protocol.hpb.HelloRequest{
         .protocol_major = config.protocol_major,
         .protocol_minor = config.protocol_minor,
         .version = config.version,
     };
+    try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(request), request, pooledHelloWriteKind(request));
 }
 
 fn pooledHelloWriteKind(message: anytype) PooledSshTransportFrameWriteKind {
@@ -656,7 +652,7 @@ fn readPooledSshTransportHandshake(
     // protocol. Complete the hello exchange before activating queued logical
     // clients on the pooled transport.
     while (true) {
-        switch (transport.remote_source.readFrame() catch |err| switch (err) {
+        switch (transport.remote_source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
                 return;
@@ -1171,8 +1167,7 @@ fn ensurePooledSshTransportRemoteWritable(
         // base64 artifact. It can be larger than the default byte-sink bound,
         // but it is still a one-shot startup write rather than unbounded
         // steady-state buffering. Grow this sink only to the current write.
-        const sink = transport.stdin_sink.byte();
-        sink.max_pending_bytes = @max(sink.max_pending_bytes, max_pending_bytes);
+        transport.stdin_sink.ensureMaxPendingBytes(max_pending_bytes);
     }
 }
 
@@ -1243,7 +1238,7 @@ fn readPooledSshTransportClientInner(
     }
 
     while (true) {
-        switch (client.source.readFrame() catch |err| switch (err) {
+        switch (client.source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
                 return;
@@ -1338,9 +1333,9 @@ fn startPooledSshTransportClientFrameWrite(ctx: PooledClientContext, request: Po
     }
     try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
     if (request.attached_bytes.len == 0) {
-        try client.sink.frame().writeFrame(request.message_type, request.payload);
+        try client.sink.writeFrame(request.message_type, request.payload);
     } else {
-        try client.sink.frame().writeFrameWithAttachedBytes(request.message_type, request.payload, request.attached_bytes);
+        try client.sink.writeFrameWithAttachedBytes(request.message_type, request.payload, request.attached_bytes);
     }
     client.write_kind = request.kind;
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
@@ -1372,9 +1367,9 @@ fn startNextQueuedPooledSshTransportClientFrameWrite(ctx: PooledClientContext) !
     defer next.deinit(client.transport.allocator);
     try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
     if (next.attached_bytes.len == 0) {
-        try client.sink.frame().writeFrame(next.message_type, next.payload);
+        try client.sink.writeFrame(next.message_type, next.payload);
     } else {
-        try client.sink.frame().writeFrameWithAttachedBytes(next.message_type, next.payload, next.attached_bytes);
+        try client.sink.writeFrameWithAttachedBytes(next.message_type, next.payload, next.attached_bytes);
     }
     client.write_kind = next.kind;
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
@@ -1963,7 +1958,7 @@ fn sendPooledProxyMuxPayload(
     var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
         transport.allocator,
         client.stream_id,
-        protocol.proxyMuxPayloadItem(client.stream_id, client.outbound_next_index, item),
+        protocol.clientRemoteItemPayload(client.outbound_next_index, .{ .proxy = item }),
     );
     errdefer if (bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
@@ -2015,7 +2010,7 @@ fn sendPooledTerminalMuxPayload(
     var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
         transport.allocator,
         client.stream_id,
-        protocol.terminalMuxPayloadItem(client.stream_id, client.outbound_next_index, item),
+        protocol.clientRemoteItemPayload(client.outbound_next_index, .{ .terminal_emulator = item }),
     );
     errdefer if (bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
@@ -2330,7 +2325,7 @@ fn handlePooledRemoteProcessStarted(
         return;
     };
     try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-    const payload = try mux_tunnel.encodeDaemonTunnelPayload(transport.allocator, .{ .remote_process_recorded = .{
+    const payload = try protocol.encodeDaemonTunnelPayload(transport.allocator, .{ .remote_process_recorded = .{
         .stream_id = started.stream_id,
     } });
     defer transport.allocator.free(payload);
@@ -2352,7 +2347,7 @@ fn startPooledRemoteProcessCleanupRequest(
         "cleanup request sending host={s} guid={s}",
         .{ transport.display_host, remote.guid },
     );
-    const payload = try mux_tunnel.encodeDaemonTunnelPayload(transport.allocator, .{
+    const payload = try protocol.encodeDaemonTunnelPayload(transport.allocator, .{
         .remote_process_cleanup_request = .{ .process = remote.toProto() },
     });
     defer transport.allocator.free(payload);
@@ -2500,7 +2495,7 @@ fn forwardPooledSshTransportStderr(
 ) !void {
     // Fan OpenSSH stderr to visible clients as connection diagnostics.
     while (true) {
-        const read = transport.stderr_source.readBytes() orelse return;
+        const read = transport.stderr_source.byteSource().read() orelse return;
         const bytes = switch (read) {
             .bytes => |bytes| bytes,
             .eof => {
@@ -2518,7 +2513,7 @@ fn forwardPooledSshTransportStderr(
         }
         if (started_write) try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
         if (bytes.len < 4096) return;
-        switch (try transport.stderr_source.byte().readReady()) {
+        switch (try transport.stderr_source.byteSource().readReady()) {
             .ready, .eof => {},
             .blocked, .progress => return,
         }

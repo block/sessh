@@ -156,7 +156,7 @@ pub const ByteSourceOptions = struct {
 /// `writeBytes()` accepts ownership of a copy of the bytes into bounded
 /// internal storage. The dispatcher calls `writeReady()` while the fd is
 /// writable until the stored bytes drain below task watermarks.
-pub const ByteSink = struct {
+pub const ByteSinkState = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     bytes: std.ArrayList(u8) = .empty,
@@ -166,7 +166,7 @@ pub const ByteSink = struct {
     terminal_write_error: ?anyerror = null,
     write_mode: ByteSinkWriteMode = .temporary_nonblocking,
 
-    pub fn init(options: ByteSinkOptions) ByteSink {
+    pub fn init(options: ByteSinkOptions) ByteSinkState {
         return .{
             .allocator = options.allocator,
             .fd = options.fd,
@@ -176,24 +176,24 @@ pub const ByteSink = struct {
         };
     }
 
-    pub fn deinit(self: *ByteSink) void {
+    pub fn deinit(self: *ByteSinkState) void {
         self.bytes.deinit(self.allocator);
         self.* = undefined;
     }
 
-    pub fn pendingBytes(self: *const ByteSink) usize {
+    pub fn pendingBytes(self: *const ByteSinkState) usize {
         return self.bytes.items.len - self.written;
     }
 
-    pub fn hasPendingWrite(self: *const ByteSink) bool {
+    pub fn hasPendingWrite(self: *const ByteSinkState) bool {
         return self.pendingBytes() != 0;
     }
 
-    pub fn belowWatermark(self: *const ByteSink) bool {
+    pub fn belowWatermark(self: *const ByteSinkState) bool {
         return self.pendingBytes() <= self.low_watermark;
     }
 
-    pub fn writeBytes(self: *ByteSink, bytes: []const u8) !void {
+    pub fn writeBytes(self: *ByteSinkState, bytes: []const u8) !void {
         if (self.terminal_write_error != null) return error.ByteSinkFailed;
         if (bytes.len > self.max_pending_bytes or self.pendingBytes() > self.max_pending_bytes - bytes.len) {
             return error.ByteSinkFull;
@@ -205,7 +205,7 @@ pub const ByteSink = struct {
         try self.bytes.appendSlice(self.allocator, bytes);
     }
 
-    pub fn writeReady(self: *ByteSink) !SinkWriteStatus {
+    pub fn writeReady(self: *ByteSinkState) !SinkWriteStatus {
         var made_progress = false;
         while (self.written < self.bytes.items.len) {
             const remaining = self.bytes.items[self.written..];
@@ -224,7 +224,7 @@ pub const ByteSink = struct {
         return .drained;
     }
 
-    fn writeSome(self: *ByteSink, remaining: []const u8) !io.WriteSomeResult {
+    fn writeSome(self: *ByteSinkState, remaining: []const u8) !io.WriteSomeResult {
         return switch (self.write_mode) {
             .temporary_nonblocking => io.writeSomeNonBlocking(self.fd, remaining),
             .poll_ready_blocking => io.writeSome(
@@ -234,15 +234,15 @@ pub const ByteSink = struct {
         };
     }
 
-    pub fn hasWriteError(self: *const ByteSink) bool {
+    pub fn hasWriteError(self: *const ByteSinkState) bool {
         return self.terminal_write_error != null;
     }
 
-    pub fn markWriteError(self: *ByteSink, err: anyerror) void {
+    pub fn markWriteError(self: *ByteSinkState, err: anyerror) void {
         self.terminal_write_error = err;
     }
 
-    pub fn takeWriteError(self: *ByteSink) ?anyerror {
+    pub fn takeWriteError(self: *ByteSinkState) ?anyerror {
         const err = self.terminal_write_error orelse return null;
         self.terminal_write_error = null;
         return err;
@@ -511,7 +511,7 @@ pub const FrameSource = struct {
 /// Callers ask to write logical frames. The sink serializes them one at a time
 /// so protobuf bytes, attached raw bytes, and SCM_RIGHTS descriptor markers
 /// never interleave with bytes from another frame.
-pub const FrameSink = struct {
+pub const FrameSinkState = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     entries: std.ArrayList(FrameSinkEntry) = .empty,
@@ -519,7 +519,7 @@ pub const FrameSink = struct {
     low_watermark: usize,
     terminal_write_error: ?anyerror = null,
 
-    pub fn init(options: FrameSinkOptions) FrameSink {
+    pub fn init(options: FrameSinkOptions) FrameSinkState {
         return .{
             .allocator = options.allocator,
             .fd = options.fd,
@@ -528,28 +528,28 @@ pub const FrameSink = struct {
         };
     }
 
-    pub fn deinit(self: *FrameSink) void {
+    pub fn deinit(self: *FrameSinkState) void {
         for (self.entries.items) |*entry| entry.deinit();
         self.entries.deinit(self.allocator);
         self.* = undefined;
     }
 
-    pub fn hasPendingWrite(self: *const FrameSink) bool {
+    pub fn hasPendingWrite(self: *const FrameSinkState) bool {
         return self.entries.items.len != 0;
     }
 
-    pub fn pendingBytes(self: *const FrameSink) usize {
+    pub fn pendingBytes(self: *const FrameSinkState) usize {
         var total: usize = 0;
         for (self.entries.items) |*entry| total += entry.pendingBytes();
         return total;
     }
 
-    pub fn belowWatermark(self: *const FrameSink) bool {
+    pub fn belowWatermark(self: *const FrameSinkState) bool {
         return self.pendingBytes() <= self.low_watermark;
     }
 
     pub fn writeFrame(
-        self: *FrameSink,
+        self: *FrameSinkState,
         message_type: protocol.MessageType,
         payload: []const u8,
     ) !void {
@@ -559,7 +559,7 @@ pub const FrameSink = struct {
     }
 
     pub fn writeEncoded(
-        self: *FrameSink,
+        self: *FrameSinkState,
         message_type: protocol.MessageType,
         message: anytype,
     ) !void {
@@ -568,14 +568,23 @@ pub const FrameSink = struct {
         try self.writeFrame(message_type, payload);
     }
 
-    pub fn writeFrameBounded(self: *FrameSink, request: BoundedFrameWrite) !void {
+    pub fn writeProtocolError(self: *FrameSinkState, message: []const u8) !void {
+        const payload = try protocol.encodeErrorPayload(self.allocator, .{
+            .code = "PROTOCOL_ERROR",
+            .message = message,
+        });
+        defer self.allocator.free(payload);
+        try self.writeFrame(.error_message, payload);
+    }
+
+    pub fn writeFrameBounded(self: *FrameSinkState, request: BoundedFrameWrite) !void {
         var entry = try FrameSinkEntry.initFrame(self.allocator, request.message_type, request.payload);
         errdefer entry.deinit();
         try self.appendEntry(entry, request.max_pending_bytes);
     }
 
     pub fn writeFrameWithScmRightsFd(
-        self: *FrameSink,
+        self: *FrameSinkState,
         message_type: protocol.MessageType,
         payload: []const u8,
         passed_fd: c.fd_t,
@@ -586,7 +595,7 @@ pub const FrameSink = struct {
     }
 
     pub fn writeFrameWithAttachedBytes(
-        self: *FrameSink,
+        self: *FrameSinkState,
         message_type: protocol.MessageType,
         payload: []const u8,
         attached_bytes: []const u8,
@@ -600,7 +609,7 @@ pub const FrameSink = struct {
         try self.appendEntry(entry, null);
     }
 
-    pub fn writeFrameWithAttachedBytesBounded(self: *FrameSink, request: BoundedAttachedFrameWrite) !void {
+    pub fn writeFrameWithAttachedBytesBounded(self: *FrameSinkState, request: BoundedAttachedFrameWrite) !void {
         var entry = try FrameSinkEntry.initWithAttachedKindAndBytes(self.allocator, .{
             .message_type = request.message_type,
             .payload = request.payload,
@@ -610,7 +619,7 @@ pub const FrameSink = struct {
         try self.appendEntry(entry, request.max_pending_bytes);
     }
 
-    pub fn writeOwnedFrame(self: *FrameSink, frame: *protocol.OwnedFrame) !void {
+    pub fn writeOwnedFrame(self: *FrameSinkState, frame: *protocol.OwnedFrame) !void {
         if (frame.fd) |fd| {
             frame.fd = null;
             try self.writeFrameWithScmRightsFd(frame.message_type, frame.payload, fd);
@@ -622,7 +631,7 @@ pub const FrameSink = struct {
     }
 
     pub fn writeDaemonTunnelPayload(
-        self: *FrameSink,
+        self: *FrameSinkState,
         payload: protocol.DaemonTunnelPayload,
     ) !void {
         const encoded = try protocol.encodeDaemonTunnelPayload(self.allocator, payload);
@@ -631,14 +640,14 @@ pub const FrameSink = struct {
     }
 
     pub fn writeClientRemotePayload(
-        self: *FrameSink,
+        self: *FrameSinkState,
         payload: protocol.ClientRemotePayload,
     ) !void {
         try self.writeClientRemoteItem(protocol.clientRemoteItemPayload(0, payload));
     }
 
     pub fn writeClientRemoteItem(
-        self: *FrameSink,
+        self: *FrameSinkState,
         stream: protocol.pb.ClientRemoteItem,
     ) !void {
         const envelope = try protocol.encodeClientRemoteEnvelopePayload(self.allocator, protocol.clientRemoteEnvelopeContent());
@@ -649,21 +658,21 @@ pub const FrameSink = struct {
     }
 
     pub fn writeTerminalEmulatorPayload(
-        self: *FrameSink,
+        self: *FrameSinkState,
         payload: protocol.TerminalEmulatorPayload,
     ) !void {
         try self.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
     }
 
     pub fn writeMuxEnvelope(
-        self: *FrameSink,
+        self: *FrameSinkState,
         message: pb.DaemonTunnelItem.MuxEnvelope,
     ) !void {
         try self.writeDaemonTunnelPayload(.{ .mux_envelope = message });
     }
 
     pub fn writeMuxEnvelopeItem(
-        self: *FrameSink,
+        self: *FrameSinkState,
         client_stream_id: u64,
         item: protocol.pb.ClientRemoteItem,
     ) !void {
@@ -675,12 +684,12 @@ pub const FrameSink = struct {
         try self.writeFrameWithAttachedBytes(.daemon_tunnel, payload, attached);
     }
 
-    pub fn writeReadyTo(self: *FrameSink, fd: c.fd_t) !SinkWriteStatus {
+    pub fn writeReadyTo(self: *FrameSinkState, fd: c.fd_t) !SinkWriteStatus {
         self.fd = fd;
         return self.writeReady();
     }
 
-    pub fn writeReady(self: *FrameSink) !SinkWriteStatus {
+    pub fn writeReady(self: *FrameSinkState) !SinkWriteStatus {
         var made_progress = false;
         while (self.entries.items.len != 0) {
             const entry = &self.entries.items[0];
@@ -697,7 +706,7 @@ pub const FrameSink = struct {
         return .drained;
     }
 
-    fn appendEntry(self: *FrameSink, entry: FrameSinkEntry, override_limit: ?usize) !void {
+    fn appendEntry(self: *FrameSinkState, entry: FrameSinkEntry, override_limit: ?usize) !void {
         if (self.terminal_write_error != null) return error.FrameSinkFailed;
         const limit = override_limit orelse self.max_pending_bytes;
         const entry_len = entry.pendingBytes();
@@ -707,15 +716,15 @@ pub const FrameSink = struct {
         try self.entries.append(self.allocator, entry);
     }
 
-    pub fn hasWriteError(self: *const FrameSink) bool {
+    pub fn hasWriteError(self: *const FrameSinkState) bool {
         return self.terminal_write_error != null;
     }
 
-    pub fn markWriteError(self: *FrameSink, err: anyerror) void {
+    pub fn markWriteError(self: *FrameSinkState, err: anyerror) void {
         self.terminal_write_error = err;
     }
 
-    pub fn takeWriteError(self: *FrameSink) ?anyerror {
+    pub fn takeWriteError(self: *FrameSinkState) ?anyerror {
         const err = self.terminal_write_error orelse return null;
         self.terminal_write_error = null;
         return err;
@@ -946,7 +955,7 @@ test "byte sink preserves pending byte order" {
         _ = c.close(pipe[1]);
     }
 
-    var sink = ByteSink.init(.{
+    var sink = ByteSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = pipe[1],
         .max_pending_bytes = 64,
@@ -991,7 +1000,7 @@ test "sink defaults are finite" {
 }
 
 test "byte sink write errors are separate from capacity" {
-    var sink = ByteSink.init(.{
+    var sink = ByteSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = -1,
         .max_pending_bytes = 64,
@@ -1015,7 +1024,7 @@ test "frame source and sink preserve frame order" {
         _ = c.close(pipe[1]);
     }
 
-    var sink = FrameSink.init(.{
+    var sink = FrameSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = pipe[1],
     });
@@ -1060,7 +1069,7 @@ test "frame sink rejects writes above its pending limit" {
         _ = c.close(pipe[1]);
     }
 
-    var sink = FrameSink.init(.{
+    var sink = FrameSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = pipe[1],
         .max_pending_bytes = 0,
@@ -1073,7 +1082,7 @@ test "frame sink rejects writes above its pending limit" {
 }
 
 test "frame sink write errors are separate from capacity" {
-    var sink = FrameSink.init(.{
+    var sink = FrameSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = -1,
         .max_pending_bytes = 1024,
@@ -1104,7 +1113,7 @@ test "frame sink can send an SCM_RIGHTS frame" {
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &raw) != 0) return error.SocketPairFailed;
     defer _ = c.close(raw[1]);
 
-    var sink = FrameSink.init(.{
+    var sink = FrameSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = control[0],
     });
@@ -1143,7 +1152,7 @@ test "frame source rejects SCM_RIGHTS on non fd-pass frames" {
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &raw) != 0) return error.SocketPairFailed;
     defer _ = c.close(raw[1]);
 
-    var sink = FrameSink.init(.{
+    var sink = FrameSinkState.init(.{
         .allocator = std.testing.allocator,
         .fd = control[0],
     });

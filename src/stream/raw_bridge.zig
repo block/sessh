@@ -110,7 +110,7 @@ fn runRawBridgeTask(
 const RawDirection = struct {
     write_fd: c.fd_t,
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     read_closed: bool = false,
     write_closed: bool = false,
 
@@ -152,7 +152,7 @@ const RawDirection = struct {
 
     fn readReady(self: *RawDirection) !void {
         if (!self.wantsRead()) return;
-        const read = self.source.readBytes() orelse return;
+        const read = self.source.byteSource().read() orelse return;
         switch (read) {
             .bytes => |bytes| try self.sink.writeBytes(bytes),
             .eof => self.closeReadAndMaybeWrite(),
@@ -240,6 +240,6 @@ test "raw direction keeps pending bytes when destination is backpressured" {
     var direction = try RawDirection.init(dispatcher.get(), .{ .read_fd = pipe[0], .write_fd = pipe[1] });
     defer direction.deinit();
     try direction.sink.writeBytes("pending");
-    try std.testing.expectEqual(dispatch_io.SinkWriteStatus.blocked, try direction.sink.byte().writeReady());
+    try std.testing.expectEqual(dispatch_io.SinkWriteStatus.blocked, try direction.sink.writeReady());
     try std.testing.expect(direction.sink.hasPendingWrite());
 }

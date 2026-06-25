@@ -53,7 +53,7 @@ pub const Reader = struct {
 
     fn ensureFrameSource(self: *Reader, fd: c.fd_t) !void {
         if (self.frame_source.isInitialized()) {
-            if (self.frame_source.frame().fd != fd) @panic("proxy diagnostics Reader reused for a different fd");
+            if (self.frame_source.frameSource().fd != fd) @panic("proxy diagnostics Reader reused for a different fd");
             return;
         }
         self.frame_source = try dispatcher.get().frameSource(fd);
@@ -66,7 +66,7 @@ pub const Reader = struct {
 
     pub fn readReady(self: *Reader, allocator: std.mem.Allocator, fd: c.fd_t) !ReadStatus {
         try self.ensureFrameSource(fd);
-        switch (self.frame_source.readFrame() catch |err| switch (err) {
+        switch (self.frame_source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => return .truncated_frame,
             else => return err,
         }) {

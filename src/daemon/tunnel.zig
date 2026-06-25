@@ -29,7 +29,7 @@ const MuxConnection = struct {
     counted_active: bool = false,
     mux_fd: c.fd_t = -1,
     mux_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    mux_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    mux_sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     remote_streams: MuxRemoteStreams = .{},
 
@@ -316,7 +316,7 @@ fn readMuxConnectionInner(
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !ConnectionEventResult {
     while (true) {
-        var frame = switch (connection.mux_source.readFrame() catch |err| switch (err) {
+        var frame = switch (connection.mux_source.frameSource().readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 daemon_log.infof(connection.allocator, "daemon mux connection closing reason=truncated_frame", .{});
                 connection.deinit(daemon_dispatcher);
@@ -500,8 +500,8 @@ fn proxyMuxContext(connection: *MuxConnection, daemon_dispatcher: ?*dispatcher.D
     };
 }
 
-fn muxWriter(connection: *MuxConnection) *dispatch_io.FrameSink {
-    return connection.mux_sink.frame();
+fn muxWriter(connection: *MuxConnection) dispatcher.FrameSink {
+    return connection.mux_sink;
 }
 
 fn dispatchTerminalMuxEnvelope(
@@ -633,9 +633,9 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     for (pipes) |pipe| {
         try std.testing.expectEqual(@as(usize, 1), try std.posix.write(pipe[1], "x"));
     }
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try first_source.byte().readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try second_source.byte().readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try third_source.byte().readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try first_source.byteSource().readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try second_source.byteSource().readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try third_source.byteSource().readReady());
 
     const first = streams.nextReadySource() orelse return error.ExpectedReadySource;
     switch (first.stream) {
@@ -773,7 +773,7 @@ fn readProxyRemoteInner(
         };
         defer frame.deinit(connection.allocator);
         if (try proxy_worker.handleProxyRemoteControlFrame(connection.allocator, stream, &frame)) {
-            _ = try proxy_worker.drainProxyProcessWrites(stream, daemon_dispatcher);
+            _ = try proxy_worker.drainProxyProcessWrites(stream);
             continue;
         }
         if (try proxy_worker.forwardProxyRemoteFrameToMux(.{

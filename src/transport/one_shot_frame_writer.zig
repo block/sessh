@@ -30,7 +30,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
     if (options.attached_bytes.len == 0) {
         try sink.writeFrame(options.message_type, options.payload);
     } else {
-        try sink.frame().writeFrameWithAttachedBytes(options.message_type, options.payload, options.attached_bytes);
+        try sink.writeFrameWithAttachedBytes(options.message_type, options.payload, options.attached_bytes);
     }
     context.* = .{
         .allocator = options.allocator,
@@ -38,7 +38,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
         .sink = sink,
         .task = undefined,
     };
-    sink = dispatcher.Sink.uninitialized();
+    sink = dispatcher.FrameSink.uninitialized();
 
     errdefer context.sink.deinit();
     context.task = dispatcher.initTask(
@@ -59,7 +59,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
 const OneShotFrameWriter = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
-    sink: dispatcher.Sink,
+    sink: dispatcher.FrameSink,
     task: dispatcher.DispatchTask,
 
     fn close(self: *OneShotFrameWriter) void {

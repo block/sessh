@@ -11,14 +11,6 @@ const foreground_frame_io = @import("../transport/foreground_frame_io.zig");
 
 const hpb = protocol.hpb;
 
-fn helloRequest() hpb.HelloRequest {
-    return .{
-        .protocol_major = config.protocol_major,
-        .protocol_minor = config.protocol_minor,
-        .version = config.version,
-    };
-}
-
 pub fn helloRequestIsCompatible(hello: hpb.HelloRequest) bool {
     return protocol.helloRequestIsCompatible(hello, config.min_protocol_major, config.min_protocol_minor);
 }
@@ -28,7 +20,11 @@ pub fn helloRequestIsCompatible(hello: hpb.HelloRequest) bool {
 // shape, but route all frame IO through the shared foreground helpers so this
 // setup-only poll loop stays explicit and auditable.
 pub fn initiateForegroundClientHandshake(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !void {
-    const request = helloRequest();
+    const request = hpb.HelloRequest{
+        .protocol_major = config.protocol_major,
+        .protocol_minor = config.protocol_minor,
+        .version = config.version,
+    };
     try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(request), request);
     var hello_error = try readHelloReply(blocking, allocator, fd);
     defer if (hello_error) |*err| err.deinit(allocator);
@@ -121,7 +117,11 @@ test "foreground client handshake uses hello exchange" {
 
             const ok = hpb.HelloOk{};
             try foreground_frame_io.writeEncoded(peer.blocking, std.testing.allocator, peer.fd, protocol.helloMessageType(ok), ok);
-            const request = helloRequest();
+            const request = hpb.HelloRequest{
+                .protocol_major = config.protocol_major,
+                .protocol_minor = config.protocol_minor,
+                .version = config.version,
+            };
             try foreground_frame_io.writeEncoded(peer.blocking, std.testing.allocator, peer.fd, protocol.helloMessageType(request), request);
 
             var client_ok = try protocol_test_helpers.readFrameForTest(std.testing.allocator, peer.fd);

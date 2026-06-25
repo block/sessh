@@ -16,7 +16,6 @@ const socket_transport = @import("../transport/socket.zig");
 const proxy_worker = @import("../stream/proxy_worker.zig");
 const daemon_identity = @import("identity.zig");
 const daemon_log = @import("log.zig");
-const dispatch_io = @import("../core/dispatch_io.zig");
 
 const pb = protocol.pb;
 
@@ -191,7 +190,7 @@ pub fn deleteRecordByGuid(allocator: std.mem.Allocator, guid: []const u8) void {
 pub const RemoteProcessCleanupRequestQueuedOptions = struct {
     allocator: std.mem.Allocator,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     identity: daemon_identity.DaemonIdentity,
     request: pb.DaemonTunnelItem.RemoteProcessCleanupRequest,
 };
@@ -398,7 +397,7 @@ fn cleanupGuidOnCurrentDaemon(
 }
 
 fn queueRemoteProcessCleanupResponse(
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     process: pb.DaemonTunnelItem.RemoteProcessIdentity,
     result: CleanupResult,
 ) !void {

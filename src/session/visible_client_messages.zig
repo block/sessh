@@ -1,7 +1,7 @@
 const std = @import("std");
 
 const visible_client_state = @import("visible_client_state.zig");
-const dispatch_io = @import("../core/dispatch_io.zig");
+const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
 const terminal = @import("../tty/terminal.zig");
 
@@ -11,13 +11,13 @@ const VisibleClientSessionState = visible_client_state.VisibleClientSessionState
 const input_chunk_bytes = 1024;
 
 pub const MaybeWriteResizeOptions = struct {
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher.FrameSink,
     last_size: *WindowSize,
     session: *VisibleClientSessionState,
 };
 
 pub const QueueInputChunksOptions = struct {
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher.FrameSink,
     bytes: []const u8,
     session: *VisibleClientSessionState,
     paste_like: bool,
@@ -56,7 +56,7 @@ pub fn maybeWriteResize(options: MaybeWriteResizeOptions) !void {
 }
 
 fn writeResizeWithRepaint(
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher.FrameSink,
     size: WindowSize,
     session: *VisibleClientSessionState,
 ) !void {
@@ -72,7 +72,7 @@ fn writeResizeWithRepaint(
 }
 
 pub fn writeScreenRepaint(
-    writer: *dispatch_io.FrameSink,
+    writer: dispatcher.FrameSink,
     session: *VisibleClientSessionState,
 ) !void {
     try writer.writeTerminalEmulatorPayload(.{ .repaint_request = .{

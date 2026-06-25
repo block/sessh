@@ -74,7 +74,7 @@ const ClientContext = struct {
     active_local_clients: *usize,
     fd: c.fd_t,
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     read_peer_hello_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     read_peer_reply_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     read_initial_request_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
@@ -149,10 +149,6 @@ const ClientContext = struct {
         self.fd = -1;
         self.deinit();
     }
-
-    fn writer(self: *ClientContext) *dispatch_io.FrameSink {
-        return self.sink.frame();
-    }
 };
 
 fn clientTaskCallback(
@@ -196,7 +192,11 @@ fn readPeerHello(
     }
     const ok = hpb.HelloOk{};
     try context.sink.writeEncoded(protocol.helloMessageType(ok), ok);
-    const request = helloRequest();
+    const request = hpb.HelloRequest{
+        .protocol_major = core_config.protocol_major,
+        .protocol_minor = core_config.protocol_minor,
+        .version = core_config.version,
+    };
     try context.sink.writeEncoded(protocol.helloMessageType(request), request);
     try context.read_peer_reply_task.schedule(daemon_dispatcher);
     return .done;
@@ -243,7 +243,7 @@ fn readInitialRequest(
 // next task and let the current one finish.
 fn readReadyClientFrame(context: *ClientContext) !?protocol.OwnedFrame {
     if (context.sink.takeWriteError()) |err| return err;
-    return switch (context.source.frame().takeReadyRead() orelse return error.ExpectedReadyClientFrame) {
+    return switch (context.source.frameSource().takeReadyRead() orelse return error.ExpectedReadyClientFrame) {
         .eof => {
             closeDaemonClient(context, .peer_disconnected);
             return null;
@@ -302,7 +302,7 @@ fn handleInitialDaemonTunnelRequest(
     if (item.payload) |payload| {
         switch (payload) {
             .ping => {
-                try context.writer().writeDaemonTunnelPayload(.{ .pong = .{} });
+                try context.sink.writeDaemonTunnelPayload(.{ .pong = .{} });
                 return .pending;
             },
             .pong => return .pending,
@@ -310,7 +310,7 @@ fn handleInitialDaemonTunnelRequest(
                 try daemon_cleanup.handleRemoteProcessCleanupRequestQueued(.{
                     .allocator = allocator,
                     .daemon_dispatcher = daemon_dispatcher,
-                    .mux_writer = context.writer(),
+                    .mux_writer = context.sink,
                     .identity = context.identity,
                     .request = request,
                 });
@@ -444,29 +444,8 @@ fn finishInitialProtocolError(
     daemon_dispatcher: *dispatcher.Dispatcher,
     message: []const u8,
 ) !dispatch_io.DispatchTaskStatus {
-    try writeProtocolError(context, message);
+    try context.sink.writeProtocolError(message);
     return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
-}
-
-fn helloRequest() hpb.HelloRequest {
-    return .{
-        .protocol_major = core_config.protocol_major,
-        .protocol_minor = core_config.protocol_minor,
-        .version = core_config.version,
-    };
-}
-
-fn writeError(context: *ClientContext, info: protocol.ErrorInfo) !void {
-    const payload = try protocol.encodeErrorPayload(context.allocator, info);
-    defer context.allocator.free(payload);
-    try context.sink.writeFrame(.error_message, payload);
-}
-
-fn writeProtocolError(context: *ClientContext, message: []const u8) !void {
-    try writeError(context, .{
-        .code = "PROTOCOL_ERROR",
-        .message = message,
-    });
 }
 
 test "peer hello task schedules peer reply task" {
@@ -496,7 +475,11 @@ test "peer hello task schedules peer reply task" {
     defer context.deinitDispatcherState();
     try context.read_peer_hello_task.schedule(&d);
 
-    const hello = try protocol.encodePayload(allocator, helloRequest());
+    const hello = try protocol.encodePayload(allocator, hpb.HelloRequest{
+        .protocol_major = core_config.protocol_major,
+        .protocol_minor = core_config.protocol_minor,
+        .version = core_config.version,
+    });
     defer allocator.free(hello);
     try protocol_test_helpers.sendFrameBlocking(socket_pair[1], .hello_request, hello);
 
@@ -535,7 +518,7 @@ test "daemon client final write task flushes final error and closes" {
     var context_open = true;
     errdefer if (context_open) context.deinit();
 
-    try writeProtocolError(context, "bad request");
+    try context.sink.writeProtocolError("bad request");
     try std.testing.expectEqual(dispatch_io.DispatchTaskStatus.done, try finishDaemonClientAfterFinalWrite(context, &d));
     try std.testing.expect(context.close_after_final_write_task.isScheduled());
 

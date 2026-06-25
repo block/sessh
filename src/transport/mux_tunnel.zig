@@ -25,13 +25,6 @@ pub const StreamIdAllocator = struct {
     }
 };
 
-pub fn encodeDaemonTunnelPayload(
-    allocator: std.mem.Allocator,
-    payload: protocol.DaemonTunnelPayload,
-) ![]u8 {
-    return protocol.encodeDaemonTunnelPayload(allocator, payload);
-}
-
 pub fn encodeMuxEnvelopeFrameBytes(
     allocator: std.mem.Allocator,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
@@ -45,7 +38,7 @@ pub fn encodeMuxEnvelopePayload(
     allocator: std.mem.Allocator,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
 ) ![]u8 {
-    return encodeDaemonTunnelPayload(allocator, .{ .mux_envelope = mux_frame });
+    return protocol.encodeDaemonTunnelPayload(allocator, .{ .mux_envelope = mux_frame });
 }
 
 pub fn encodeMuxEnvelopeContentFrameBytes(

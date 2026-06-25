@@ -26,7 +26,7 @@ pub fn activeSubscriberCount() usize {
 const Subscriber = struct {
     fd: c.fd_t,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    sink: dispatcher.Sink,
+    sink: dispatcher.FrameSink,
     write_task: dispatcher.DispatchTask,
 
     fn deinit(self: *Subscriber) void {

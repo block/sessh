@@ -8,14 +8,13 @@ const dispatch_io = @import("../core/dispatch_io.zig");
 pub const Endpoint = struct {
     fd: c.fd_t = -1,
     source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
 
     pub fn active(self: *const Endpoint) bool {
         return self.fd >= 0;
     }
 
-    pub fn close(self: *Endpoint, daemon_dispatcher: ?*dispatcher.Dispatcher) void {
-        _ = daemon_dispatcher;
+    pub fn close(self: *Endpoint) void {
         self.source.deinit();
         self.sink.deinit();
         if (self.fd >= 0) {
@@ -24,8 +23,7 @@ pub const Endpoint = struct {
         }
     }
 
-    pub fn takeFd(self: *Endpoint, daemon_dispatcher: ?*dispatcher.Dispatcher) c.fd_t {
-        _ = daemon_dispatcher;
+    pub fn takeFd(self: *Endpoint) c.fd_t {
         self.source.deinit();
         self.sink.deinit();
         const fd = self.fd;
@@ -47,34 +45,33 @@ pub const Endpoint = struct {
         self.sink = try daemon_dispatcher.frameSink(.{ .allocator = allocator, .fd = self.fd });
     }
 
-    pub fn drainWrites(self: *Endpoint, daemon_dispatcher: *dispatcher.Dispatcher) !dispatch_io.SinkWriteStatus {
-        _ = daemon_dispatcher;
+    pub fn drainWrites(self: *Endpoint) !dispatch_io.SinkWriteStatus {
         if (!self.sink.isInitialized()) return .drained;
-        return self.sink.frame().writeReady();
+        return self.sink.writeReady();
     }
 
     pub fn readFrame(self: *Endpoint) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.WorkerEndpointReaderMissing;
-        return self.source.readFrame();
+        return self.source.frameSource().readFrame();
     }
 
     pub fn writeFrame(self: *Endpoint, message_type: protocol.MessageType, payload: []const u8) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeFrame(message_type, payload);
+        try self.sink.writeFrame(message_type, payload);
     }
 
     pub fn writeMuxEnvelope(self: *Endpoint, message: protocol.pb.DaemonTunnelItem.MuxEnvelope) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeMuxEnvelope(message);
+        try self.sink.writeMuxEnvelope(message);
     }
 
     pub fn writeClientRemoteItem(self: *Endpoint, stream: protocol.pb.ClientRemoteItem) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeClientRemoteItem(stream);
+        try self.sink.writeClientRemoteItem(stream);
     }
 
     pub fn writeDaemonTunnelPayload(self: *Endpoint, payload: protocol.DaemonTunnelPayload) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeDaemonTunnelPayload(payload);
+        try self.sink.writeDaemonTunnelPayload(payload);
     }
 };

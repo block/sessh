@@ -169,7 +169,7 @@ pub const Source = struct {
         self.* = Source.uninitialized();
     }
 
-    pub fn byte(self: Source) *dispatch_io.ByteSource {
+    pub fn byteSource(self: Source) *dispatch_io.ByteSource {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale ByteSource");
         return switch (storage.*) {
             .byte => |source| source,
@@ -177,20 +177,12 @@ pub const Source = struct {
         };
     }
 
-    pub fn frame(self: Source) *dispatch_io.FrameSource {
+    pub fn frameSource(self: Source) *dispatch_io.FrameSource {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale FrameSource");
         return switch (storage.*) {
             .frame => |source| source,
             else => @panic("source is not FrameSource"),
         };
-    }
-
-    pub fn readBytes(self: Source) ?dispatch_io.ByteSource.Read {
-        return self.byte().read();
-    }
-
-    pub fn readFrame(self: Source) !dispatch_io.FrameSource.Read {
-        return self.frame().readFrame();
     }
 
     pub fn setFdEvents(self: Source, events: FdEvents) void {
@@ -243,8 +235,8 @@ fn sourceStorage(source: Source) ?*SourceStorage {
 // treats byte and frame sinks uniformly for scheduling, but the sink itself
 // owns the protocol-specific write state.
 const SinkStorage = union(enum) {
-    byte: *dispatch_io.ByteSink,
-    frame: *dispatch_io.FrameSink,
+    byte: *dispatch_io.ByteSinkState,
+    frame: *dispatch_io.FrameSinkState,
 
     fn sinkFd(self: *const SinkStorage) c.fd_t {
         return switch (self.*) {
@@ -360,38 +352,6 @@ pub const Sink = struct {
         self.* = Sink.uninitialized();
     }
 
-    pub fn byte(self: Sink) *dispatch_io.ByteSink {
-        const storage = sinkStorage(self) orelse @panic("uninitialized or stale ByteSink");
-        return switch (storage.*) {
-            .byte => |sink| sink,
-            else => @panic("sink is not ByteSink"),
-        };
-    }
-
-    pub fn frame(self: Sink) *dispatch_io.FrameSink {
-        const storage = sinkStorage(self) orelse @panic("uninitialized or stale FrameSink");
-        return switch (storage.*) {
-            .frame => |sink| sink,
-            else => @panic("sink is not FrameSink"),
-        };
-    }
-
-    pub fn writeBytes(self: Sink, bytes: []const u8) !void {
-        try self.byte().writeBytes(bytes);
-    }
-
-    pub fn writeFrame(self: Sink, message_type: protocol.MessageType, payload: []const u8) !void {
-        try self.frame().writeFrame(message_type, payload);
-    }
-
-    pub fn writeEncoded(self: Sink, message_type: protocol.MessageType, message: anytype) !void {
-        try self.frame().writeEncoded(message_type, message);
-    }
-
-    pub fn writeOwnedFrame(self: Sink, owned_frame: *protocol.OwnedFrame) !void {
-        try self.frame().writeOwnedFrame(owned_frame);
-    }
-
     pub fn hasPendingWrite(self: Sink) bool {
         const storage = sinkStorage(self) orelse return false;
         return storage.hasPendingWrite();
@@ -443,6 +403,249 @@ pub const Sink = struct {
         storage.markWriteError(err);
     }
 };
+
+pub const ByteSink = struct {
+    sink: Sink = .{},
+
+    pub fn uninitialized() ByteSink {
+        return .{};
+    }
+
+    pub fn asSink(self: ByteSink) Sink {
+        return self.sink;
+    }
+
+    pub fn isInitialized(self: ByteSink) bool {
+        return self.sink.isInitialized();
+    }
+
+    pub fn eql(self: ByteSink, other: ByteSink) bool {
+        return self.sink.eql(other.sink);
+    }
+
+    pub fn deinit(self: *ByteSink) void {
+        self.sink.deinit();
+        self.* = ByteSink.uninitialized();
+    }
+
+    pub fn pendingBytes(self: ByteSink) usize {
+        return self.ptr().pendingBytes();
+    }
+
+    pub fn writeBytes(self: ByteSink, bytes: []const u8) !void {
+        try self.ptr().writeBytes(bytes);
+    }
+
+    pub fn writeReady(self: ByteSink) !dispatch_io.SinkWriteStatus {
+        return self.ptr().writeReady();
+    }
+
+    pub fn ensureMaxPendingBytes(self: ByteSink, min_pending_bytes: usize) void {
+        const state = self.ptr();
+        state.max_pending_bytes = @max(state.max_pending_bytes, min_pending_bytes);
+    }
+
+    pub fn hasPendingWrite(self: ByteSink) bool {
+        return self.sink.hasPendingWrite();
+    }
+
+    pub fn belowWatermark(self: ByteSink) bool {
+        return self.sink.belowWatermark();
+    }
+
+    pub fn hasWriteError(self: ByteSink) bool {
+        return self.sink.hasWriteError();
+    }
+
+    pub fn takeWriteError(self: ByteSink) ?anyerror {
+        return self.ptr().takeWriteError();
+    }
+
+    pub fn finalWriteStatus(self: ByteSink) FinalWriteStatus {
+        return self.sink.finalWriteStatus();
+    }
+
+    pub fn descriptor(self: ByteSink) ?c.fd_t {
+        return self.sink.descriptor();
+    }
+
+    fn markWriteError(self: ByteSink, err: anyerror) void {
+        self.sink.markWriteError(err);
+    }
+
+    fn ptr(self: ByteSink) *dispatch_io.ByteSinkState {
+        const storage = sinkStorage(self.sink) orelse @panic("uninitialized or stale ByteSink");
+        return switch (storage.*) {
+            .byte => |sink| sink,
+            else => unreachable,
+        };
+    }
+};
+
+pub const FrameSink = struct {
+    sink: Sink = .{},
+
+    pub fn uninitialized() FrameSink {
+        return .{};
+    }
+
+    pub fn asSink(self: FrameSink) Sink {
+        return self.sink;
+    }
+
+    pub fn isInitialized(self: FrameSink) bool {
+        return self.sink.isInitialized();
+    }
+
+    pub fn eql(self: FrameSink, other: FrameSink) bool {
+        return self.sink.eql(other.sink);
+    }
+
+    pub fn deinit(self: *FrameSink) void {
+        self.sink.deinit();
+        self.* = FrameSink.uninitialized();
+    }
+
+    pub fn pendingBytes(self: FrameSink) usize {
+        return self.ptr().pendingBytes();
+    }
+
+    pub fn writeFrame(
+        self: FrameSink,
+        message_type: protocol.MessageType,
+        payload: []const u8,
+    ) !void {
+        try self.ptr().writeFrame(message_type, payload);
+    }
+
+    pub fn writeEncoded(
+        self: FrameSink,
+        message_type: protocol.MessageType,
+        message: anytype,
+    ) !void {
+        try self.ptr().writeEncoded(message_type, message);
+    }
+
+    pub fn writeProtocolError(self: FrameSink, message: []const u8) !void {
+        try self.ptr().writeProtocolError(message);
+    }
+
+    pub fn writeFrameBounded(self: FrameSink, request: dispatch_io.BoundedFrameWrite) !void {
+        try self.ptr().writeFrameBounded(request);
+    }
+
+    pub fn writeFrameWithAttachedBytes(
+        self: FrameSink,
+        message_type: protocol.MessageType,
+        payload: []const u8,
+        attached_bytes: []const u8,
+    ) !void {
+        try self.ptr().writeFrameWithAttachedBytes(message_type, payload, attached_bytes);
+    }
+
+    pub fn writeFrameWithAttachedBytesBounded(self: FrameSink, request: dispatch_io.BoundedAttachedFrameWrite) !void {
+        try self.ptr().writeFrameWithAttachedBytesBounded(request);
+    }
+
+    pub fn writeOwnedFrame(self: FrameSink, owned_frame: *protocol.OwnedFrame) !void {
+        try self.ptr().writeOwnedFrame(owned_frame);
+    }
+
+    pub fn writeDaemonTunnelPayload(
+        self: FrameSink,
+        payload: protocol.DaemonTunnelPayload,
+    ) !void {
+        try self.ptr().writeDaemonTunnelPayload(payload);
+    }
+
+    pub fn writeClientRemotePayload(
+        self: FrameSink,
+        payload: protocol.ClientRemotePayload,
+    ) !void {
+        try self.ptr().writeClientRemotePayload(payload);
+    }
+
+    pub fn writeClientRemoteItem(
+        self: FrameSink,
+        item: protocol.pb.ClientRemoteItem,
+    ) !void {
+        try self.ptr().writeClientRemoteItem(item);
+    }
+
+    pub fn writeTerminalEmulatorPayload(
+        self: FrameSink,
+        payload: protocol.TerminalEmulatorPayload,
+    ) !void {
+        try self.ptr().writeTerminalEmulatorPayload(payload);
+    }
+
+    pub fn writeMuxEnvelope(
+        self: FrameSink,
+        message: protocol.pb.DaemonTunnelItem.MuxEnvelope,
+    ) !void {
+        try self.ptr().writeMuxEnvelope(message);
+    }
+
+    pub fn writeMuxEnvelopeItem(
+        self: FrameSink,
+        client_stream_id: u64,
+        item: protocol.pb.ClientRemoteItem,
+    ) !void {
+        try self.ptr().writeMuxEnvelopeItem(client_stream_id, item);
+    }
+
+    pub fn writeReadyTo(self: FrameSink, fd: c.fd_t) !dispatch_io.SinkWriteStatus {
+        return self.ptr().writeReadyTo(fd);
+    }
+
+    pub fn writeReady(self: FrameSink) !dispatch_io.SinkWriteStatus {
+        return self.ptr().writeReady();
+    }
+
+    pub fn hasPendingWrite(self: FrameSink) bool {
+        return self.sink.hasPendingWrite();
+    }
+
+    pub fn belowWatermark(self: FrameSink) bool {
+        return self.sink.belowWatermark();
+    }
+
+    pub fn hasWriteError(self: FrameSink) bool {
+        return self.sink.hasWriteError();
+    }
+
+    pub fn takeWriteError(self: FrameSink) ?anyerror {
+        return self.ptr().takeWriteError();
+    }
+
+    pub fn finalWriteStatus(self: FrameSink) FinalWriteStatus {
+        return self.sink.finalWriteStatus();
+    }
+
+    pub fn descriptor(self: FrameSink) ?c.fd_t {
+        return self.sink.descriptor();
+    }
+
+    fn markWriteError(self: FrameSink, err: anyerror) void {
+        self.sink.markWriteError(err);
+    }
+
+    fn ptr(self: FrameSink) *dispatch_io.FrameSinkState {
+        const storage = sinkStorage(self.sink) orelse @panic("uninitialized or stale FrameSink");
+        return switch (storage.*) {
+            .frame => |sink| sink,
+            else => unreachable,
+        };
+    }
+};
+
+fn genericSink(sink: anytype) Sink {
+    return switch (@TypeOf(sink)) {
+        Sink => sink,
+        ByteSink, FrameSink => sink.asSink(),
+        else => @compileError("expected dispatcher Sink, ByteSink, or FrameSink"),
+    };
+}
 
 fn sinkStorage(sink: Sink) ?*SinkStorage {
     const handle = sink.handle orelse return null;
@@ -536,13 +739,13 @@ pub const DispatchTask = struct {
         try self.sources.append(self.allocator, source);
     }
 
-    pub fn requireSinkCapacity(self: *DispatchTask, sink: Sink) !void {
-        const dependency = try self.requireSinkDependency(sink);
+    pub fn requireSinkCapacity(self: *DispatchTask, sink: anytype) !void {
+        const dependency = try self.requireSinkDependency(genericSink(sink));
         dependency.capacity = true;
     }
 
-    pub fn requireSinkDrain(self: *DispatchTask, sink: Sink) !void {
-        const dependency = try self.requireSinkDependency(sink);
+    pub fn requireSinkDrain(self: *DispatchTask, sink: anytype) !void {
+        const dependency = try self.requireSinkDependency(genericSink(sink));
         dependency.drain = true;
     }
 
@@ -801,39 +1004,39 @@ pub const Dispatcher = struct {
         return .{ .handle = handle };
     }
 
-    pub fn byteSink(self: *Dispatcher, options: dispatch_io.ByteSinkOptions) !Sink {
+    pub fn byteSink(self: *Dispatcher, options: dispatch_io.ByteSinkOptions) !ByteSink {
         // Dispatcher sinks own queued write state. Low-level write helpers
         // decide temporary would-block versus terminal failure without requiring
         // persistent non-blocking mode on borrowed fds.
         if (self.sinkHandleForFd(options.fd)) |sink| {
             const storage = sinkStorage(sink).?;
             if (storage.sinkKind() != .byte) @panic("fd already registered as non-byte Sink");
-            return sink;
+            return .{ .sink = sink };
         }
-        const sink = try self.allocator.create(dispatch_io.ByteSink);
+        const sink = try self.allocator.create(dispatch_io.ByteSinkState);
         errdefer self.allocator.destroy(sink);
-        sink.* = dispatch_io.ByteSink.init(options);
+        sink.* = dispatch_io.ByteSinkState.init(options);
         errdefer sink.deinit();
 
         const handle = try self.sink_slots.add(.{ .byte = sink });
-        return .{ .handle = handle };
+        return .{ .sink = .{ .handle = handle } };
     }
 
-    pub fn frameSink(self: *Dispatcher, options: dispatch_io.FrameSinkOptions) !Sink {
+    pub fn frameSink(self: *Dispatcher, options: dispatch_io.FrameSinkOptions) !FrameSink {
         // See byteSink: frame sinks serialize protocol writes without taking
         // ownership of fd status flags.
         if (self.sinkHandleForFd(options.fd)) |sink| {
             const storage = sinkStorage(sink).?;
             if (storage.sinkKind() != .frame) @panic("fd already registered as non-frame Sink");
-            return sink;
+            return .{ .sink = sink };
         }
-        const sink = try self.allocator.create(dispatch_io.FrameSink);
+        const sink = try self.allocator.create(dispatch_io.FrameSinkState);
         errdefer self.allocator.destroy(sink);
-        sink.* = dispatch_io.FrameSink.init(options);
+        sink.* = dispatch_io.FrameSinkState.init(options);
         errdefer sink.deinit();
 
         const handle = try self.sink_slots.add(.{ .frame = sink });
-        return .{ .handle = handle };
+        return .{ .sink = .{ .handle = handle } };
     }
 
     pub fn stop(self: *Dispatcher) void {
@@ -1172,7 +1375,7 @@ test "dispatcher runs task when byte source has bytes" {
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = d;
             _ = task;
-            switch (self.source.readBytes() orelse return error.ExpectedSourceRead) {
+            switch (self.source.byteSource().read() orelse return error.ExpectedSourceRead) {
                 .bytes => |bytes| self.value = bytes,
                 .eof => return error.UnexpectedEof,
             }
@@ -1240,7 +1443,7 @@ test "dispatcher dispatches fd source readability" {
 
 test "dispatcher wakes any-ready task after sink drains" {
     const Context = struct {
-        sink: Sink,
+        sink: ByteSink,
         runs: usize = 0,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
@@ -1281,7 +1484,7 @@ test "dispatcher wakes any-ready task after sink drains" {
 
 test "sink-only all-ready task runs when sink is drained" {
     const Context = struct {
-        sink: Sink,
+        sink: ByteSink,
         runs: usize = 0,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
@@ -1313,7 +1516,7 @@ test "sink-only all-ready task runs when sink is drained" {
 
 test "sink-only all-ready task waits while sink has pending output" {
     const Context = struct {
-        sink: Sink,
+        sink: ByteSink,
         runs: usize = 0,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
@@ -1350,7 +1553,7 @@ test "sink-only all-ready task waits while sink has pending output" {
 
 test "sink write error wakes owner without granting capacity" {
     const Context = struct {
-        sink: Sink,
+        sink: ByteSink,
         saw_error: bool = false,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {

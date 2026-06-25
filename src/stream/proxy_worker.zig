@@ -141,9 +141,9 @@ const StreamActiveClient = struct {
     state: *StreamState,
     transport_fds: TransportFds,
     transport_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    transport_writer: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    transport_writer: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     local_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    local_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
+    local_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     reconnect_input_source: dispatcher.Source = dispatcher.Source.uninitialized(),
     replacement_source: dispatcher.Source = dispatcher.Source.uninitialized(),
     interrupt_source: dispatcher.Source = dispatcher.Source.uninitialized(),
@@ -181,7 +181,7 @@ const StreamActiveClient = struct {
                 .fd = options.sink.fd,
                 .max_pending_bytes = max_chunk_bytes,
                 .low_watermark = 0,
-            }) else dispatcher.Sink.uninitialized(),
+            }) else dispatcher.ByteSink.uninitialized(),
             .reconnect_input_source = if (options.reconnect_input_fd >= 0) try d.byteSource(options.reconnect_input_fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
             .replacement_source = if (options.replacement_listen_fd >= 0) try d.fdSource(options.replacement_listen_fd, .{ .readable = true }) else dispatcher.Source.uninitialized(),
             .control_reader = proxy_diagnostics.Reader.init(state.allocator),
@@ -189,7 +189,10 @@ const StreamActiveClient = struct {
             .liveness = StreamLiveness.init(now_ms),
         };
         errdefer client.deinit();
-        client.queueResumeMessage(if (options.send_proxy_open) .send_proxy_open else .resume_only) catch return error.StreamTransportClosed;
+        // Client/daemon proxy IPC is socket ordered. Replacements rebuild the
+        // stream with a fresh proxy open; daemon-to-daemon mux replay is owned
+        // below this boundary.
+        if (options.send_proxy_open) client.writeProxyOpen() catch return error.StreamTransportClosed;
         state.peer_ready = true;
         client.queuePending() catch return error.StreamTransportClosed;
         _ = client.drainTransportWrites() catch {};
@@ -218,7 +221,7 @@ const StreamActiveClient = struct {
 
     fn writeDaemonTunnelPayload(self: *StreamActiveClient, payload: protocol.DaemonTunnelPayload) !void {
         self.ensureTransportWriter();
-        try self.transport_writer.frame().writeDaemonTunnelPayload(payload);
+        try self.transport_writer.writeDaemonTunnelPayload(payload);
     }
 
     fn writeProxyStreamItem(self: *StreamActiveClient, item: pb.ProxyStreamItem) !void {
@@ -227,7 +230,7 @@ const StreamActiveClient = struct {
             self.outbound_item_next,
             .{ .proxy = item },
         );
-        try self.transport_writer.frame().writeClientRemoteItem(frame);
+        try self.transport_writer.writeClientRemoteItem(frame);
         self.outbound_item_next +|= 1;
     }
 
@@ -244,24 +247,7 @@ const StreamActiveClient = struct {
             protocol.clientRemoteEnvelopeOpen(request);
         const payload = try protocol.encodeClientRemoteEnvelopePayload(self.state.allocator, envelope);
         defer self.state.allocator.free(payload);
-        try self.transport_writer.frame().writeFrame(.client_remote, payload);
-    }
-
-    const ResumeMessageMode = enum {
-        resume_only,
-        send_proxy_open,
-    };
-
-    fn queueResumeMessage(self: *StreamActiveClient, mode: ResumeMessageMode) !void {
-        // Client/daemon proxy IPC is socket ordered. Replacements rebuild the
-        // stream with a fresh proxy open; daemon-to-daemon mux replay is owned
-        // below this boundary.
-        if (mode != .send_proxy_open) return;
-        try self.writeProxyOpen();
-    }
-
-    fn queueOpenOk(self: *StreamActiveClient) !void {
-        _ = self;
+        try self.transport_writer.writeFrame(.client_remote, payload);
     }
 
     fn queueAck(self: *StreamActiveClient, offset: u64) !void {
@@ -323,7 +309,7 @@ const StreamActiveClient = struct {
 
     fn drainTransportWrites(self: *StreamActiveClient) !dispatch_io.SinkWriteStatus {
         if (!self.transport_writer.isInitialized()) return .drained;
-        const status = try self.transport_writer.frame().writeReady();
+        const status = try self.transport_writer.writeReady();
         if (status == .drained) {
             self.shutdownTransportWriteIfReady();
         }
@@ -352,7 +338,7 @@ const StreamActiveClient = struct {
         var made_progress = false;
         var ack_needed = false;
         if (self.local_sink.isInitialized() and self.local_sink.hasPendingWrite()) {
-            switch (try self.local_sink.byte().writeReady()) {
+            switch (try self.local_sink.writeReady()) {
                 .blocked => {},
                 .progress, .drained => made_progress = true,
             }
@@ -376,7 +362,7 @@ const StreamActiveClient = struct {
                 try self.local_sink.writeBytes(pending[0..len]);
                 self.pending_sink_delivery_len = len;
                 made_progress = true;
-                _ = try self.local_sink.byte().writeReady();
+                _ = try self.local_sink.writeReady();
                 continue;
             }
 
@@ -527,7 +513,7 @@ const StreamActiveClient = struct {
         }
 
         if (self.transport_source.hasReadyUnit()) {
-            const frame = switch (self.transport_source.readFrame() catch return .transport_closed) {
+            const frame = switch (self.transport_source.frameSource().readFrame() catch return .transport_closed) {
                 .blocked => return .idle,
                 .eof => return try handleTransportEof(self),
                 .frame => |frame_value| frame_value,
@@ -576,7 +562,7 @@ const StreamActiveClient = struct {
 
     fn readLocalSource(self: *StreamActiveClient) !bool {
         if (!self.local_source.isInitialized()) return false;
-        const read = self.local_source.readBytes() orelse return false;
+        const read = self.local_source.byteSource().read() orelse return false;
         switch (read) {
             .bytes => |bytes| try appendStreamSourceBytes(self.state, self.options.source, bytes),
             .eof => {
@@ -591,7 +577,7 @@ const StreamActiveClient = struct {
         if (!self.local_source.isInitialized()) return;
         while (!self.state.outbound.outbound_eof and self.state.bufferedBytes() < max_buffered_bytes) {
             if (!self.local_source.hasReadyUnit()) {
-                switch (try self.local_source.byte().readReady()) {
+                switch (try self.local_source.byteSource().readReady()) {
                     .blocked, .progress => break,
                     .ready, .eof => {},
                 }
@@ -672,7 +658,7 @@ fn readStreamSourceFromDispatcher(
     source: dispatcher.Source,
 ) !bool {
     if (state.outbound.outbound_eof) return false;
-    switch (source.readBytes() orelse return false) {
+    switch (source.byteSource().read() orelse return false) {
         .bytes => |bytes| try appendStreamSourceBytes(state, stream_source, bytes),
         .eof => {
             state.source_eof = true;
@@ -689,7 +675,7 @@ fn drainStreamSourceFromDispatcher(
 ) !void {
     while (!state.outbound.outbound_eof and state.bufferedBytes() < max_buffered_bytes) {
         if (!source.hasReadyUnit()) {
-            switch (try source.byte().readReady()) {
+            switch (try source.byteSource().readReady()) {
                 .blocked, .progress => break,
                 .ready, .eof => {},
             }
@@ -1611,7 +1597,7 @@ fn readReconnectInputSource(
     source: dispatcher.Source,
     input_control: *StreamInputControl,
 ) StreamControlAction {
-    switch (source.readBytes() orelse return input_control.consumeAction()) {
+    switch (source.byteSource().read() orelse return input_control.consumeAction()) {
         .bytes => |bytes| {
             var filtered: [max_chunk_bytes]u8 = undefined;
             const filtered_bytes = input_control.filter(bytes, &filtered);
@@ -1629,7 +1615,7 @@ fn readReconnectControlSource(
     source: dispatcher.Source,
     input_control: *StreamInputControl,
 ) void {
-    switch (source.readBytes() orelse return) {
+    switch (source.byteSource().read() orelse return) {
         .bytes => |bytes| input_control.observeControlOnly(bytes),
         .eof => {},
     }
@@ -1714,14 +1700,14 @@ const test_support = if (builtin.is_test) struct {
                 .write = transport_write_fd,
             },
             .transport_source = if (transport_read_fd >= 0) try d.frameSource(transport_read_fd) else dispatcher.Source.uninitialized(),
-            .transport_writer = if (transport_write_fd >= 0) try d.frameSink(.{ .allocator = std.testing.allocator, .fd = transport_write_fd }) else dispatcher.Sink.uninitialized(),
+            .transport_writer = if (transport_write_fd >= 0) try d.frameSink(.{ .allocator = std.testing.allocator, .fd = transport_write_fd }) else dispatcher.FrameSink.uninitialized(),
             .local_source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
             .local_sink = if (options.sink.fd >= 0) try d.byteSink(.{
                 .allocator = std.testing.allocator,
                 .fd = options.sink.fd,
                 .max_pending_bytes = max_chunk_bytes,
                 .low_watermark = 0,
-            }) else dispatcher.Sink.uninitialized(),
+            }) else dispatcher.ByteSink.uninitialized(),
             .control_reader = proxy_diagnostics.Reader.init(std.testing.allocator),
             .options = options,
             .liveness = StreamLiveness.init(1_000),

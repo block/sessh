@@ -1091,7 +1091,7 @@ fn createSession(
         .reap_ms = spec.reap_ms,
         .alive = true,
     };
-    pty_sink = dispatcher.Sink.uninitialized();
+    pty_sink = dispatcher.ByteSink.uninitialized();
     try session.setId(spec.session_guid);
     terminal_worker.started_session = true;
     return session;
@@ -1136,7 +1136,7 @@ fn connectVisibleClient(options: ConnectVisibleClientOptions) !void {
         .capture_tty_transcript = capture_tty_transcript,
     };
     source = dispatcher.Source.uninitialized();
-    sink = dispatcher.Sink.uninitialized();
+    sink = dispatcher.FrameSink.uninitialized();
     visible_client.presentation.setViewportOffset(resize.viewport_offset);
     errdefer {
         visible_client.source.deinit();
@@ -1186,7 +1186,7 @@ fn drainSessionOutput(terminal_worker: *TerminalWorker, source: dispatcher.Sourc
     if (!session.alive) return;
 
     var saw_bytes = false;
-    while (source.readBytes()) |read| {
+    while (source.byteSource().read()) |read| {
         switch (read) {
             .bytes => |bytes| {
                 if (bytes.len == 0) continue;

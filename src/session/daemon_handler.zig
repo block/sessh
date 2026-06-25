@@ -39,7 +39,7 @@ pub const TerminalMuxContext = struct {
     exe: []const u8,
     identity: daemon_identity.DaemonIdentity,
     sessions: *std.ArrayList(TerminalMuxStream),
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     daemon_dispatcher: ?*dispatcher.Dispatcher,
 };
 
@@ -80,14 +80,14 @@ pub fn closeTerminalMuxStream(options: CloseTerminalMuxStreamOptions) void {
         if (options.mode == .startup_failed_hangup and !moved_stream.cleanup_recorded) {
             if (options.daemon_dispatcher) |d| {
                 queueTerminalHangupAndCloseEndpoint(options.allocator, &moved_stream.endpoint, d) catch {
-                    moved_stream.endpoint.close(options.daemon_dispatcher);
+                    moved_stream.endpoint.close();
                 };
                 if (options.stream.session_guid.len != 0) options.allocator.free(options.stream.session_guid);
                 return;
             }
         }
     }
-    moved_stream.endpoint.close(options.daemon_dispatcher);
+    moved_stream.endpoint.close();
     if (options.stream.session_guid.len != 0) options.allocator.free(options.stream.session_guid);
 }
 
@@ -249,11 +249,11 @@ fn handleTerminalMuxPayloadOpen(
     var remote_open = try protocol.decodePayload(pb.TerminalEmulatorItem.Open, ctx.allocator, remote_payload);
     defer remote_open.deinit(ctx.allocator);
     try queueTerminalWorkerOpen(ctx.allocator, &ctx.sessions.items[stream_index], remote_open);
-    if (ctx.daemon_dispatcher) |d| {
+    if (ctx.daemon_dispatcher != null) {
         // Try the first nonblocking flush now. The dispatcher remains
         // responsible for backpressure if the worker socket cannot accept all
         // queued bytes immediately.
-        _ = try ctx.sessions.items[stream_index].endpoint.drainWrites(d);
+        _ = try ctx.sessions.items[stream_index].endpoint.drainWrites();
     }
     ctx.sessions.items[stream_index].session_guid = session_guid;
     session_guid_owned = false;
@@ -337,19 +337,12 @@ fn handleTerminalMuxPayload(
         }
     }
     try queueTerminalWorkerItem(ctx.allocator, stream, payload.index, te_item);
-    if (ctx.daemon_dispatcher) |d| {
+    if (ctx.daemon_dispatcher != null) {
         // Queueing is enough for correctness, but an immediate nonblocking
         // flush keeps in-daemon workers responsive even when no other tunnel
         // event is about to wake this mux task.
-        _ = try stream.endpoint.drainWrites(d);
+        _ = try stream.endpoint.drainWrites();
     }
-}
-
-pub fn drainTerminalWorkerWrites(
-    stream: *TerminalMuxStream,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-) !dispatch_io.SinkWriteStatus {
-    return stream.endpoint.drainWrites(daemon_dispatcher);
 }
 
 fn queueTerminalWorkerPayload(
@@ -395,7 +388,7 @@ fn queueTerminalWorkerItem(
 
 pub const ForwardTerminalRemoteFrameToMuxOptions = struct {
     allocator: std.mem.Allocator,
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream: *TerminalMuxStream,
     frame: *protocol.OwnedFrame,
 };
@@ -478,28 +471,27 @@ fn removeTerminalMuxStream(
     });
 }
 
-fn sendTerminalMuxOpenOk(mux_writer: *dispatch_io.FrameSink, stream_id: u64) !void {
+fn sendTerminalMuxOpenOk(mux_writer: dispatcher.FrameSink, stream_id: u64) !void {
     try mux_writer.writeMuxEnvelope(protocol.muxEnvelopeOpenOk(stream_id));
 }
 
 fn sendTerminalMuxPayload(
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream: *const TerminalMuxStream,
     item: pb.TerminalEmulatorItem,
 ) !void {
-    try mux_writer.writeMuxEnvelopeItem(stream.stream_id, protocol.terminalMuxPayloadItem(
-        stream.stream_id,
+    try mux_writer.writeMuxEnvelopeItem(stream.stream_id, protocol.clientRemoteItemPayload(
         stream.outbound_next_index,
-        item,
+        .{ .terminal_emulator = item },
     ));
 }
 
-fn sendTerminalMuxEof(mux_writer: *dispatch_io.FrameSink, stream_id: u64) !void {
+fn sendTerminalMuxEof(mux_writer: dispatcher.FrameSink, stream_id: u64) !void {
     try mux_writer.writeMuxEnvelope(protocol.muxEnvelopeEof(stream_id));
 }
 
 const TerminalMuxResetOptions = struct {
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream_id: u64,
     code: []const u8,
     message: []const u8,
@@ -515,7 +507,7 @@ fn sendTerminalMuxReset(options: TerminalMuxResetOptions) !void {
 
 const TerminalMuxResetForErrorOptions = struct {
     allocator: std.mem.Allocator,
-    mux_writer: *dispatch_io.FrameSink,
+    mux_writer: dispatcher.FrameSink,
     stream_id: u64,
     code: []const u8,
     err: anyerror,
@@ -540,7 +532,7 @@ fn queueTerminalHangupAndCloseEndpoint(
     // Client disconnect is represented by closing the client endpoint after a
     // hang-up request frame. The terminal worker then closes the PTY, matching
     // sshd's behavior when a session's client connection disappears.
-    var fd = core_fds.OwnedFd.init(endpoint.takeFd(daemon_dispatcher));
+    var fd = core_fds.OwnedFd.init(endpoint.takeFd());
     if (fd.get() < 0) return;
     defer fd.deinit();
 
