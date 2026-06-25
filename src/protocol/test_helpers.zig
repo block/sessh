@@ -11,7 +11,7 @@ const fd_passing = @import("../core/fd_passing.zig");
 const frame = @import("frame.zig");
 const typed_send = @import("typed_send.zig");
 
-pub const MuxStreamResetFrameOptions = struct {
+pub const MuxResetOptions = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     stream_id: u64,
@@ -106,7 +106,7 @@ pub fn sendDaemonTunnelPayloadFrameBlocking(
     try sendFrameBlocking(fd, .daemon_tunnel, encoded);
 }
 
-pub fn sendMuxStreamFrameBlocking(
+pub fn sendMuxEnvelopeBlocking(
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     message: frame.pb.DaemonTunnelItem.MuxEnvelope,
@@ -114,8 +114,8 @@ pub fn sendMuxStreamFrameBlocking(
     try sendDaemonTunnelPayloadFrameBlocking(allocator, fd, .{ .mux_envelope = message });
 }
 
-pub fn sendMuxStreamResetFrameBlocking(options: MuxStreamResetFrameOptions) !void {
-    try sendMuxStreamFrameBlocking(options.allocator, options.fd, typed_send.muxEnvelopeReset(options.stream_id, options.code, options.message));
+pub fn sendMuxResetBlocking(options: MuxResetOptions) !void {
+    try sendMuxEnvelopeBlocking(options.allocator, options.fd, typed_send.muxEnvelopeReset(options.stream_id, options.code, options.message));
 }
 
 pub fn sendTerminalEmulatorItemFrameBlocking(
@@ -125,9 +125,9 @@ pub fn sendTerminalEmulatorItemFrameBlocking(
 ) !void {
     const envelope = try typed_send.encodeClientRemoteEnvelopePayload(allocator, typed_send.clientRemoteEnvelopeContent());
     defer allocator.free(envelope);
-    const attached = try typed_send.encodeClientRemoteStreamFramePayload(
+    const attached = try typed_send.encodeClientRemoteItemPayload(
         allocator,
-        typed_send.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = item } }),
+        typed_send.clientRemoteItemPayload(0, .{ .terminal_emulator = item }),
     );
     defer allocator.free(attached);
     try sendFrameWithAttachedKindAndBytesBlocking(fd, .{

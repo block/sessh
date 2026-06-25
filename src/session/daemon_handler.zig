@@ -91,10 +91,10 @@ pub fn closeTerminalMuxStream(options: CloseTerminalMuxStreamOptions) void {
     if (options.stream.session_guid.len != 0) options.allocator.free(options.stream.session_guid);
 }
 
-/// Apply one mux-stream frame for terminal-emulator traffic. Open/payload errors
+/// Apply one mux envelope for terminal-emulator traffic. Open/payload errors
 /// are translated into mux resets so the daemon tunnel survives one bad logical
 /// stream.
-pub fn handleTerminalMuxStreamFrame(
+pub fn handleTerminalMuxEnvelope(
     ctx: TerminalMuxContext,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
     frame: *const protocol.OwnedFrame,
@@ -121,7 +121,7 @@ pub fn handleTerminalMuxStreamFrame(
             };
         },
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentStreamFrame(ctx.allocator, frame);
+            var stream = try protocol.decodeMuxEnvelopeContentItem(ctx.allocator, frame);
             defer stream.deinit(ctx.allocator);
             switch (stream.message orelse return error.UnexpectedFrame) {
                 .payload => |payload| handleTerminalMuxPayload(ctx, stream_id, payload) catch |err| {
@@ -309,7 +309,7 @@ fn openTerminalMuxStream(
 fn handleTerminalMuxPayload(
     ctx: TerminalMuxContext,
     stream_id: u64,
-    payload: pb.ClientRemoteStream.Payload,
+    payload: pb.ClientRemoteItem.Payload,
 ) !void {
     const index = findTerminalMuxStreamIndex(ctx.sessions, stream_id) orelse {
         try sendTerminalMuxReset(.{
@@ -320,8 +320,7 @@ fn handleTerminalMuxPayload(
         });
         return;
     };
-    const item = payload.item orelse return error.UnexpectedFrame;
-    const te_item = switch (item.payload orelse return error.UnexpectedFrame) {
+    const te_item = switch (payload.item orelse return error.UnexpectedFrame) {
         .terminal_emulator => |terminal_emulator| terminal_emulator,
         else => return error.UnexpectedFrame,
     };
@@ -385,9 +384,9 @@ fn queueTerminalWorkerItem(
     item: pb.TerminalEmulatorItem,
 ) !void {
     _ = allocator;
-    stream.endpoint.writeClientRemoteStream(protocol.clientRemoteStreamPayloadFrame(
+    stream.endpoint.writeClientRemoteItem(protocol.clientRemoteItemPayload(
         index,
-        .{ .payload = .{ .terminal_emulator = item } },
+        .{ .terminal_emulator = item },
     )) catch |err| switch (err) {
         error.WorkerEndpointWriterMissing => return error.TerminalWorkerWriterMissing,
         else => return err,
@@ -488,7 +487,7 @@ fn sendTerminalMuxPayload(
     stream: *const TerminalMuxStream,
     item: pb.TerminalEmulatorItem,
 ) !void {
-    try mux_writer.writeMuxEnvelopeStream(stream.stream_id, protocol.terminalMuxPayloadFrame(
+    try mux_writer.writeMuxEnvelopeItem(stream.stream_id, protocol.terminalMuxPayloadItem(
         stream.stream_id,
         stream.outbound_next_index,
         item,
@@ -547,10 +546,10 @@ fn queueTerminalHangupAndCloseEndpoint(
 
     const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteStreamFramePayload(
+    const attached = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteStreamPayloadFrame(0, .{
-            .payload = .{ .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } } },
+        protocol.clientRemoteItemPayload(0, .{
+            .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } },
         }),
     );
     defer allocator.free(attached);

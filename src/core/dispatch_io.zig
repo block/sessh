@@ -624,18 +624,16 @@ pub const FrameSink = struct {
         self: *FrameSink,
         payload: protocol.ClientRemotePayload,
     ) !void {
-        try self.writeClientRemoteStream(
-            protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = payload }),
-        );
+        try self.writeClientRemoteItem(protocol.clientRemoteItemPayload(0, payload));
     }
 
-    pub fn writeClientRemoteStream(
+    pub fn writeClientRemoteItem(
         self: *FrameSink,
-        stream: protocol.pb.ClientRemoteStream,
+        stream: protocol.pb.ClientRemoteItem,
     ) !void {
         const envelope = try protocol.encodeClientRemoteEnvelopePayload(self.allocator, protocol.clientRemoteEnvelopeContent());
         defer self.allocator.free(envelope);
-        const attached = try protocol.encodeClientRemoteStreamFramePayload(self.allocator, stream);
+        const attached = try protocol.encodeClientRemoteItemPayload(self.allocator, stream);
         defer self.allocator.free(attached);
         try self.writeFrameWithAttachedBytes(.client_remote, envelope, attached);
     }
@@ -654,15 +652,15 @@ pub const FrameSink = struct {
         try self.writeDaemonTunnelPayload(.{ .mux_envelope = message });
     }
 
-    pub fn writeMuxEnvelopeStream(
+    pub fn writeMuxEnvelopeItem(
         self: *FrameSink,
         client_stream_id: u64,
-        stream: protocol.pb.ClientRemoteStream,
+        item: protocol.pb.ClientRemoteItem,
     ) !void {
         const envelope = protocol.muxEnvelopeContent(client_stream_id);
         const payload = try protocol.encodeMuxEnvelopePayload(self.allocator, envelope);
         defer self.allocator.free(payload);
-        const attached = try protocol.encodeClientRemoteStreamFramePayload(self.allocator, stream);
+        const attached = try protocol.encodeClientRemoteItemPayload(self.allocator, item);
         defer self.allocator.free(attached);
         try self.writeFrameWithAttachedBytes(.daemon_tunnel, payload, attached);
     }

@@ -1,6 +1,6 @@
 // Local ProxyUseFdPass adapter. The setup request is ClientDaemonItem IPC; the
 // passed fd carries raw OpenSSH bytes. This adapter turns that raw stream into
-// the normal local ClientRemoteStreamFrame proxy payload protocol before pooled
+// the normal local ClientRemoteItemFrame proxy payload protocol before pooled
 // SSH muxes it across the daemon tunnel.
 const std = @import("std");
 const c = std.c;

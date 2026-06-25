@@ -9,8 +9,8 @@ pub const pb = @import("../proto/sessh/protocol/v1.pb.zig");
 
 pub const ClientDaemonPayload = pb.ClientDaemonItem.payload_union;
 pub const ClientRemoteEnvelopeMessage = pb.ClientRemoteEnvelope.message_union;
-pub const ClientRemotePayload = pb.ClientRemoteItem.payload_union;
-pub const ClientRemoteStreamMessage = pb.ClientRemoteStream.message_union;
+pub const ClientRemotePayload = pb.ClientRemoteItem.Payload.item_union;
+pub const ClientRemoteItemMessage = pb.ClientRemoteItem.message_union;
 pub const DaemonTunnelPayload = pb.DaemonTunnelItem.payload_union;
 pub const MuxEnvelopeMessage = pb.DaemonTunnelItem.MuxEnvelope.message_union;
 pub const TerminalEmulatorPayload = pb.TerminalEmulatorItem.payload_union;
@@ -61,10 +61,7 @@ pub fn encodeClientRemotePayload(
     allocator: std.mem.Allocator,
     payload: ClientRemotePayload,
 ) ![]u8 {
-    return encodeClientRemoteStreamPayload(
-        allocator,
-        clientRemoteStreamPayloadFrame(0, .{ .payload = payload }),
-    );
+    return encodeClientRemoteItemPayload(allocator, clientRemoteItemPayload(0, payload));
 }
 
 pub fn encodeClientRemoteEnvelopePayload(
@@ -74,14 +71,12 @@ pub fn encodeClientRemoteEnvelopePayload(
     return frame.encodePayload(allocator, message);
 }
 
-pub fn encodeClientRemoteStreamPayload(
+pub fn encodeClientRemoteItemPayload(
     allocator: std.mem.Allocator,
-    message: pb.ClientRemoteStream,
+    message: pb.ClientRemoteItem,
 ) ![]u8 {
     return frame.encodePayload(allocator, message);
 }
-
-pub const encodeClientRemoteStreamFramePayload = encodeClientRemoteStreamPayload;
 
 pub fn encodeConnectionEventPayload(
     allocator: std.mem.Allocator,
@@ -191,27 +186,27 @@ pub fn muxEnvelopeWindowUpdate(
     return muxEnvelope(client_stream_id, .{ .window_update = .{ .credit_bytes = credit_bytes } });
 }
 
-pub fn clientRemoteStreamFrame(message: ClientRemoteStreamMessage) pb.ClientRemoteStream {
+pub fn clientRemoteItem(message: ClientRemoteItemMessage) pb.ClientRemoteItem {
     return .{ .message = message };
 }
 
-pub fn clientRemoteStreamResumeFrame(recv_next_index: u64) pb.ClientRemoteStream {
-    return clientRemoteStreamFrame(.{ .@"resume" = .{ .recv_next_index = recv_next_index } });
+pub fn clientRemoteItemResume(recv_next_index: u64) pb.ClientRemoteItem {
+    return clientRemoteItem(.{ .@"resume" = .{ .recv_next_index = recv_next_index } });
 }
 
-pub fn clientRemoteStreamResumeOkFrame(recv_next_index: u64) pb.ClientRemoteStream {
-    return clientRemoteStreamFrame(.{ .resume_ok = .{ .recv_next_index = recv_next_index } });
+pub fn clientRemoteItemResumeOk(recv_next_index: u64) pb.ClientRemoteItem {
+    return clientRemoteItem(.{ .resume_ok = .{ .recv_next_index = recv_next_index } });
 }
 
-pub fn clientRemoteStreamAckFrame(recv_next_index: u64) pb.ClientRemoteStream {
-    return clientRemoteStreamFrame(.{ .ack = .{ .recv_next_index = recv_next_index } });
+pub fn clientRemoteItemAck(recv_next_index: u64) pb.ClientRemoteItem {
+    return clientRemoteItem(.{ .ack = .{ .recv_next_index = recv_next_index } });
 }
 
-pub fn clientRemoteStreamPayloadFrame(
+pub fn clientRemoteItemPayload(
     index: u64,
-    item: pb.ClientRemoteItem,
-) pb.ClientRemoteStream {
-    return clientRemoteStreamFrame(.{ .payload = .{
+    item: ClientRemotePayload,
+) pb.ClientRemoteItem {
+    return clientRemoteItem(.{ .payload = .{
         .index = index,
         .item = item,
     } });
@@ -227,38 +222,38 @@ pub fn muxEnvelope(
     };
 }
 
-pub fn terminalMuxPayloadFrame(
+pub fn terminalMuxPayloadItem(
     stream_id: u64,
     index: u64,
     item: pb.TerminalEmulatorItem,
-) pb.ClientRemoteStream {
+) pb.ClientRemoteItem {
     _ = stream_id;
-    return clientRemoteStreamPayloadFrame(index, .{ .payload = .{ .terminal_emulator = item } });
+    return clientRemoteItemPayload(index, .{ .terminal_emulator = item });
 }
 
-pub fn terminalMuxPayloadFromPayloadFrame(
+pub fn terminalMuxPayloadFromPayload(
     stream_id: u64,
     index: u64,
     payload: TerminalEmulatorPayload,
-) pb.ClientRemoteStream {
-    return terminalMuxPayloadFrame(stream_id, index, terminalEmulatorItem(payload));
+) pb.ClientRemoteItem {
+    return terminalMuxPayloadItem(stream_id, index, terminalEmulatorItem(payload));
 }
 
-pub fn proxyMuxPayloadFrame(
+pub fn proxyMuxPayloadItem(
     stream_id: u64,
     index: u64,
     item: pb.ProxyStreamItem,
-) pb.ClientRemoteStream {
+) pb.ClientRemoteItem {
     _ = stream_id;
-    return clientRemoteStreamPayloadFrame(index, .{ .payload = .{ .proxy = item } });
+    return clientRemoteItemPayload(index, .{ .proxy = item });
 }
 
-pub fn proxyMuxPayloadFromPayloadFrame(
+pub fn proxyMuxPayloadFromPayload(
     stream_id: u64,
     index: u64,
     payload: ProxyStreamPayload,
-) pb.ClientRemoteStream {
-    return proxyMuxPayloadFrame(stream_id, index, proxyStreamItem(payload));
+) pb.ClientRemoteItem {
+    return proxyMuxPayloadItem(stream_id, index, proxyStreamItem(payload));
 }
 
 pub fn muxEnvelopeReset(
@@ -284,24 +279,24 @@ test "mux envelope builders keep opaque content separate from stream payloads" {
     const content = muxEnvelopeContent(7);
     try std.testing.expect(content.message.? == .content);
 
-    const ack = clientRemoteStreamAckFrame(19);
+    const ack = clientRemoteItemAck(19);
     try std.testing.expectEqual(@as(u64, 19), ack.message.?.ack.recv_next_index);
 
     const eof = muxEnvelopeEof(7);
     try std.testing.expect(eof.message.? == .eof);
 
-    const terminal_payload = terminalMuxPayloadFromPayloadFrame(7, 29, .{ .session_hangup_request = .{} });
+    const terminal_payload = terminalMuxPayloadFromPayload(7, 29, .{ .session_hangup_request = .{} });
     const payload = terminal_payload.message.?.payload;
     try std.testing.expectEqual(@as(u64, 29), payload.index);
-    try std.testing.expect(payload.item.?.payload.? == .terminal_emulator);
-    try std.testing.expect(payload.item.?.payload.?.terminal_emulator.payload.? == .session_hangup_request);
+    try std.testing.expect(payload.item.? == .terminal_emulator);
+    try std.testing.expect(payload.item.?.terminal_emulator.payload.? == .session_hangup_request);
 
-    const proxy_payload = proxyMuxPayloadFrame(8, 31, proxyStreamDataItem(37, "hello"));
+    const proxy_payload = proxyMuxPayloadItem(8, 31, proxyStreamDataItem(37, "hello"));
     const proxy = proxy_payload.message.?.payload;
     try std.testing.expectEqual(@as(u64, 31), proxy.index);
-    try std.testing.expect(proxy.item.?.payload.? == .proxy);
-    try std.testing.expectEqual(@as(u64, 37), proxy.item.?.payload.?.proxy.payload.?.data.offset);
-    try std.testing.expectEqualStrings("hello", proxy.item.?.payload.?.proxy.payload.?.data.chunk);
+    try std.testing.expect(proxy.item.? == .proxy);
+    try std.testing.expectEqual(@as(u64, 37), proxy.item.?.proxy.payload.?.data.offset);
+    try std.testing.expectEqualStrings("hello", proxy.item.?.proxy.payload.?.data.chunk);
 }
 
 pub fn encodeErrorPayload(allocator: std.mem.Allocator, info: ErrorInfo) ![]u8 {
@@ -327,29 +322,25 @@ pub fn encodeProxyStreamItemPayload(
 }
 
 pub fn decodeClientRemoteTerminalEmulatorItem(allocator: std.mem.Allocator, payload: []const u8) !pb.TerminalEmulatorItem {
-    var stream_frame = try decodeClientRemoteStreamFrame(allocator, payload);
-    return takeTerminalEmulatorItemFromStreamFrame(allocator, &stream_frame);
+    var stream_frame = try decodeClientRemoteItem(allocator, payload);
+    return takeTerminalEmulatorItemFromClientRemoteItem(allocator, &stream_frame);
 }
 
-fn takeTerminalEmulatorItemFromStreamFrame(
+fn takeTerminalEmulatorItemFromClientRemoteItem(
     allocator: std.mem.Allocator,
-    stream_frame: *pb.ClientRemoteStream,
+    stream_frame: *pb.ClientRemoteItem,
 ) !pb.TerminalEmulatorItem {
     switch (stream_frame.message orelse {
         stream_frame.deinit(allocator);
         return error.UnexpectedFrame;
     }) {
         .payload => |stream_payload| {
-            const item = stream_payload.item orelse {
-                stream_frame.deinit(allocator);
-                return error.UnexpectedFrame;
-            };
-            switch (item.payload orelse {
+            switch (stream_payload.item orelse {
                 stream_frame.deinit(allocator);
                 return error.UnexpectedFrame;
             }) {
                 .terminal_emulator => |terminal_emulator| {
-                    stream_frame.message.?.payload.item.?.payload = null;
+                    stream_frame.message.?.payload.item = null;
                     return terminal_emulator;
                 },
                 else => {
@@ -366,29 +357,25 @@ fn takeTerminalEmulatorItemFromStreamFrame(
 }
 
 pub fn decodeClientRemoteProxyStreamItem(allocator: std.mem.Allocator, payload: []const u8) !pb.ProxyStreamItem {
-    var stream_frame = try decodeClientRemoteStreamFrame(allocator, payload);
-    return takeProxyStreamItemFromStreamFrame(allocator, &stream_frame);
+    var stream_frame = try decodeClientRemoteItem(allocator, payload);
+    return takeProxyStreamItemFromClientRemoteItem(allocator, &stream_frame);
 }
 
-fn takeProxyStreamItemFromStreamFrame(
+fn takeProxyStreamItemFromClientRemoteItem(
     allocator: std.mem.Allocator,
-    stream_frame: *pb.ClientRemoteStream,
+    stream_frame: *pb.ClientRemoteItem,
 ) !pb.ProxyStreamItem {
     switch (stream_frame.message orelse {
         stream_frame.deinit(allocator);
         return error.UnexpectedFrame;
     }) {
         .payload => |stream_payload| {
-            const item = stream_payload.item orelse {
-                stream_frame.deinit(allocator);
-                return error.UnexpectedFrame;
-            };
-            switch (item.payload orelse {
+            switch (stream_payload.item orelse {
                 stream_frame.deinit(allocator);
                 return error.UnexpectedFrame;
             }) {
                 .proxy => |proxy| {
-                    stream_frame.message.?.payload.item.?.payload = null;
+                    stream_frame.message.?.payload.item = null;
                     return proxy;
                 },
                 else => {
@@ -404,23 +391,23 @@ fn takeProxyStreamItemFromStreamFrame(
     }
 }
 
-pub fn decodeClientRemoteStreamFrame(allocator: std.mem.Allocator, payload: []const u8) !pb.ClientRemoteStream {
-    return frame.decodePayload(pb.ClientRemoteStream, allocator, payload);
+pub fn decodeClientRemoteItem(allocator: std.mem.Allocator, payload: []const u8) !pb.ClientRemoteItem {
+    return frame.decodePayload(pb.ClientRemoteItem, allocator, payload);
 }
 
 pub fn decodeClientRemoteEnvelope(allocator: std.mem.Allocator, payload: []const u8) !pb.ClientRemoteEnvelope {
     return frame.decodePayload(pb.ClientRemoteEnvelope, allocator, payload);
 }
 
-pub fn decodeClientRemoteContentStreamFrame(
+pub fn decodeClientRemoteContentItem(
     allocator: std.mem.Allocator,
     owned_frame: *const frame.OwnedFrame,
-) !pb.ClientRemoteStream {
+) !pb.ClientRemoteItem {
     if (owned_frame.message_type != .client_remote) return error.UnexpectedFrame;
     var envelope = try decodeClientRemoteEnvelope(allocator, owned_frame.payload);
     defer envelope.deinit(allocator);
     switch (envelope.message orelse return error.UnexpectedFrame) {
-        .content => return decodeClientRemoteStreamFrame(allocator, owned_frame.attached_bytes),
+        .content => return decodeClientRemoteItem(allocator, owned_frame.attached_bytes),
         else => return error.UnexpectedFrame,
     }
 }
@@ -429,16 +416,16 @@ pub fn decodeClientRemoteTerminalEmulatorItemFrame(
     allocator: std.mem.Allocator,
     owned_frame: *const frame.OwnedFrame,
 ) !pb.TerminalEmulatorItem {
-    var stream_frame = try decodeClientRemoteContentStreamFrame(allocator, owned_frame);
-    return takeTerminalEmulatorItemFromStreamFrame(allocator, &stream_frame);
+    var stream_frame = try decodeClientRemoteContentItem(allocator, owned_frame);
+    return takeTerminalEmulatorItemFromClientRemoteItem(allocator, &stream_frame);
 }
 
 pub fn decodeClientRemoteProxyStreamItemFrame(
     allocator: std.mem.Allocator,
     owned_frame: *const frame.OwnedFrame,
 ) !pb.ProxyStreamItem {
-    var stream_frame = try decodeClientRemoteContentStreamFrame(allocator, owned_frame);
-    return takeProxyStreamItemFromStreamFrame(allocator, &stream_frame);
+    var stream_frame = try decodeClientRemoteContentItem(allocator, owned_frame);
+    return takeProxyStreamItemFromClientRemoteItem(allocator, &stream_frame);
 }
 
 pub fn decodeDaemonMuxEnvelope(allocator: std.mem.Allocator, payload: []const u8) !pb.DaemonTunnelItem.MuxEnvelope {
@@ -458,33 +445,16 @@ pub fn decodeDaemonMuxEnvelope(allocator: std.mem.Allocator, payload: []const u8
     }
 }
 
-pub fn decodeMuxEnvelopeContentStreamFrame(
+pub fn decodeMuxEnvelopeContentItem(
     allocator: std.mem.Allocator,
     owned_frame: *const frame.OwnedFrame,
-) !pb.ClientRemoteStream {
+) !pb.ClientRemoteItem {
     if (owned_frame.message_type != .daemon_tunnel) return error.UnexpectedFrame;
     var mux = try decodeDaemonMuxEnvelope(allocator, owned_frame.payload);
     defer mux.deinit(allocator);
     switch (mux.message orelse return error.UnexpectedFrame) {
-        .content => return decodeClientRemoteStreamFrame(allocator, owned_frame.attached_bytes),
+        .content => return decodeClientRemoteItem(allocator, owned_frame.attached_bytes),
         else => return error.UnexpectedFrame,
-    }
-}
-
-pub fn decodeClientDaemonSshTransportAcquire(allocator: std.mem.Allocator, payload: []const u8) !pb.ClientDaemonItem.SshTransportAcquire {
-    var item = try frame.decodePayload(pb.ClientDaemonItem, allocator, payload);
-    switch (item.payload orelse {
-        item.deinit(allocator);
-        return error.UnexpectedFrame;
-    }) {
-        .ssh_transport_acquire => |open| {
-            item.payload = null;
-            return open;
-        },
-        else => {
-            item.deinit(allocator);
-            return error.UnexpectedFrame;
-        },
     }
 }
 

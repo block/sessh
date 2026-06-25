@@ -126,15 +126,14 @@ message ConnectionEvent {
 }
 
 message ClientDaemonItem {
-  // Local visible-client -> local daemon request to acquire an SSH-backed
-  // transport to a remote sesshd, plus the per-client context the daemon needs
-  // for stream opens queued behind that acquisition. Only host/bootstrap/IPQoS
-  // and the daemon's resolved target identity participate in the pooled
-  // transport reuse key. Other fields configure a newly-started ssh transport
-  // process or annotate cleanup/environment behavior for the streams that
-  // follow. The client may immediately pipeline stream frames after this
-  // request; the local daemon queues them behind tunnel setup and forwards them
-  // over ssh when the remote daemon endpoint is ready.
+  // Transport parameters attached to a ClientRemoteEnvelope.Open when the local
+  // daemon should acquire an SSH-backed transport to a remote sesshd. Only
+  // host/bootstrap/IPQoS and the daemon's resolved target identity participate
+  // in the pooled transport reuse key. Other fields configure a newly-started
+  // ssh transport process or annotate cleanup/environment behavior for the
+  // stream that follows. The client may immediately pipeline client-remote
+  // content items after the open; the local daemon queues them behind tunnel
+  // setup and forwards them over ssh when the remote daemon endpoint is ready.
   message SshTransportAcquire {
     repeated string ssh_option = 1;
     string host = 2;
@@ -203,7 +202,6 @@ message ClientDaemonItem {
   }
 
   oneof payload {
-    SshTransportAcquire ssh_transport_acquire = 1;
     ProxyDiagnosticsOpen proxy_diagnostics_open = 2;
     ProxyFdPassOpen proxy_fd_pass_open = 3;
     ProxyFdPassAccepted proxy_fd_pass_accepted = 4;
@@ -211,17 +209,6 @@ message ClientDaemonItem {
     DaemonLogEntry log_entry = 11;
     ConnectionEvent connection_event = 12;
     RetryNow retry_now = 13;
-  }
-}
-
-message ClientRemoteItem {
-  oneof payload {
-    // Terminal-emulator payload for a stream that is already owned by a daemon
-    // tunnel or acquired local transport.
-    TerminalEmulatorItem terminal_emulator = 1;
-    // Proxy-stream payload for a stream that is already owned by a daemon
-    // tunnel or acquired local transport.
-    ProxyStreamItem proxy = 2;
   }
 }
 
@@ -244,7 +231,7 @@ message ClientRemoteEnvelope {
   message OpenOk {
   }
 
-  // The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+  // The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
   message Content {
   }
 
@@ -266,10 +253,10 @@ message ClientRemoteEnvelope {
   }
 }
 
-// Ordered resumable stream of client-remote items. Envelopes own open,
-// lifecycle, and backpressure controls; this message only owns item ordering,
-// replay, and acknowledgements.
-message ClientRemoteStream {
+// Ordered resumable client-remote item. Envelopes own open, lifecycle, and
+// backpressure controls; this message only owns item ordering, replay, and
+// acknowledgements.
+message ClientRemoteItem {
   message Resume {
     uint64 recv_next_index = 1;
   }
@@ -283,7 +270,14 @@ message ClientRemoteStream {
   // increments by 1 regardless of item size.
   message Payload {
     uint64 index = 1;
-    ClientRemoteItem item = 2;
+    oneof item {
+      // Terminal-emulator payload for a stream that is already owned by a
+      // daemon tunnel or acquired local transport.
+      TerminalEmulatorItem terminal_emulator = 2;
+      // Proxy-stream payload for a stream that is already owned by a daemon
+      // tunnel or acquired local transport.
+      ProxyStreamItem proxy = 3;
+    }
   }
 
   message Ack {
@@ -325,7 +319,7 @@ message DaemonTunnelItem {
       uint64 credit_bytes = 1;
     }
 
-    // The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+    // The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
     message Content {
     }
 
@@ -410,7 +404,7 @@ message DaemonTunnelItem {
 }
 
 // Ordered terminal-emulator protocol item. It is the typed payload inside
-// ClientRemoteStream.Payload.item.
+// ClientRemoteItem.Payload.item.
 message TerminalEmulatorItem {
   // Terminal-emulator open details carried by ClientRemoteEnvelope.Open or
   // MuxEnvelope.Open.
@@ -654,7 +648,7 @@ message TerminalEmulatorItem {
 }
 
 // Ordered proxy byte-stream item. It is the typed payload inside
-// ClientRemoteStream.Payload.item. ClientRemoteStream indexes order
+// ClientRemoteItem.Payload.item. ClientRemoteItem indexes order
 // proxy items; proxy data and ACKs carry byte cursors for stream resumption.
 message ProxyStreamItem {
   // Proxy byte-stream open details carried by ClientRemoteEnvelope.Open or
@@ -674,7 +668,7 @@ message ProxyStreamItem {
   }
 
   // First byte not yet delivered to the local sink. This is intentionally a
-  // byte cursor, not a ClientRemoteStream payload index.
+  // byte cursor, not a ClientRemoteItem payload index.
   message Ack {
     uint64 recv_next_byte = 1;
   }

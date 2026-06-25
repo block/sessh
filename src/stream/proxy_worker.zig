@@ -55,7 +55,7 @@ pub const ProxyMuxContext = mux_proxy.ProxyMuxContext;
 pub const ProxyMuxStream = mux_proxy.ProxyMuxStream;
 pub const closeProxyMuxStreams = mux_proxy.closeProxyMuxStreams;
 pub const closeProxyMuxStream = mux_proxy.closeProxyMuxStream;
-pub const handleProxyMuxStreamFrame = mux_proxy.handleProxyMuxStreamFrame;
+pub const handleProxyMuxEnvelope = mux_proxy.handleProxyMuxEnvelope;
 pub const handleProxyMuxOpen = mux_proxy.handleProxyMuxOpen;
 pub const forwardProxyRemoteFrameToMux = mux_proxy.forwardProxyRemoteFrameToMux;
 pub const handleProxyRemoteControlFrame = mux_proxy.handleProxyRemoteControlFrame;
@@ -223,11 +223,11 @@ const StreamActiveClient = struct {
 
     fn writeProxyStreamItem(self: *StreamActiveClient, item: pb.ProxyStreamItem) !void {
         self.ensureTransportWriter();
-        const frame = protocol.clientRemoteStreamPayloadFrame(
+        const frame = protocol.clientRemoteItemPayload(
             self.outbound_item_next,
-            .{ .payload = .{ .proxy = item } },
+            .{ .proxy = item },
         );
-        try self.transport_writer.frame().writeClientRemoteStream(frame);
+        try self.transport_writer.frame().writeClientRemoteItem(frame);
         self.outbound_item_next +|= 1;
     }
 
@@ -1158,7 +1158,7 @@ fn runConnectedStream(
 }
 
 // Decode one frame from the local daemon side. Proxy bytes arrive as
-// ClientRemoteStream proxy payloads; daemon-tunnel mux controls are
+// ClientRemoteItem proxy payloads; daemon-tunnel mux controls are
 // deliberately below this boundary.
 fn handleTransportFrame(
     active_client: *StreamActiveClient,
@@ -1172,12 +1172,11 @@ fn handleTransportFrame(
 
     switch (mutable.message_type) {
         .client_remote => {
-            var stream_frame = try protocol.decodeClientRemoteContentStreamFrame(active_client.state.allocator, &mutable);
+            var stream_frame = try protocol.decodeClientRemoteContentItem(active_client.state.allocator, &mutable);
             defer stream_frame.deinit(active_client.state.allocator);
             switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
                 .payload => |payload| {
-                    const item = payload.item orelse return error.StreamUnexpectedFrame;
-                    const proxy = switch (item.payload orelse return error.StreamUnexpectedFrame) {
+                    const proxy = switch (payload.item orelse return error.StreamUnexpectedFrame) {
                         .proxy => |proxy_item| proxy_item,
                         else => return error.StreamUnexpectedFrame,
                     };
@@ -1303,10 +1302,10 @@ const test_frames = if (builtin.is_test) struct {
             protocol.clientRemoteEnvelopeContent(),
         );
         defer request.state.allocator.free(envelope);
-        const attached = try protocol.encodeClientRemoteStreamFramePayload(
+        const attached = try protocol.encodeClientRemoteItemPayload(
             request.state.allocator,
-            protocol.clientRemoteStreamPayloadFrame(0, .{
-                .payload = .{ .proxy = protocol.proxyStreamDataItem(request.payload.offset, request.payload.data) },
+            protocol.clientRemoteItemPayload(0, .{
+                .proxy = protocol.proxyStreamDataItem(request.payload.offset, request.payload.data),
             }),
         );
         defer request.state.allocator.free(attached);
@@ -1772,7 +1771,7 @@ const test_support = if (builtin.is_test) struct {
     }
 } else struct {};
 
-test "stream frames round trip through a pipe" {
+test "proxy byte stream frames round trip through a pipe" {
     const fds = try posix.pipe();
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);

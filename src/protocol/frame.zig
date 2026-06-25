@@ -306,10 +306,10 @@ test "protobuf frame container round trip" {
         .message = .{ .content = .{} },
     });
     defer std.testing.allocator.free(payload);
-    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteStream{
+    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
         .message = .{ .payload = .{
             .index = 0,
-            .item = .{ .payload = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } } },
+            .item = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } },
         } },
     });
     defer std.testing.allocator.free(attached);
@@ -336,14 +336,14 @@ test "protobuf frame container round trip" {
         else => return error.UnexpectedClientRemotePayload,
     }
 
-    var stream = try decodePayload(pb.ClientRemoteStream, std.testing.allocator, frame.attached_bytes);
+    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, frame.attached_bytes);
     defer stream.deinit(std.testing.allocator);
     const payload_message = switch (stream.message orelse return error.MissingClientRemotePayload) {
         .payload => |stream_payload| stream_payload,
         else => return error.UnexpectedClientRemotePayload,
     };
     const item = payload_message.item orelse return error.MissingClientRemotePayload;
-    switch (item.payload orelse return error.MissingClientRemotePayload) {
+    switch (item) {
         .terminal_emulator => |terminal_emulator| switch (terminal_emulator.payload orelse return error.MissingTerminalEmulatorPayload) {
             .input_ack => |ack| try std.testing.expectEqual(@as(u64, 42), ack.input_seq),
             else => return error.UnexpectedTerminalEmulatorPayload,
@@ -361,13 +361,13 @@ test "mux envelope frame preserves stream id index and proxy payload" {
         } },
     });
     defer std.testing.allocator.free(payload);
-    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteStream{
+    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
         .message = .{ .payload = .{
             .index = 42,
-            .item = .{ .payload = .{ .proxy = .{ .payload = .{ .data = .{
+            .item = .{ .proxy = .{ .payload = .{ .data = .{
                 .offset = 19,
                 .chunk = "hello",
-            } } } } },
+            } } } },
         } },
     });
     defer std.testing.allocator.free(attached);
@@ -401,14 +401,14 @@ test "mux envelope frame preserves stream id index and proxy payload" {
         .content => {},
         else => return error.UnexpectedMuxMessage,
     }
-    var stream = try decodePayload(pb.ClientRemoteStream, std.testing.allocator, frame.attached_bytes);
+    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, frame.attached_bytes);
     defer stream.deinit(std.testing.allocator);
     const message = stream.message orelse return error.MissingMuxMessage;
     switch (message) {
         .payload => |mux_payload| {
             try std.testing.expectEqual(@as(u64, 42), mux_payload.index);
             const item = mux_payload.item orelse return error.MissingMuxPayloadItem;
-            switch (item.payload orelse return error.MissingMuxPayloadItem) {
+            switch (item) {
                 .proxy => |proxy_item| {
                     const proxy_payload = proxy_item.payload orelse return error.MissingProxyPayload;
                     switch (proxy_payload) {

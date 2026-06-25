@@ -19,7 +19,7 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
 
     server, server_stop, server_port = start_tcp_echo_server()
 
-    def send_ssh_transport_acquire(conn):
+    def set_client_remote_transport(conn):
         set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host="test-host", bootstrap=True))
 
     def open_terminal_stream():
@@ -27,7 +27,7 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
         conn.settimeout(30.0)
         conn.connect(str(daemon_socket_path(Path(env["XDG_RUNTIME_DIR"]))))
         send_hello(conn)
-        send_ssh_transport_acquire(conn)
+        set_client_remote_transport(conn)
         command = f"printf '{terminal_marker}\\n'; sleep 2"
         send_frame(
             conn,
@@ -54,14 +54,14 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
                     raise AssertionError(f"protocol error while waiting for proxy stream frame: {error.code}: {error.message}")
                 if message_type != "client_remote":
                     continue
-                stream_frame = sessh_pb().ClientRemoteStream()
+                stream_frame = sessh_pb().ClientRemoteItem()
                 stream_frame.ParseFromString(payload)
                 return stream_frame
         finally:
             conn.settimeout(old_timeout)
 
     def send_client_remote_frame(conn, stream_frame):
-        send_client_remote_stream(conn, stream_frame)
+        send_client_remote_item(conn, stream_frame)
 
     def send_proxy_open(conn):
         request = sessh_pb().ProxyStreamItem.Open(
@@ -72,10 +72,10 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
         send_proxy_client_remote_open(conn, request)
 
     def send_proxy_data(conn, data):
-        frame = sessh_pb().ClientRemoteStream()
+        frame = sessh_pb().ClientRemoteItem()
         frame.payload.index = 0
-        frame.payload.item.proxy.data.offset = 0
-        frame.payload.item.proxy.data.chunk = data
+        frame.payload.proxy.data.offset = 0
+        frame.payload.proxy.data.chunk = data
         send_client_remote_frame(conn, frame)
 
     def recv_proxy_data_until(conn, needle):
@@ -85,11 +85,11 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
             stream_frame = recv_client_remote_frame(conn, timeout=max(0.1, end - time.monotonic()))
             if stream_frame.WhichOneof("message") != "payload":
                 continue
-            if stream_frame.payload.item.WhichOneof("payload") != "proxy":
+            if stream_frame.payload.WhichOneof("item") != "proxy":
                 continue
-            if stream_frame.payload.item.proxy.WhichOneof("payload") != "data":
+            if stream_frame.payload.proxy.WhichOneof("payload") != "data":
                 continue
-            chunks.append(stream_frame.payload.item.proxy.data.chunk)
+            chunks.append(stream_frame.payload.proxy.data.chunk)
             if needle in b"".join(chunks):
                 return
         raise AssertionError(f"did not receive proxy data {needle!r}: {chunks!r}")
@@ -99,7 +99,7 @@ def test_ssh_terminal_and_proxy_streams_share_tcp_connection(tmp):
         conn.settimeout(30.0)
         conn.connect(str(daemon_socket_path(Path(env["XDG_RUNTIME_DIR"]))))
         send_hello(conn)
-        send_ssh_transport_acquire(conn)
+        set_client_remote_transport(conn)
         send_proxy_open(conn)
         send_proxy_data(conn, proxy_marker)
         recv_proxy_data_until(conn, proxy_marker)
@@ -349,7 +349,7 @@ def test_ssh_pre_session_ready_stderr_forwards_immediately(tmp):
         conn.settimeout(30.0)
         conn.connect(str(daemon_socket_path(Path(env["XDG_RUNTIME_DIR"]))))
         send_hello(conn)
-        send_ssh_transport_acquire(conn)
+        set_client_remote_transport(conn)
         send_frame(
             conn,
             TERMINAL_STREAM_OPEN,

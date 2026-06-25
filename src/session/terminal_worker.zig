@@ -512,10 +512,10 @@ fn queueTerminalWorkerHangupAndClose(
 ) !void {
     const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteStreamFramePayload(
+    const attached = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteStreamPayloadFrame(0, .{
-            .payload = .{ .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } } },
+        protocol.clientRemoteItemPayload(0, .{
+            .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } },
         }),
     );
     defer allocator.free(attached);

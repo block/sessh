@@ -68,9 +68,9 @@ pub const Endpoint = struct {
         try self.sink.frame().writeMuxEnvelope(message);
     }
 
-    pub fn writeClientRemoteStream(self: *Endpoint, stream: protocol.pb.ClientRemoteStream) !void {
+    pub fn writeClientRemoteItem(self: *Endpoint, stream: protocol.pb.ClientRemoteItem) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeClientRemoteStream(stream);
+        try self.sink.frame().writeClientRemoteItem(stream);
     }
 
     pub fn writeDaemonTunnelPayload(self: *Endpoint, payload: protocol.DaemonTunnelPayload) !void {

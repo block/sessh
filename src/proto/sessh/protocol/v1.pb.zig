@@ -878,7 +878,6 @@ pub const ClientDaemonItem = struct {
     payload: ?payload_union = null,
 
     pub const _payload_case = enum {
-        ssh_transport_acquire,
         proxy_diagnostics_open,
         proxy_fd_pass_open,
         proxy_fd_pass_accepted,
@@ -888,7 +887,6 @@ pub const ClientDaemonItem = struct {
         retry_now,
     };
     pub const payload_union = union(_payload_case) {
-        ssh_transport_acquire: ClientDaemonItem.SshTransportAcquire,
         proxy_diagnostics_open: ClientDaemonItem.ProxyDiagnosticsOpen,
         proxy_fd_pass_open: ClientDaemonItem.ProxyFdPassOpen,
         proxy_fd_pass_accepted: ClientDaemonItem.ProxyFdPassAccepted,
@@ -897,7 +895,6 @@ pub const ClientDaemonItem = struct {
         connection_event: ConnectionEvent,
         retry_now: ClientDaemonItem.RetryNow,
         pub const _desc_table = .{
-            .ssh_transport_acquire = fd(1, .submessage),
             .proxy_diagnostics_open = fd(2, .submessage),
             .proxy_fd_pass_open = fd(3, .submessage),
             .proxy_fd_pass_accepted = fd(4, .submessage),
@@ -912,15 +909,14 @@ pub const ClientDaemonItem = struct {
         .payload = fd(null, .{ .oneof = payload_union }),
     };
 
-    /// Local visible-client -> local daemon request to acquire an SSH-backed
-    /// transport to a remote sesshd, plus the per-client context the daemon needs
-    /// for stream opens queued behind that acquisition. Only host/bootstrap/IPQoS
-    /// and the daemon's resolved target identity participate in the pooled
-    /// transport reuse key. Other fields configure a newly-started ssh transport
-    /// process or annotate cleanup/environment behavior for the streams that
-    /// follow. The client may immediately pipeline stream frames after this
-    /// request; the local daemon queues them behind tunnel setup and forwards them
-    /// over ssh when the remote daemon endpoint is ready.
+    /// Transport parameters attached to a ClientRemoteEnvelope.Open when the local
+    /// daemon should acquire an SSH-backed transport to a remote sesshd. Only
+    /// host/bootstrap/IPQoS and the daemon's resolved target identity participate
+    /// in the pooled transport reuse key. Other fields configure a newly-started
+    /// ssh transport process or annotate cleanup/environment behavior for the
+    /// stream that follows. The client may immediately pipeline client-remote
+    /// content items after the open; the local daemon queues them behind tunnel
+    /// setup and forwards them over ssh when the remote daemon endpoint is ready.
     pub const SshTransportAcquire = struct {
         ssh_option: std.ArrayListUnmanaged([]const u8) = .empty,
         host: []const u8 = &.{},
@@ -1467,85 +1463,6 @@ pub const ClientDaemonItem = struct {
     }
 };
 
-pub const ClientRemoteItem = struct {
-    payload: ?payload_union = null,
-
-    pub const _payload_case = enum {
-        terminal_emulator,
-        proxy,
-    };
-    pub const payload_union = union(_payload_case) {
-        terminal_emulator: TerminalEmulatorItem,
-        proxy: ProxyStreamItem,
-        pub const _desc_table = .{
-            .terminal_emulator = fd(1, .submessage),
-            .proxy = fd(2, .submessage),
-        };
-    };
-
-    pub const _desc_table = .{
-        .payload = fd(null, .{ .oneof = payload_union }),
-    };
-
-    /// Encodes the message to the writer
-    /// The allocator is used to generate submessages internally.
-    /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-    pub fn encode(
-        self: @This(),
-        writer: *std.Io.Writer,
-        allocator: std.mem.Allocator,
-    ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-        return protobuf.encode(writer, allocator, self);
-    }
-
-    /// Decodes the message from the bytes read from the reader.
-    pub fn decode(
-        reader: *std.Io.Reader,
-        allocator: std.mem.Allocator,
-    ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-        return protobuf.decode(@This(), reader, allocator);
-    }
-
-    /// Deinitializes and frees the memory associated with the message.
-    pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-        return protobuf.deinit(allocator, self);
-    }
-
-    /// Duplicates the message.
-    pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-        return protobuf.dupe(@This(), self, allocator);
-    }
-
-    /// Decodes the message from the JSON string.
-    pub fn jsonDecode(
-        input: []const u8,
-        options: std.json.ParseOptions,
-        allocator: std.mem.Allocator,
-    ) !std.json.Parsed(@This()) {
-        return protobuf.json.decode(@This(), input, options, allocator);
-    }
-
-    /// Encodes the message to a JSON string.
-    pub fn jsonEncode(
-        self: @This(),
-        options: std.json.Stringify.Options,
-        pb_options: protobuf.json.Options,
-        allocator: std.mem.Allocator,
-    ) ![]const u8 {
-        return protobuf.json.encode(self, options, pb_options, allocator);
-    }
-
-    /// This method is used by std.json
-    /// internally for deserialization. DO NOT RENAME!
-    pub fn jsonParse(
-        allocator: std.mem.Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) !@This() {
-        return protobuf.json.parse(@This(), allocator, source, options);
-    }
-};
-
 pub const ClientRemoteOpen = struct {
     payload: ?payload_union = null,
 
@@ -1787,7 +1704,7 @@ pub const ClientRemoteEnvelope = struct {
         }
     };
 
-    /// The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+    /// The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
     pub const Content = struct {
         pub const _desc_table = .{};
 
@@ -2041,10 +1958,10 @@ pub const ClientRemoteEnvelope = struct {
     }
 };
 
-/// Ordered resumable stream of client-remote items. Envelopes own open,
-/// lifecycle, and backpressure controls; this message only owns item ordering,
-/// replay, and acknowledgements.
-pub const ClientRemoteStream = struct {
+/// Ordered resumable client-remote item. Envelopes own open, lifecycle, and
+/// backpressure controls; this message only owns item ordering, replay, and
+/// acknowledgements.
+pub const ClientRemoteItem = struct {
     message: ?message_union = null,
 
     pub const _message_case = enum {
@@ -2054,10 +1971,10 @@ pub const ClientRemoteStream = struct {
         ack,
     };
     pub const message_union = union(_message_case) {
-        @"resume": ClientRemoteStream.Resume,
-        resume_ok: ClientRemoteStream.ResumeOk,
-        payload: ClientRemoteStream.Payload,
-        ack: ClientRemoteStream.Ack,
+        @"resume": ClientRemoteItem.Resume,
+        resume_ok: ClientRemoteItem.ResumeOk,
+        payload: ClientRemoteItem.Payload,
+        ack: ClientRemoteItem.Ack,
         pub const _desc_table = .{
             .@"resume" = fd(1, .submessage),
             .resume_ok = fd(2, .submessage),
@@ -2207,11 +2124,24 @@ pub const ClientRemoteStream = struct {
     /// increments by 1 regardless of item size.
     pub const Payload = struct {
         index: u64 = 0,
-        item: ?ClientRemoteItem = null,
+        item: ?item_union = null,
+
+        pub const _item_case = enum {
+            terminal_emulator,
+            proxy,
+        };
+        pub const item_union = union(_item_case) {
+            terminal_emulator: TerminalEmulatorItem,
+            proxy: ProxyStreamItem,
+            pub const _desc_table = .{
+                .terminal_emulator = fd(2, .submessage),
+                .proxy = fd(3, .submessage),
+            };
+        };
 
         pub const _desc_table = .{
             .index = fd(1, .{ .scalar = .uint64 }),
-            .item = fd(2, .submessage),
+            .item = fd(null, .{ .oneof = item_union }),
         };
 
         /// Encodes the message to the writer
@@ -2792,7 +2722,7 @@ pub const DaemonTunnelItem = struct {
             }
         };
 
-        /// The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+        /// The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
         pub const Content = struct {
             pub const _desc_table = .{};
 
@@ -3597,7 +3527,7 @@ pub const DaemonTunnelItem = struct {
 };
 
 /// Ordered terminal-emulator protocol item. It is the typed payload inside
-/// ClientRemoteStream.Payload.item.
+/// ClientRemoteItem.Payload.item.
 pub const TerminalEmulatorItem = struct {
     payload: ?payload_union = null,
 
@@ -5003,7 +4933,7 @@ pub const TerminalEmulatorItem = struct {
 };
 
 /// Ordered proxy byte-stream item. It is the typed payload inside
-/// ClientRemoteStream.Payload.item. ClientRemoteStream indexes order
+/// ClientRemoteItem.Payload.item. ClientRemoteItem indexes order
 /// proxy items; proxy data and ACKs carry byte cursors for stream resumption.
 pub const ProxyStreamItem = struct {
     payload: ?payload_union = null,
@@ -5169,7 +5099,7 @@ pub const ProxyStreamItem = struct {
     };
 
     /// First byte not yet delivered to the local sink. This is intentionally a
-    /// byte cursor, not a ClientRemoteStream payload index.
+    /// byte cursor, not a ClientRemoteItem payload index.
     pub const Ack = struct {
         recv_next_byte: u64 = 0,
 

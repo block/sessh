@@ -34,7 +34,7 @@ from socket_harness import (
     recv_frame,
     recv_until_message,
     send_frame,
-    send_client_remote_stream,
+    send_client_remote_item,
     send_proxy_client_remote_open,
     send_hello,
     set_pending_client_remote_transport,
@@ -339,7 +339,7 @@ def run_sessh_until_stdout(args, env, needle, timeout=10.0):
     )
 
 
-def send_ssh_transport_acquire(conn, host="test-host", bootstrap=True):
+def set_client_remote_transport(conn, host="test-host", bootstrap=True):
     set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host=host, bootstrap=bootstrap))
 
 

@@ -96,7 +96,7 @@ const RemoteStreamView = struct {
 };
 
 // Streams opened by one mux connection. `MuxEnvelope` owns the client-originated
-// stream id and mux lifecycle; nested `ClientRemoteStream` messages carry
+// stream id and mux lifecycle; nested `ClientRemoteItem` messages carry
 // ordered typed payloads after the open envelope chooses the terminal or proxy
 // owner.
 const MuxRemoteStreams = struct {
@@ -208,7 +208,6 @@ const MuxRemoteStreams = struct {
         const view = self.viewByRef(stream_ref) orelse return;
         view.noteCleanupRecorded();
     }
-
 };
 
 const StreamOwner = enum {
@@ -235,7 +234,7 @@ pub const RegisterMuxConnectionOptions = struct {
 };
 
 /// Take ownership of a daemon-to-daemon tunnel fd and start routing multiplexed
-/// stream frames. Any frames already read by the generic client router are
+/// mux envelopes. Any frames already read by the generic client router are
 /// processed before the fd watch is installed, preserving wire order.
 pub fn registerMuxConnectionFromDaemon(
     allocator: std.mem.Allocator,
@@ -421,11 +420,11 @@ fn handleMuxEnvelopeFrame(
         switch (stream_ref) {
             .terminal => {
                 if (openOwner(mux_frame) == .proxy) return changedMuxStreamOwner(connection, stream_id, mux_frame);
-                try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame);
+                try dispatchTerminalMuxEnvelope(connection, daemon_dispatcher, mux_frame, frame);
             },
             .proxy => {
                 if (openOwner(mux_frame) == .terminal) return changedMuxStreamOwner(connection, stream_id, mux_frame);
-                try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame);
+                try dispatchProxyMuxEnvelope(connection, daemon_dispatcher, mux_frame, frame);
             },
         }
         return;
@@ -443,8 +442,8 @@ fn handleMuxEnvelopeFrame(
                 owned.deinit(connection.allocator);
                 return error.UnexpectedDaemonMuxFrame;
             }) {
-                .terminal => try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame),
-                .proxy => try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame),
+                .terminal => try dispatchTerminalMuxEnvelope(connection, daemon_dispatcher, mux_frame, frame),
+                .proxy => try dispatchProxyMuxEnvelope(connection, daemon_dispatcher, mux_frame, frame),
             }
         },
         .content, .open_ok, .window_update, .eof, .reset => {
@@ -505,26 +504,26 @@ fn muxWriter(connection: *MuxConnection) *dispatch_io.FrameSink {
     return connection.mux_sink.frame();
 }
 
-fn dispatchTerminalMuxStreamFrame(
+fn dispatchTerminalMuxEnvelope(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
     frame: *const protocol.OwnedFrame,
 ) !void {
-    try session_daemon_handler.handleTerminalMuxStreamFrame(
+    try session_daemon_handler.handleTerminalMuxEnvelope(
         terminalMuxContext(connection, daemon_dispatcher),
         mux_frame,
         frame,
     );
 }
 
-fn dispatchProxyMuxStreamFrame(
+fn dispatchProxyMuxEnvelope(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
     frame: *const protocol.OwnedFrame,
 ) !void {
-    try proxy_worker.handleProxyMuxStreamFrame(
+    try proxy_worker.handleProxyMuxEnvelope(
         proxyMuxContext(connection, daemon_dispatcher),
         mux_frame,
         frame,

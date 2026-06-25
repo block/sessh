@@ -51,11 +51,11 @@ pub fn encodeMuxEnvelopePayload(
 pub fn encodeMuxEnvelopeContentFrameBytes(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    stream: pb.ClientRemoteStream,
+    stream: pb.ClientRemoteItem,
 ) ![]u8 {
     const envelope_payload = try protocol.encodeMuxEnvelopePayload(allocator, protocol.muxEnvelopeContent(stream_id));
     defer allocator.free(envelope_payload);
-    const attached = try protocol.encodeClientRemoteStreamFramePayload(allocator, stream);
+    const attached = try protocol.encodeClientRemoteItemPayload(allocator, stream);
     defer allocator.free(attached);
     return protocol.encodeFrameWithAttachedKindAndBytes(allocator, .{
         .message_type = .daemon_tunnel,
@@ -78,7 +78,7 @@ pub fn encodeAckFrameBytes(
     stream_id: u64,
     recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxEnvelopeContentFrameBytes(allocator, stream_id, protocol.clientRemoteStreamAckFrame(recv_next_index));
+    return encodeMuxEnvelopeContentFrameBytes(allocator, stream_id, protocol.clientRemoteItemAck(recv_next_index));
 }
 
 pub fn encodeOpenOkPayload(

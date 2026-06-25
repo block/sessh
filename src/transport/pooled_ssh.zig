@@ -686,7 +686,7 @@ fn handlePooledSshTransportHandshakeFrame(
             .daemon_tunnel => {
                 _ = try handlePooledTransportControlFrame(daemon_dispatcher, transport, frame);
             },
-            else => return error.UnexpectedDaemonFrame,
+            else => return error.UnexpectedHandshakeFrame,
         },
         .handshake_wait_peer_hello => switch (frame.message_type) {
             .hello_request => {
@@ -706,9 +706,9 @@ fn handlePooledSshTransportHandshakeFrame(
             .daemon_tunnel => {
                 _ = try handlePooledTransportControlFrame(daemon_dispatcher, transport, frame);
             },
-            else => return error.UnexpectedDaemonFrame,
+            else => return error.UnexpectedPeerHandshakeFrame,
         },
-        else => return error.UnexpectedDaemonFrame,
+        else => return error.UnexpectedTransportHandshakeState,
     }
 }
 
@@ -992,7 +992,7 @@ fn waitForBootstrapReadAfterWriteFailure(
 }
 
 // Advance the single pending write to the remote daemon tunnel. There is only
-// one transport-level write in flight at a time so the stream frame ordering on
+// one transport-level write in flight at a time so mux envelope ordering on
 // the shared SSH stdin pipe stays explicit.
 fn writePooledSshTransportRemoteInner(
     transport: *PooledSshTransport,
@@ -1332,15 +1332,15 @@ fn startPooledSshTransportClientFrameWrite(ctx: PooledClientContext, request: Po
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
 }
 
-fn startPooledSshTransportClientRemoteStreamWrite(
+fn startPooledSshTransportClientRemoteItemWrite(
     ctx: PooledClientContext,
-    stream: pb.ClientRemoteStream,
+    stream: pb.ClientRemoteItem,
     kind: PooledSshTransportClientWriteKind,
 ) !void {
     const allocator = ctx.transport.allocator;
     const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteStreamFramePayload(allocator, stream);
+    const attached = try protocol.encodeClientRemoteItemPayload(allocator, stream);
     defer allocator.free(attached);
     try startPooledSshTransportClientFrameWrite(ctx, .{
         .message_type = .client_remote,
@@ -1794,7 +1794,7 @@ fn forwardPooledSshTransportClientFrame(
                     try sendPooledTerminalMuxPayload(ctx, item);
                 },
                 .proxy => {
-                    try forwardPooledProxyClientStreamFrame(ctx, frame);
+                    try forwardPooledProxyClientItem(ctx, frame);
                 },
                 .unknown => {
                     return failPooledSshTransportClientWithError(pooledClientContext(daemon_dispatcher, client), .{
@@ -1912,20 +1912,19 @@ fn sendPooledProxyMuxOpen(
     client.startup_timing.noteMuxOpenSent();
 }
 
-fn forwardPooledProxyClientStreamFrame(
+fn forwardPooledProxyClientItem(
     ctx: PooledClientContext,
     frame: *const protocol.OwnedFrame,
 ) !void {
     const transport = ctx.transport;
     const client = ctx.client;
-    var stream_frame = try protocol.decodeClientRemoteContentStreamFrame(transport.allocator, frame);
+    var stream_frame = try protocol.decodeClientRemoteContentItem(transport.allocator, frame);
     defer stream_frame.deinit(transport.allocator);
-    switch (stream_frame.message orelse return error.UnexpectedDaemonFrame) {
+    switch (stream_frame.message orelse return error.MissingClientRemoteItemMessage) {
         .payload => |stream_payload| {
-            const item = stream_payload.item orelse return error.UnexpectedDaemonFrame;
-            const proxy = switch (item.payload orelse return error.UnexpectedDaemonFrame) {
+            const proxy = switch (stream_payload.item orelse return error.MissingClientRemotePayloadItem) {
                 .proxy => |proxy_item| proxy_item,
-                else => return error.UnexpectedDaemonFrame,
+                else => return error.UnexpectedClientRemotePayloadItem,
             };
             try sendPooledProxyMuxPayload(ctx, proxy);
         },
@@ -1950,7 +1949,7 @@ fn sendPooledProxyMuxPayload(
     var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
         transport.allocator,
         client.stream_id,
-        protocol.proxyMuxPayloadFrame(client.stream_id, client.outbound_next_index, item),
+        protocol.proxyMuxPayloadItem(client.stream_id, client.outbound_next_index, item),
     );
     errdefer if (bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
@@ -2002,7 +2001,7 @@ fn sendPooledTerminalMuxPayload(
     var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
         transport.allocator,
         client.stream_id,
-        protocol.terminalMuxPayloadFrame(client.stream_id, client.outbound_next_index, item),
+        protocol.terminalMuxPayloadItem(client.stream_id, client.outbound_next_index, item),
     );
     errdefer if (bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
@@ -2015,17 +2014,17 @@ fn sendPooledTerminalMuxPayload(
 }
 
 // Dispatch one frame from the remote daemon. Tunnel-level cleanup/control is
-// handled on the transport; mux-stream frames are routed to the client that owns
+// handled on the transport; mux envelopes are routed to the client that owns
 // the remote stream id.
 fn handlePooledRemoteFrame(
     daemon_dispatcher: *dispatcher.Dispatcher,
     transport: *PooledSshTransport,
     frame: protocol.OwnedFrame,
 ) !bool {
-    if (frame.message_type != .daemon_tunnel) return error.UnexpectedDaemonFrame;
+    if (frame.message_type != .daemon_tunnel) return error.UnexpectedRemoteFrameType;
     var item = try protocol.decodePayload(pb.DaemonTunnelItem, transport.allocator, frame.payload);
     defer item.deinit(transport.allocator);
-    const payload = item.payload orelse return error.UnexpectedDaemonFrame;
+    const payload = item.payload orelse return error.MissingDaemonTunnelPayload;
     switch (payload) {
         .remote_process_started => |started| {
             try handlePooledRemoteProcessStarted(daemon_dispatcher, transport, started);
@@ -2046,7 +2045,7 @@ fn handlePooledRemoteFrame(
         },
         .mux_envelope => |mux| {
             item.payload = null;
-            return handlePooledRemoteMuxStreamFrame(daemon_dispatcher, transport, mux, &frame);
+            return handlePooledRemoteMuxEnvelope(daemon_dispatcher, transport, mux, &frame);
         },
         .ping => {
             try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
@@ -2062,7 +2061,7 @@ fn handlePooledRemoteFrame(
                 "unexpected daemon tunnel payload host={s} payload={s}",
                 .{ transport.display_host, @tagName(std.meta.activeTag(payload)) },
             );
-            return error.UnexpectedDaemonFrame;
+            return error.UnexpectedDaemonTunnelPayload;
         },
     }
 }
@@ -2091,7 +2090,7 @@ fn handlePooledTransportControlFrame(
     }
 }
 
-fn handlePooledRemoteMuxStreamFrame(
+fn handlePooledRemoteMuxEnvelope(
     daemon_dispatcher: *dispatcher.Dispatcher,
     transport: *PooledSshTransport,
     mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
@@ -2103,11 +2102,11 @@ fn handlePooledRemoteMuxStreamFrame(
         return true;
     };
     const client_ctx = pooledClientContext(daemon_dispatcher, client);
-    const message = owned_mux_frame.message orelse return error.UnexpectedDaemonFrame;
+    const message = owned_mux_frame.message orelse return error.MissingMuxEnvelopeMessage;
     if (client.kind == .proxy) {
-        return handlePooledRemoteProxyMuxStreamFrame(client_ctx, message, frame);
+        return handlePooledRemoteProxyMuxEnvelope(client_ctx, message, frame);
     }
-    return handlePooledRemoteTerminalMuxStreamFrame(client_ctx, message, frame);
+    return handlePooledRemoteTerminalMuxEnvelope(client_ctx, message, frame);
 }
 
 fn notePooledMuxOpenOk(client: *PooledSshTransportClient) void {
@@ -2120,9 +2119,9 @@ fn notePooledMuxFirstPayload(transport: *PooledSshTransport, client: *PooledSshT
 }
 
 // Apply remote proxy mux controls locally. Payloads are unwrapped into local
-// client-remote proxy stream frames; mux ACKs stay inside the daemon-to-daemon
+// client-remote proxy items; mux ACKs stay inside the daemon-to-daemon
 // layer.
-fn handlePooledRemoteProxyMuxStreamFrame(
+fn handlePooledRemoteProxyMuxEnvelope(
     ctx: PooledClientContext,
     message: protocol.MuxEnvelopeMessage,
     frame: *const protocol.OwnedFrame,
@@ -2135,9 +2134,9 @@ fn handlePooledRemoteProxyMuxStreamFrame(
             notePooledMuxOpenOk(client);
         },
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentStreamFrame(transport.allocator, frame);
+            var stream = try protocol.decodeMuxEnvelopeContentItem(transport.allocator, frame);
             defer stream.deinit(transport.allocator);
-            switch (stream.message orelse return error.UnexpectedDaemonFrame) {
+            switch (stream.message orelse return error.MissingReturnedMuxContentItemMessage) {
                 .payload => |payload| try handlePooledRemoteProxyMuxPayload(ctx, payload),
                 .@"resume", .resume_ok, .ack => {},
             }
@@ -2163,7 +2162,7 @@ fn handlePooledRemoteProxyMuxStreamFrame(
             return true;
         },
         .window_update => {},
-        .open => return error.UnexpectedDaemonFrame,
+        .open => return error.UnexpectedReturnedMuxOpen,
     }
     _ = daemon_dispatcher;
     return true;
@@ -2171,16 +2170,15 @@ fn handlePooledRemoteProxyMuxStreamFrame(
 
 fn handlePooledRemoteProxyMuxPayload(
     ctx: PooledClientContext,
-    payload: pb.ClientRemoteStream.Payload,
+    payload: pb.ClientRemoteItem.Payload,
 ) !void {
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
     notePooledMuxFirstPayload(transport, client);
-    const item = payload.item orelse return error.UnexpectedDaemonFrame;
-    const proxy_item = switch (item.payload orelse return error.UnexpectedDaemonFrame) {
+    const proxy_item = switch (payload.item orelse return error.MissingMuxPayloadItem) {
         .proxy => |proxy| proxy,
-        else => return error.UnexpectedDaemonFrame,
+        else => return error.UnexpectedMuxPayloadItem,
     };
     if (payload.index < client.inbound_next_index) {
         try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
@@ -2190,9 +2188,9 @@ fn handlePooledRemoteProxyMuxPayload(
     if (payload.index > client.inbound_next_index) return error.StreamOffsetGap;
     client.inbound_next_index +|= 1;
     try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-    try startPooledSshTransportClientRemoteStreamWrite(
+    try startPooledSshTransportClientRemoteItemWrite(
         ctx,
-        protocol.clientRemoteStreamPayloadFrame(payload.index, .{ .payload = .{ .proxy = proxy_item } }),
+        protocol.clientRemoteItemPayload(payload.index, .{ .proxy = proxy_item }),
         .proxy_payload,
     );
 }
@@ -2215,7 +2213,7 @@ fn startPooledClientProxyReset(
 
 // Forward terminal mux output to the visible client. Reset and EOF are terminal
 // stream endings, while payload frames are rewrapped as client_remote messages.
-fn handlePooledRemoteTerminalMuxStreamFrame(
+fn handlePooledRemoteTerminalMuxEnvelope(
     ctx: PooledClientContext,
     message: protocol.MuxEnvelopeMessage,
     frame: *const protocol.OwnedFrame,
@@ -2226,9 +2224,9 @@ fn handlePooledRemoteTerminalMuxStreamFrame(
     switch (message) {
         .open_ok => notePooledMuxOpenOk(client),
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentStreamFrame(transport.allocator, frame);
+            var stream = try protocol.decodeMuxEnvelopeContentItem(transport.allocator, frame);
             defer stream.deinit(transport.allocator);
-            switch (stream.message orelse return error.UnexpectedDaemonFrame) {
+            switch (stream.message orelse return error.MissingReturnedMuxContentItemMessage) {
                 .payload => |payload| try handlePooledRemoteTerminalMuxPayload(ctx, payload),
                 .@"resume", .resume_ok, .ack => {},
             }
@@ -2248,14 +2246,14 @@ fn handlePooledRemoteTerminalMuxStreamFrame(
             finishPooledSshTransportClient(ctx, .none);
         },
         .window_update => {},
-        .open => return error.UnexpectedDaemonFrame,
+        .open => return error.UnexpectedReturnedMuxOpen,
     }
     return true;
 }
 
 fn handlePooledRemoteTerminalMuxPayload(
     ctx: PooledClientContext,
-    payload: pb.ClientRemoteStream.Payload,
+    payload: pb.ClientRemoteItem.Payload,
 ) !void {
     // Terminal mux payloads become client_remote frames for the visible client.
     // The mux payload index is tracked before forwarding so reconnect can
@@ -2264,16 +2262,15 @@ fn handlePooledRemoteTerminalMuxPayload(
     const transport = ctx.transport;
     const client = ctx.client;
     notePooledMuxFirstPayload(transport, client);
-    const item = payload.item orelse return error.UnexpectedDaemonFrame;
-    const te_item = switch (item.payload orelse return error.UnexpectedDaemonFrame) {
+    const te_item = switch (payload.item orelse return error.MissingMuxPayloadItem) {
         .terminal_emulator => |terminal_emulator| terminal_emulator,
-        else => return error.UnexpectedDaemonFrame,
+        else => return error.UnexpectedMuxPayloadItem,
     };
     client.inbound_next_index = @max(client.inbound_next_index, payload.index +| 1);
     try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-    try startPooledSshTransportClientRemoteStreamWrite(
+    try startPooledSshTransportClientRemoteItemWrite(
         ctx,
-        protocol.clientRemoteStreamPayloadFrame(payload.index, .{ .payload = .{ .terminal_emulator = te_item } }),
+        protocol.clientRemoteItemPayload(payload.index, .{ .terminal_emulator = te_item }),
         .forwarded_from_daemon,
     );
     if (te_item.payload) |te_payload| {

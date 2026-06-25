@@ -65,9 +65,9 @@ pub const VisibleClient = struct {
     pub fn queueTerminalEmulatorFrame(self: *VisibleClient, payload: protocol.TerminalEmulatorPayload) !void {
         const envelope = try protocol.encodeClientRemoteEnvelopePayload(app_allocator.allocator(), protocol.clientRemoteEnvelopeContent());
         defer app_allocator.allocator().free(envelope);
-        const attached = try protocol.encodeClientRemoteStreamFramePayload(
+        const attached = try protocol.encodeClientRemoteItemPayload(
             app_allocator.allocator(),
-            protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = .{ .payload = payload } } }),
+            protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{ .payload = payload } }),
         );
         defer app_allocator.allocator().free(attached);
         if (!self.sink.isInitialized()) return error.VisibleClientWriterMissing;

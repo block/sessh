@@ -379,7 +379,6 @@ fn handleInitialClientDaemonRequest(
     defer item.deinit(allocator);
     const item_payload = item.payload orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty client daemon item");
     switch (item_payload) {
-        .ssh_transport_acquire => return finishInitialProtocolError(context, daemon_dispatcher, "ssh transport acquire must be part of client remote open"),
         .proxy_diagnostics_open => |request| {
             daemon_log.infof(allocator, "proxy diagnostics requested guid={s}", .{request.proxy_guid});
             const fd = context.prepareFdTransfer();

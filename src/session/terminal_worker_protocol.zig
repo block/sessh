@@ -82,8 +82,8 @@ test "pending client protocol decodes terminal open item" {
     const allocator = std.testing.allocator;
     const item_payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeOpen(
         protocol.clientRemoteOpenTerminal(.{
-        .session_guid = "s-11111111-1111-4111-8111-111111111111",
-        .resize = .{ .terminal_rows = 24, .terminal_cols = 80 },
+            .session_guid = "s-11111111-1111-4111-8111-111111111111",
+            .resize = .{ .terminal_rows = 24, .terminal_cols = 80 },
         }),
     ));
     defer allocator.free(item_payload);
@@ -105,12 +105,12 @@ test "pending client protocol treats resize before open as unexpected" {
     const allocator = std.testing.allocator;
     const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(envelope_payload);
-    const stream_payload = try protocol.encodeClientRemoteStreamFramePayload(
+    const stream_payload = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = .{ .payload = .{ .resize = .{
+        protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{ .payload = .{ .resize = .{
             .terminal_rows = 24,
             .terminal_cols = 80,
-        } } } } }),
+        } } } }),
     );
     defer allocator.free(stream_payload);
 
@@ -146,9 +146,9 @@ test "pending client protocol rejects and releases empty terminal item" {
     const allocator = std.testing.allocator;
     const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(envelope_payload);
-    const stream_payload = try protocol.encodeClientRemoteStreamFramePayload(
+    const stream_payload = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = .{} } }),
+        protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{} }),
     );
     defer allocator.free(stream_payload);
 
