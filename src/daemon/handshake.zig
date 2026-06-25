@@ -19,14 +19,6 @@ fn helloRequest() hpb.HelloRequest {
     };
 }
 
-fn helloError(info: protocol.ErrorInfo) hpb.HelloError {
-    return .{
-        .code = info.code,
-        .message = info.message,
-        .hint = info.hint,
-    };
-}
-
 pub fn helloRequestIsCompatible(hello: hpb.HelloRequest) bool {
     return protocol.helloRequestIsCompatible(hello, config.min_protocol_major, config.min_protocol_minor);
 }
@@ -47,10 +39,10 @@ pub fn initiateForegroundClientHandshake(blocking: core_blocking.Blocking, alloc
     var peer_hello = try readHelloRequest(blocking, allocator, fd);
     defer peer_hello.deinit(allocator);
     if (!helloRequestIsCompatible(peer_hello)) {
-        const err = helloError(.{
+        const err = hpb.HelloError{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
-        });
+        };
         try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(err), err);
         return error.VersionMismatch;
     }
@@ -65,10 +57,10 @@ fn readHelloRequest(blocking: core_blocking.Blocking, allocator: std.mem.Allocat
         switch (frame.message_type) {
             .hello_request => return protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload),
             else => {
-                const err = helloError(.{
+                const err = hpb.HelloError{
                     .code = "PROTOCOL_ERROR",
                     .message = "expected HELLO_REQUEST",
-                });
+                };
                 try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(err), err);
                 return error.UnexpectedFrame;
             },

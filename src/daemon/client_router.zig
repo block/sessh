@@ -177,20 +177,20 @@ fn readPeerHello(
     var frame = (try readReadyClientFrame(context)) orelse return .done;
     defer frame.deinit(allocator);
     if (frame.message_type != .hello_request) {
-        const err = helloError(.{
+        const err = hpb.HelloError{
             .code = "PROTOCOL_ERROR",
             .message = "expected HELLO_REQUEST",
-        });
+        };
         try context.sink.writeEncoded(protocol.helloMessageType(err), err);
         return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
     }
     var peer_hello = try protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload);
     defer peer_hello.deinit(allocator);
     if (!daemon_handshake.helloRequestIsCompatible(peer_hello)) {
-        const err = helloError(.{
+        const err = hpb.HelloError{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
-        });
+        };
         try context.sink.writeEncoded(protocol.helloMessageType(err), err);
         return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
     }
@@ -453,14 +453,6 @@ fn helloRequest() hpb.HelloRequest {
         .protocol_major = core_config.protocol_major,
         .protocol_minor = core_config.protocol_minor,
         .version = core_config.version,
-    };
-}
-
-fn helloError(info: protocol.ErrorInfo) hpb.HelloError {
-    return .{
-        .code = info.code,
-        .message = info.message,
-        .hint = info.hint,
     };
 }
 

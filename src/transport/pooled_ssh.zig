@@ -639,14 +639,6 @@ fn helloRequest() protocol.hpb.HelloRequest {
     };
 }
 
-fn helloError(info: protocol.ErrorInfo) protocol.hpb.HelloError {
-    return .{
-        .code = info.code,
-        .message = info.message,
-        .hint = info.hint,
-    };
-}
-
 fn pooledHelloWriteKind(message: anytype) PooledSshTransportFrameWriteKind {
     return switch (@TypeOf(message)) {
         protocol.hpb.HelloRequest => .hello_request,
@@ -713,10 +705,10 @@ fn handlePooledSshTransportHandshakeFrame(
                 var peer_hello = try protocol.decodePayload(protocol.hpb.HelloRequest, transport.allocator, frame.payload);
                 defer peer_hello.deinit(transport.allocator);
                 if (!protocol.helloRequestIsCompatible(peer_hello, config.min_protocol_major, config.min_protocol_minor)) {
-                    const err = helloError(.{
+                    const err = protocol.hpb.HelloError{
                         .code = "VERSION_MISMATCH",
                         .message = "sesshd is incompatible with this client",
-                    });
+                    };
                     try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(err), err, pooledHelloWriteKind(err));
                     return;
                 }
