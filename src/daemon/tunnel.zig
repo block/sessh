@@ -57,7 +57,7 @@ const MuxConnection = struct {
 
 const PendingMuxStream = struct {
     stream_id: u64,
-    envelope_open: ?pb.DaemonTunnelItem.MuxStreamFrame.Open = null,
+    envelope_open: ?pb.ClientRemoteStreamFrame.Open = null,
 };
 
 const RemoteStreamRef = union(enum) {
@@ -100,11 +100,11 @@ const RemoteStreamView = struct {
     }
 };
 
-// Streams opened by one mux connection. `MuxStreamFrame` is the mux envelope:
-// it carries stream id, offsets, and close/reset state. `Payload.item` is the
-// typed payload inside that envelope. A stream starts in `pending` when the
-// envelope open arrives before the first typed payload; that payload chooses
-// the terminal or proxy owner, and later frames are dispatched by stream id.
+// Streams opened by one mux connection. `MuxStreamFrame` names the
+// client-originated stream; `ClientRemoteStreamFrame` carries lifecycle,
+// ordering, and typed payload. A stream starts in `pending` when the shared open
+// arrives before the first typed payload; that payload chooses the terminal or
+// proxy owner, and later frames are dispatched by client stream id.
 const MuxRemoteStreams = struct {
     pending: std.ArrayList(PendingMuxStream) = .empty,
     terminal: std.ArrayList(session_daemon_handler.TerminalMuxStream) = .empty,
@@ -218,7 +218,7 @@ const MuxRemoteStreams = struct {
         view.noteCleanupRecorded();
     }
 
-    fn saveEnvelopeOpen(self: *MuxRemoteStreams, allocator: std.mem.Allocator, stream_id: u64, open: pb.DaemonTunnelItem.MuxStreamFrame.Open) !void {
+    fn saveEnvelopeOpen(self: *MuxRemoteStreams, allocator: std.mem.Allocator, stream_id: u64, open: pb.ClientRemoteStreamFrame.Open) !void {
         if (self.findPendingIndex(stream_id)) |index| {
             self.pending.items[index].envelope_open = open;
             return;
@@ -229,7 +229,7 @@ const MuxRemoteStreams = struct {
         });
     }
 
-    fn takeEnvelopeOpen(self: *MuxRemoteStreams, stream_id: u64) ?pb.DaemonTunnelItem.MuxStreamFrame.Open {
+    fn takeEnvelopeOpen(self: *MuxRemoteStreams, stream_id: u64) ?pb.ClientRemoteStreamFrame.Open {
         const index = self.findPendingIndex(stream_id) orelse return null;
         const pending = self.pending.swapRemove(index);
         return pending.envelope_open;
@@ -453,7 +453,7 @@ fn handleMuxStreamFrame(
     daemon_dispatcher: *dispatcher.Dispatcher,
     mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
 ) !void {
-    const stream_id = mux_frame.stream_id;
+    const stream_id = mux_frame.client_stream_id;
 
     if (connection.remote_streams.findByStreamId(stream_id)) |stream_ref| {
         switch (stream_ref) {
@@ -469,7 +469,12 @@ fn handleMuxStreamFrame(
         return;
     }
 
-    const message = mux_frame.message orelse {
+    const stream_frame = mux_frame.frame orelse {
+        var owned = mux_frame;
+        owned.deinit(connection.allocator);
+        return error.UnexpectedDaemonMuxFrame;
+    };
+    const message = stream_frame.message orelse {
         var owned = mux_frame;
         owned.deinit(connection.allocator);
         return error.UnexpectedDaemonMuxFrame;
@@ -486,7 +491,7 @@ fn handleMuxStreamFrame(
                 owned.deinit(connection.allocator);
                 return error.UnexpectedDaemonMuxFrame;
             };
-            const envelope_open = connection.remote_streams.takeEnvelopeOpen(stream_id) orelse pb.DaemonTunnelItem.MuxStreamFrame.Open{};
+            const envelope_open = connection.remote_streams.takeEnvelopeOpen(stream_id) orelse pb.ClientRemoteStreamFrame.Open{};
             switch (owner) {
                 .terminal => {
                     try session_daemon_handler.handleTerminalMuxOpen(terminalMuxContext(connection, daemon_dispatcher), stream_id);
@@ -518,16 +523,17 @@ fn changedMuxStreamOwner(connection: *MuxConnection, stream_id: u64, mux_frame: 
     return error.UnexpectedDaemonMuxFrame;
 }
 
-fn ownerFromPayload(payload: pb.DaemonTunnelItem.MuxStreamFrame.Payload) ?StreamOwner {
+fn ownerFromPayload(payload: pb.ClientRemoteStreamFrame.Payload) ?StreamOwner {
     const item = payload.item orelse return null;
-    return switch (item) {
+    return switch (item.payload orelse return null) {
         .terminal_emulator => .terminal,
         .proxy => .proxy,
     };
 }
 
 fn payloadOwner(mux_frame: pb.DaemonTunnelItem.MuxStreamFrame) ?StreamOwner {
-    return switch (mux_frame.message orelse return null) {
+    const stream_frame = mux_frame.frame orelse return null;
+    return switch (stream_frame.message orelse return null) {
         .payload => |payload| ownerFromPayload(payload),
         else => null,
     };
@@ -608,13 +614,13 @@ test "pending mux stream stores envelope open until first typed payload chooses 
     var streams = MuxRemoteStreams{};
     defer streams.deinitForTest(allocator);
 
-    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_offset = 42 });
+    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_index = 42 });
     try std.testing.expectEqual(@as(usize, 1), streams.pending.items.len);
-    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_offset = 43 });
+    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_index = 43 });
     try std.testing.expectEqual(@as(usize, 1), streams.pending.items.len);
 
     const open = streams.takeEnvelopeOpen(9) orelse return error.ExpectedEnvelopeOpen;
-    try std.testing.expectEqual(@as(u64, 43), open.recv_next_offset);
+    try std.testing.expectEqual(@as(u64, 43), open.recv_next_index);
     try std.testing.expect(streams.takeEnvelopeOpen(9) == null);
     try std.testing.expectEqual(@as(usize, 0), streams.pending.items.len);
 }
@@ -863,7 +869,11 @@ fn closeProxyRemoteAfterProcessClose(
     stream_index: usize,
 ) void {
     const stream = connection.remote_streams.proxy.swapRemove(stream_index);
-    muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamResetFrame(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+    if (stream.cleanup_recorded) {
+        muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamEofFrame(stream.stream_id, stream.outbound_next_index)) catch {};
+    } else {
+        muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamResetFrame(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+    }
     proxy_worker.closeProxyMuxStream(.{
         .allocator = connection.allocator,
         .stream = stream,

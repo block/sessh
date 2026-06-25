@@ -612,11 +612,11 @@ def run_daemon_log_mux_session_lifecycle_test(_base_env):
             conn.connect(str(socket_path(env)))
             send_hello(conn)
             send_mux_te_open(conn, shell, stream_id=1, session_id=session_id)
-            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
                 pass
             recv_mux_te_payload(conn, "session_ready")
             ended_mux = recv_mux_te_payload_frame(conn, "session_ended")
-            recv_mux_eof(conn, stream_id=1, expected_final_offset=ended_mux.payload.offset + 1)
+            recv_mux_eof(conn, stream_id=1, expected_final_index=ended_mux.frame.payload.index + 1)
 
             output += read_until_pipe(log_proc.stdout, b"terminal session ended stream_id=1", timeout=5.0)
             text = output.decode("utf-8", "replace")
@@ -680,11 +680,11 @@ def run_daemon_log_mux_session_in_daemon_worker_test(_base_env):
             send_hello(conn)
             isolation_mode = sessh_pb().ISOLATION_MODE_NONE
             send_mux_te_open(conn, shell, stream_id=1, session_id=session_id, isolation_mode=isolation_mode)
-            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
                 pass
             recv_mux_te_payload(conn, "session_ready")
             ended_mux = recv_mux_te_payload_frame(conn, "session_ended")
-            recv_mux_eof(conn, stream_id=1, expected_final_offset=ended_mux.payload.offset + 1)
+            recv_mux_eof(conn, stream_id=1, expected_final_index=ended_mux.frame.payload.index + 1)
 
             output += read_until_pipe(log_proc.stdout, b"terminal session ended stream_id=1", timeout=5.0)
             text = output.decode("utf-8", "replace")
@@ -716,4 +716,3 @@ def run_daemon_log_mux_session_in_daemon_worker_test(_base_env):
                 proc.kill()
                 proc.wait(timeout=5.0)
             cleanup_runtime(env)
-

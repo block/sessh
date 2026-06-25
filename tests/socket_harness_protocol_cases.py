@@ -261,7 +261,7 @@ def run_mux_terminal_session_end_uses_eof_not_reset_test(base_env):
             conn.connect(str(socket_path(env)))
             send_hello(conn)
             send_mux_te_open(conn, shell, stream_id=1, session_id=test_session_guid(83))
-            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
                 pass
             recv_mux_session_ended_then_eof_without_reset(conn, stream_id=1)
         finally:
@@ -1100,5 +1100,4 @@ def run_scrollback_clear_protocol_test(base_env):
                 reopened.close()
         finally:
             cleanup_runtime(env)
-
 

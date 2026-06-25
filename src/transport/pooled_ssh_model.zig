@@ -13,7 +13,6 @@ const dispatcher = @import("../core/dispatcher.zig");
 const guid_ref = @import("../core/guid.zig");
 const mux_tunnel = @import("mux_tunnel.zig");
 const protocol = @import("../protocol/mod.zig");
-const raw_proxy_client = @import("raw_proxy_client.zig");
 const ssh_transport_process = @import("ssh_transport_process.zig");
 const string_list = @import("../core/string_list.zig");
 
@@ -21,7 +20,6 @@ const pb = protocol.pb;
 
 const ArtifactSet = @import("bootstrap.zig").ArtifactSet;
 const PooledClientStartupTiming = @import("pooled_client_startup_timing.zig").PooledClientStartupTiming;
-const RawProxyClient = raw_proxy_client.RawProxyClient;
 const SshTransportProcess = ssh_transport_process.SshTransportProcess;
 pub const RemoteCleanupIdentity = cleanup_identity.Remote;
 pub const max_client_pending_frame_payload_bytes: usize = 4 * 1024 * 1024;
@@ -42,7 +40,6 @@ pub const ClientKind = enum {
 pub const ClientSourceKind = enum {
     none,
     frame,
-    raw_bytes,
 };
 
 pub const RawWriteKind = enum {
@@ -85,6 +82,7 @@ pub const RemoteWriteKind = union(enum) {
 
 pub const ClientWriteKind = union(enum) {
     forwarded_from_daemon,
+    proxy_payload,
     finish_after_write: struct {
         send_hangup: bool,
     },
@@ -172,10 +170,8 @@ test "pooled client frame queue enforces bounded pending payload bytes" {
 
 // One local client attached to a pooled daemon-to-daemon SSH transport.
 //
-// For terminal and process-isolated proxy clients, `fd` speaks framed sessh
-// protocol with the local daemon. For fd-pass proxy clients, `fd` carries raw
-// OpenSSH proxy bytes and `raw_proxy` stores the one-shot setup response fd.
-// In both cases the client maps to exactly one mux stream on `transport`.
+// Each local client speaks framed sessh protocol with the local daemon and maps
+// to exactly one mux stream on `transport`.
 pub const Client = struct {
     fd: c.fd_t,
     transport: *Transport = undefined,
@@ -184,16 +180,13 @@ pub const Client = struct {
     sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     write_kind: ?ClientWriteKind = null,
-    write_is_raw: bool = false,
     pending_frame_writes: ClientFrameWrites = undefined,
     read_paused: bool = false,
     stream_id: u64 = 0,
-    local_stream_id: u64 = 0,
     kind: ClientKind = .unknown,
     state: ClientState = .pending_transport,
-    outbound_next_offset: u64 = 0,
-    inbound_next_offset: u64 = 0,
-    raw_proxy: ?RawProxyClient = null,
+    outbound_next_index: u64 = 0,
+    inbound_next_index: u64 = 0,
     startup_timing: PooledClientStartupTiming = .{},
     session_ended: bool = false,
     done: bool = false,
@@ -203,11 +196,6 @@ pub const Client = struct {
     isolation_mode: pb.IsolationMode = .ISOLATION_MODE_PROCESS,
     remote_cleanup: ?RemoteCleanupIdentity = null,
     proxy_guid: guid_ref.FixedProxyGuid = .{},
-    /// One-shot debug/control requester waiting for the remote terminal worker
-    /// to acknowledge a debug action such as "sever this visible client". This
-    /// fd is not the visible client; it is the short-lived harness/debug socket
-    /// that sent the control request to the local daemon.
-    debug_control_fd: c.fd_t = -1,
 
     pub fn initReader(self: *Client, allocator: std.mem.Allocator) void {
         self.pending_frame_writes = ClientFrameWrites.init(allocator);
@@ -222,8 +210,6 @@ pub const Client = struct {
         string_list.freeOwned(allocator, self.send_env);
         client_env.deinit(allocator, &self.client_environment);
         if (self.remote_cleanup) |*remote| remote.deinit(allocator);
-        if (self.raw_proxy) |*raw_proxy| raw_proxy.deinit(allocator);
-        if (self.debug_control_fd >= 0) posix.close(self.debug_control_fd);
         self.* = undefined;
     }
 };

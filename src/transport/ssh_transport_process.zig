@@ -6,7 +6,6 @@ const c = std.c;
 const posix = std.posix;
 
 const config = @import("../core/config.zig");
-const core_fds = @import("../core/fds.zig");
 const process_wait = @import("../core/waitpid.zig");
 const daemon_log = @import("../daemon/log.zig");
 const ssh_opts = @import("ssh_options.zig");
@@ -25,25 +24,24 @@ pub const Target = struct {
 
 pub const SshTransportProcess = struct {
     process: std.process.Child,
+    stdin_fd: c.fd_t = -1,
+    stdout_fd: c.fd_t = -1,
     stderr_fd: c.fd_t = -1,
 
     pub fn closeStdin(self: *SshTransportProcess) void {
-        closeProcessStdin(&self.process);
+        closeFd(&self.stdin_fd);
     }
 
     pub fn closeStderr(self: *SshTransportProcess) void {
-        if (self.stderr_fd >= 0) {
-            posix.close(self.stderr_fd);
-            self.stderr_fd = -1;
-        }
+        closeFd(&self.stderr_fd);
     }
 
     pub fn stdinFd(self: *const SshTransportProcess) c.fd_t {
-        return self.process.stdin.?.handle;
+        return self.stdin_fd;
     }
 
     pub fn stdoutFd(self: *const SshTransportProcess) c.fd_t {
-        return self.process.stdout.?.handle;
+        return self.stdout_fd;
     }
 
     pub fn wait(self: *SshTransportProcess) !std.process.Child.Term {
@@ -74,6 +72,7 @@ pub const SshTransportProcess = struct {
         _ = self.process.kill() catch {
             _ = self.process.wait() catch {};
         };
+        closeFd(&self.stdout_fd);
         self.closeStderr();
     }
 };
@@ -135,17 +134,22 @@ pub fn spawnSshTransportProcess(options: SpawnOptions) !SshTransportProcess {
     daemon_log.infof(allocator, "ssh transport started host={s}", .{target.host});
     var connection = SshTransportProcess{ .process = process };
     errdefer connection.terminate();
+    const stdin_file = connection.process.stdin.?;
+    const stdout_file = connection.process.stdout.?;
     const stderr_file = connection.process.stderr.?;
+    connection.process.stdin = null;
+    connection.process.stdout = null;
     connection.process.stderr = null;
+    connection.stdin_fd = stdin_file.handle;
+    connection.stdout_fd = stdout_file.handle;
     connection.stderr_fd = stderr_file.handle;
-    try core_fds.setNonBlocking(connection.stderr_fd);
     return connection;
 }
 
-fn closeProcessStdin(process: *std.process.Child) void {
-    if (process.stdin) |*stdin| {
-        stdin.close();
-        process.stdin = null;
+fn closeFd(fd: *c.fd_t) void {
+    if (fd.* >= 0) {
+        posix.close(fd.*);
+        fd.* = -1;
     }
 }
 

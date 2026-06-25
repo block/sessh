@@ -2,7 +2,6 @@
 import os
 import shutil
 import shlex
-import socket
 import stat
 import subprocess
 import tempfile
@@ -10,15 +9,6 @@ import time
 from pathlib import Path
 
 from harness_cleanup import cleanup_runtime
-from socket_harness import (
-    SESSION_CLIENT_CONTROL_RESPONSE,
-    SESSION_CLIENT_DEBUG_SEVER_CONNECTION_REQUEST,
-    daemon_socket_dir_name,
-    recv_until_message,
-    send_frame,
-    send_hello,
-    sessh_pb,
-)
 from test_env import isolated_env
 
 
@@ -135,14 +125,14 @@ def run(env, args, **kwargs):
 
 
 def sever_visible_clients(env, timeout=10.0):
-    request = sessh_pb().TerminalEmulatorItem.SessionClientDebugSeverConnectionRequest()
-    runtime_root = Path(env.get("SESSH_FAKE_SSH_REMOTE_XDG_RUNTIME_DIR", env["XDG_RUNTIME_DIR"] + ".remote"))
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(str(runtime_root / daemon_socket_dir_name() / "sesshd.sock"))
-        send_hello(conn)
-        send_frame(conn, SESSION_CLIENT_DEBUG_SEVER_CONNECTION_REQUEST, request.SerializeToString())
-        recv_until_message(conn, SESSION_CLIENT_CONTROL_RESPONSE, timeout=timeout)
+    kill_file = Path(env.get("SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE", str(Path(env["SESSH_TEST_ROOT"]) / "kill-fake-ssh-once")))
+    kill_file.parent.mkdir(parents=True, exist_ok=True)
+    kill_file.write_text("")
+    deadline = time.monotonic() + timeout
+    while kill_file.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for fake ssh kill trigger: {kill_file}")
+        time.sleep(0.01)
 
 
 def capture(env, session):

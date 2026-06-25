@@ -26,7 +26,6 @@ pub const VisibleClient = struct {
     origin: ?terminal.Position = null,
     active: bool = false,
     close_after_flush: bool = false,
-    debug_unresponsive_until_ms: i64 = 0,
     presentation: visible_client_presentation.PresentationState = .{},
     sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
     input_pending: input_translation.PendingInput = .{},

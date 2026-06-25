@@ -28,6 +28,7 @@ pub const default_byte_sink_low_watermark: usize = 256 * 1024;
 /// opts into a different bound.
 pub const default_frame_sink_max_pending_bytes: usize = 64 * 1024 * 1024;
 pub const default_frame_sink_low_watermark: usize = 16 * 1024 * 1024;
+const poll_ready_blocking_write_chunk: usize = 16 * 1024;
 
 pub const SourceReadStatus = enum {
     blocked,
@@ -42,6 +43,15 @@ pub const SinkWriteStatus = enum {
     blocked,
     progress,
     drained,
+};
+
+pub const ByteSinkWriteMode = enum {
+    /// Temporarily set O_NONBLOCK around each write syscall.
+    temporary_nonblocking,
+    /// The dispatcher has already observed POLLOUT, so write one bounded chunk
+    /// without mutating fd status flags. Use this for child-process pipes whose
+    /// far end can observe O_NONBLOCK changes.
+    poll_ready_blocking,
 };
 
 pub const DispatchTaskStatus = enum {
@@ -154,6 +164,7 @@ pub const ByteSink = struct {
     max_pending_bytes: usize,
     low_watermark: usize,
     terminal_write_error: ?anyerror = null,
+    write_mode: ByteSinkWriteMode = .temporary_nonblocking,
 
     pub fn init(options: ByteSinkOptions) ByteSink {
         return .{
@@ -161,6 +172,7 @@ pub const ByteSink = struct {
             .fd = options.fd,
             .max_pending_bytes = options.max_pending_bytes,
             .low_watermark = options.low_watermark,
+            .write_mode = options.write_mode,
         };
     }
 
@@ -197,7 +209,7 @@ pub const ByteSink = struct {
         var made_progress = false;
         while (self.written < self.bytes.items.len) {
             const remaining = self.bytes.items[self.written..];
-            switch (try io.writeSomeNonBlocking(self.fd, remaining)) {
+            switch (try self.writeSome(remaining)) {
                 .would_block => return if (made_progress) .progress else .blocked,
                 .wrote => |count| {
                     if (count == 0) return error.WriteFailed;
@@ -210,6 +222,16 @@ pub const ByteSink = struct {
         self.bytes.clearRetainingCapacity();
         self.written = 0;
         return .drained;
+    }
+
+    fn writeSome(self: *ByteSink, remaining: []const u8) !io.WriteSomeResult {
+        return switch (self.write_mode) {
+            .temporary_nonblocking => io.writeSomeNonBlocking(self.fd, remaining),
+            .poll_ready_blocking => io.writeSome(
+                self.fd,
+                remaining[0..@min(remaining.len, poll_ready_blocking_write_chunk)],
+            ),
+        };
     }
 
     pub fn hasWriteError(self: *const ByteSink) bool {
@@ -232,6 +254,7 @@ pub const ByteSinkOptions = struct {
     fd: c.fd_t,
     max_pending_bytes: usize = default_byte_sink_max_pending_bytes,
     low_watermark: usize = default_byte_sink_low_watermark,
+    write_mode: ByteSinkWriteMode = .temporary_nonblocking,
 };
 
 /// Non-blocking reader for sessh frames from one fd.
@@ -261,6 +284,11 @@ pub const FrameSource = struct {
         frame: protocol.OwnedFrame,
     };
 
+    pub const ReadyRead = union(enum) {
+        eof,
+        frame: protocol.OwnedFrame,
+    };
+
     pub fn init(allocator: std.mem.Allocator, fd: c.fd_t) FrameSource {
         return .{
             .allocator = allocator,
@@ -283,12 +311,20 @@ pub const FrameSource = struct {
         return frame;
     }
 
-    pub fn readFrame(self: *FrameSource) !Read {
+    pub fn takeReadyRead(self: *FrameSource) ?ReadyRead {
         if (self.popFrame()) |frame| return .{ .frame = frame };
         if (self.eof) {
             self.eof = false;
             return .eof;
         }
+        return null;
+    }
+
+    pub fn readFrame(self: *FrameSource) !Read {
+        if (self.takeReadyRead()) |read| return switch (read) {
+            .frame => |frame| .{ .frame = frame },
+            .eof => .eof,
+        };
         const status = try self.readReady();
         return switch (status) {
             .blocked, .progress => .blocked,
@@ -425,6 +461,14 @@ pub const FrameSource = struct {
                     self.resetPartial();
                     return error.MissingFileDescriptor;
                 };
+                const valid_carrier = protocol.frameCanCarryScmRightsFd(self.allocator, frame) catch |err| {
+                    self.resetPartial();
+                    return err;
+                };
+                if (!valid_carrier) {
+                    self.resetPartial();
+                    return error.InvalidFileDescriptorCarrierFrame;
+                }
             },
             _ => {
                 self.resetPartial();
@@ -1014,4 +1058,33 @@ test "frame sink can send an SCM_RIGHTS frame" {
     const n = c.read(raw[1], &buf, buf.len);
     if (n < 0) return error.ReadFailed;
     try std.testing.expectEqualStrings("raw", buf[0..@intCast(n)]);
+}
+
+test "frame source rejects SCM_RIGHTS on non fd-pass frames" {
+    var control: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &control) != 0) return error.SocketPairFailed;
+    defer {
+        _ = c.close(control[0]);
+        _ = c.close(control[1]);
+    }
+
+    var raw: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &raw) != 0) return error.SocketPairFailed;
+    defer _ = c.close(raw[1]);
+
+    var sink = FrameSink.init(.{
+        .allocator = std.testing.allocator,
+        .fd = control[0],
+    });
+    defer sink.deinit();
+
+    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
+    defer std.testing.allocator.free(payload);
+    try sink.writeFrameWithScmRightsFd(.client_daemon, payload, raw[0]);
+    try std.testing.expectEqual(SinkWriteStatus.drained, try sink.writeReady());
+
+    var source = FrameSource.init(std.testing.allocator, control[1]);
+    defer source.deinit();
+    try std.testing.expectError(error.InvalidFileDescriptorCarrierFrame, source.readReady());
+    try std.testing.expect(!source.hasReadyUnit());
 }

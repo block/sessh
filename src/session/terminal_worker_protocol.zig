@@ -24,8 +24,6 @@ pub const PendingClientFrame = union(enum) {
 pub const FirstTerminalItemKind = enum {
     resize,
     open,
-    debug_sever_connection_request,
-    debug_unresponsive_connection_request,
     session_hangup_request,
     unexpected,
 };
@@ -61,8 +59,6 @@ pub fn classifyFirstTerminalItem(item: *const pb.TerminalEmulatorItem) FirstTerm
     return switch (item.payload orelse return .unexpected) {
         .resize => .resize,
         .open => .open,
-        .debug_sever_connection_request => .debug_sever_connection_request,
-        .debug_unresponsive_connection_request => .debug_unresponsive_connection_request,
         .session_hangup_request => .session_hangup_request,
         else => .unexpected,
     };

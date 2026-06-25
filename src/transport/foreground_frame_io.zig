@@ -48,6 +48,9 @@ pub fn readFrame(options: ReadOptions) !protocol.OwnedFrame {
         .SCM_RIGHTS => {
             if (decoded.attached_bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
             decoded.frame.fd = try readScmRightsMarkerForeground(options);
+            if (!try protocol.frameCanCarryScmRightsFd(options.allocator, &decoded.frame)) {
+                return error.InvalidFileDescriptorCarrierFrame;
+            }
             return decoded.frame;
         },
         _ => return error.InvalidFrame,
@@ -229,7 +232,7 @@ test "foreground frame io writes and reads one frame" {
         _ = c.close(pipe[1]);
     }
 
-    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
+    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .proxy_fd_pass_open = .{} });
     defer std.testing.allocator.free(payload);
 
     try writeFrame(.{
@@ -258,7 +261,7 @@ test "foreground frame io writes frame with SCM_RIGHTS fd" {
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &raw) != 0) return error.SocketPairFailed;
     defer _ = c.close(raw[1]);
 
-    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
+    const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .proxy_fd_pass_open = .{} });
     defer std.testing.allocator.free(payload);
 
     try writeFrameWithScmRightsFd(.{

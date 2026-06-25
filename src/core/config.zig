@@ -4,7 +4,6 @@ pub const version = "0.7.0-dev";
 
 pub const default_scrollback_row_count = 2000;
 pub const default_ssh_port = "22";
-pub const default_debug_unresponsive_seconds = 10;
 pub const default_filter_level: FilterLevel = .emulated;
 pub const default_diagnostics_level: DiagnosticsLevel = .overlay;
 pub const default_isolation_mode: IsolationMode = .process;

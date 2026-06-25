@@ -22,6 +22,10 @@ agent_option=
 forward_option=
 forward_value=
 
+if [ -z "${SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE:-}" ] && [ -n "${SESSH_TEST_ROOT:-}" ]; then
+  SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE=$SESSH_TEST_ROOT/kill-fake-ssh-once
+fi
+
 trace_fake_ssh_start() {
   if [ -n "${SESSH_FAKE_SSH_TRACE:-}" ]; then
     {
@@ -415,8 +419,7 @@ finally:
 sys.exit(proc.wait())
 PY
 fi
-if [ "$saw_t" -eq 1 ] && [ "$batch_mode" -eq 1 ] && [ -n "${SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE:-}" ]; then
-  printf 'kill_batch_wrapper=1\\n' >>"$SESSH_FAKE_SSH_LOG"
+if [ -n "${SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE:-}" ]; then
   exec 3<&0
   python3 - "$1" "$SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE" <<'PY'
 import os
@@ -430,9 +433,6 @@ kill_file = sys.argv[2]
 log_path = os.environ.get("SESSH_FAKE_SSH_LOG")
 stdin_file = os.fdopen(os.dup(3), "rb", closefd=True)
 proc = subprocess.Popen(["sh", "-c", command], stdin=stdin_file, start_new_session=True)
-if log_path:
-    with open(log_path, "a") as log:
-        log.write(f"kill_batch_pid={proc.pid}\\n")
 try:
     while proc.poll() is None:
         if os.path.exists(kill_file):

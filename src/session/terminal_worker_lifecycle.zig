@@ -3,11 +3,9 @@
 // state transitions that are easy to unit-test.
 const std = @import("std");
 
-const visible_client_router = @import("visible_client_router.zig");
 const remote_process = @import("remote_process.zig");
 const terminal_worker_state = @import("terminal_worker_state.zig");
 
-const VisibleClient = visible_client_router.VisibleClient;
 const Session = terminal_worker_state.Session;
 
 pub const PollTiming = struct {
@@ -24,7 +22,6 @@ pub const PollClock = struct {
 
 pub const PollTimeoutOptions = struct {
     session: *const Session,
-    visible_client: *const VisibleClient,
     clock: PollClock,
     timing: PollTiming = .{},
 };
@@ -32,19 +29,14 @@ pub const PollTimeoutOptions = struct {
 pub fn pollTimeoutMs(options: PollTimeoutOptions) i32 {
     // The terminal worker is event-driven; this computes the next time it must
     // wake even if no fd changes. The minimum deadline wins so synchronized
-    // output, PTY reap checks, debug unresponsive state, and disconnected reap
-    // policy can share one dispatcher timeout.
+    // output, PTY reap checks, and disconnected reap policy can share one
+    // dispatcher timeout.
     const session = options.session;
-    const visible_client = options.visible_client;
     const clock = options.clock;
     const timing = options.timing;
     var timeout_ms: ?i64 = null;
 
     // Every branch below contributes one possible wakeup time.
-    if (visible_client.active and visible_client.debug_unresponsive_until_ms > clock.monotonic_ms) {
-        const remaining_ms = visible_client.debug_unresponsive_until_ms - clock.monotonic_ms;
-        includeEarlierTimeout(&timeout_ms, remaining_ms);
-    }
     if (session.alive and session.synchronized_output_since_ms != 0) {
         const elapsed_ms = clock.monotonic_ms - session.synchronized_output_since_ms;
         const remaining_ms = timing.synchronized_output_max_hold_ms - elapsed_ms;
@@ -117,28 +109,22 @@ test "terminal worker lifecycle poll timeout includes reap deadline" {
         .disconnected_at_unix_ms = 1_000,
         .reap_ms = 5_000,
     };
-    const visible_client = VisibleClient{};
-
     try std.testing.expectEqual(@as(i32, 5_000), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 0, .unix_ms = 1_000 },
     }));
     try std.testing.expectEqual(@as(i32, 1), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 0, .unix_ms = 5_999 },
     }));
     try std.testing.expectEqual(@as(i32, 0), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 0, .unix_ms = 6_000 },
     }));
 
     session.visible_client_connected = true;
     try std.testing.expectEqual(@as(i32, -1), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 0, .unix_ms = 6_000 },
     }));
 }
@@ -148,11 +134,8 @@ test "terminal worker lifecycle poll timeout wakes to reap pty hangup" {
         .alive = true,
         .process = .{ .pty_closed_for_hangup = true },
     };
-    const visible_client = VisibleClient{};
-
     try std.testing.expectEqual(@as(i32, remote_process.pty_hangup_reap_poll_ms), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 0, .unix_ms = 0 },
     }));
 }
@@ -162,21 +145,16 @@ test "terminal worker lifecycle poll timeout wakes while pty eof awaits exit sta
         .alive = true,
         .pty_eof_wait_started_ms = 10,
     };
-    const visible_client = VisibleClient{};
-
     try std.testing.expectEqual(@as(i32, 1), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 10, .unix_ms = 0 },
     }));
     try std.testing.expectEqual(@as(i32, 1), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 259, .unix_ms = 0 },
     }));
     try std.testing.expectEqual(@as(i32, 0), pollTimeoutMs(.{
         .session = &session,
-        .visible_client = &visible_client,
         .clock = .{ .monotonic_ms = 260, .unix_ms = 0 },
     }));
 }

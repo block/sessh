@@ -647,55 +647,56 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
         body = frame.SerializeToString()
         conn.sendall(struct.pack(">I", len(body)) + body)
 
-    def send_mux_frame(conn, mux):
+    def send_client_remote_frame(conn, stream_frame):
         frame = sessh_pb().Frame()
-        frame.daemon_tunnel.mux_stream.CopyFrom(mux)
+        frame.client_remote.CopyFrom(stream_frame)
         body = frame.SerializeToString()
         conn.sendall(struct.pack(">I", len(body)) + body)
 
-    def recv_mux_frame(conn, timeout=30.0):
+    def recv_client_remote_frame(conn, timeout=30.0):
         old_timeout = conn.gettimeout()
         conn.settimeout(timeout)
         try:
             while True:
                 message_type, payload = recv_frame(conn)
-                if message_type != "mux_stream_frame":
+                if message_type == "error":
+                    error = sessh_hpb().Error()
+                    error.ParseFromString(payload)
+                    raise AssertionError(f"protocol error while waiting for proxy stream frame: {error.code}: {error.message}")
+                if message_type != "client_remote":
                     continue
-                mux = sessh_pb().DaemonTunnelItem.MuxStreamFrame()
-                mux.ParseFromString(payload)
-                return mux
+                stream_frame = sessh_pb().ClientRemoteStreamFrame()
+                stream_frame.ParseFromString(payload)
+                return stream_frame
         finally:
             conn.settimeout(old_timeout)
 
     def send_proxy_open(conn, session_index):
-        mux = sessh_pb().DaemonTunnelItem.MuxStreamFrame(stream_id=1)
-        mux.open.recv_next_offset = 0
-        send_mux_frame(conn, mux)
-        payload = sessh_pb().DaemonTunnelItem.MuxStreamFrame(stream_id=1)
-        payload.payload.offset = 0
-        payload.payload.proxy.open.proxy_guid = proxy_guids[session_index - 1]
-        payload.payload.proxy.open.proxy_host = "localhost"
-        payload.payload.proxy.open.proxy_port = server_port
-        send_mux_frame(conn, payload)
+        frame = sessh_pb().ClientRemoteStreamFrame()
+        frame.payload.index = 0
+        frame.payload.item.proxy.open.proxy_guid = proxy_guids[session_index - 1]
+        frame.payload.item.proxy.open.proxy_host = "localhost"
+        frame.payload.item.proxy.open.proxy_port = server_port
+        send_client_remote_frame(conn, frame)
 
     def send_proxy_data(conn, data):
-        mux = sessh_pb().DaemonTunnelItem.MuxStreamFrame(stream_id=1)
-        mux.payload.offset = 0
-        mux.payload.proxy.data = data
-        send_mux_frame(conn, mux)
+        frame = sessh_pb().ClientRemoteStreamFrame()
+        frame.payload.index = 0
+        frame.payload.item.proxy.data = data
+        send_client_remote_frame(conn, frame)
 
     def recv_proxy_data_until(conn, needle):
         end = time.monotonic() + 30.0
         chunks = []
         while time.monotonic() < end:
-            mux = recv_mux_frame(conn, timeout=max(0.1, end - time.monotonic()))
-            if mux.WhichOneof("message") != "payload":
+            stream_frame = recv_client_remote_frame(conn, timeout=max(0.1, end - time.monotonic()))
+            if stream_frame.WhichOneof("message") != "payload":
                 continue
-            if mux.payload.WhichOneof("item") != "proxy":
+            if stream_frame.payload.item.WhichOneof("payload") != "proxy":
                 continue
-            if mux.payload.proxy.WhichOneof("payload") != "data":
+            if stream_frame.payload.item.proxy.WhichOneof("payload") != "data":
                 continue
-            chunks.append(mux.payload.proxy.data)
+            chunks.append(stream_frame.payload.item.proxy.data)
             if needle in b"".join(chunks):
                 return
         raise AssertionError(f"did not receive proxy data {needle!r}: {chunks!r}")
@@ -707,8 +708,6 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
         send_hello(conn)
         send_ssh_transport_acquire(conn)
         send_proxy_open(conn, session_index)
-        while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
-            pass
         send_proxy_data(conn, marker)
         recv_proxy_data_until(conn, marker)
         return conn

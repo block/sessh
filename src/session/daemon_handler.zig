@@ -122,191 +122,12 @@ pub fn registerFrameWithTerminalRemoteFromDaemon(options: TerminalRemoteRegistra
     _ = process_fd.take();
 }
 
-const TerminalRemoteDebugRegistration = struct {
-    allocator: std.mem.Allocator,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-    frame: protocol.OwnedFrame,
-    client_fd: c.fd_t,
-};
-
-/// Connect a one-shot debug request to the currently live terminal worker. This
-/// path intentionally bypasses normal open handling because the request targets
-/// an already-running worker and should either relay exactly one frame or return
-/// a clear protocol error.
-pub fn registerDebugFrameWithTerminalRemoteFromDaemon(options: TerminalRemoteDebugRegistration) !void {
-    const allocator = options.allocator;
-    const daemon_dispatcher = options.daemon_dispatcher;
-    const frame = options.frame;
-    var client_fd = core_fds.OwnedFd.init(options.client_fd);
-    defer client_fd.deinit();
-    const client_error = OneShotErrorClient{
-        .allocator = allocator,
-        .daemon_dispatcher = daemon_dispatcher,
-        .fd = &client_fd,
-    };
-
-    if (frame.message_type != .client_remote) {
-        try client_error.queueProtocolError("session handler only supports session debug frames in this mode");
-        return;
-    }
-    var item = try protocol.decodeClientRemoteTerminalEmulatorItem(allocator, frame.payload);
-    defer item.deinit(allocator);
-    const item_payload = item.payload orelse {
-        try client_error.queueProtocolError("session handler only supports session debug frames in this mode");
-        return;
-    };
-    switch (item_payload) {
-        .debug_sever_connection_request,
-        .debug_unresponsive_connection_request,
-        => {},
-        else => {
-            try client_error.queueProtocolError("session handler only supports session debug frames in this mode");
-            return;
-        },
-    }
-
-    var process_fd = core_fds.OwnedFd.init(terminal_worker.connectSingleLiveTerminalWorkerFromDaemon(allocator, daemon_dispatcher) catch |err| switch (err) {
-        error.SessionNotFound, error.AmbiguousSession => {
-            try client_error.queueSessionNotFound();
-            return;
-        },
-        else => return err,
-    });
-    defer process_fd.deinit();
-
-    try registerOneShotTerminalDebugControl(.{
-        .allocator = allocator,
-        .daemon_dispatcher = daemon_dispatcher,
-        .client_fd = client_fd.get(),
-        .worker_fd = process_fd.get(),
-        .frame = frame,
-    });
-    _ = client_fd.take();
-    _ = process_fd.take();
-}
-
-const OneShotTerminalDebugControlRegistration = struct {
-    allocator: std.mem.Allocator,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-    client_fd: c.fd_t,
-    worker_fd: c.fd_t,
-    frame: protocol.OwnedFrame,
-};
-
-fn registerOneShotTerminalDebugControl(options: OneShotTerminalDebugControlRegistration) !void {
-    try core_fds.setNonBlocking(options.client_fd);
-    try core_fds.setNonBlocking(options.worker_fd);
-
-    const control = try options.allocator.create(OneShotTerminalDebugControl);
-    errdefer options.allocator.destroy(control);
-    control.* = .{
-        .allocator = options.allocator,
-        .client_fd = options.client_fd,
-        .worker_fd = options.worker_fd,
-    };
-    errdefer control.deinit();
-
-    control.worker_source = try options.daemon_dispatcher.frameSource(options.worker_fd);
-    control.worker_sink = try options.daemon_dispatcher.frameSink(.{ .allocator = options.allocator, .fd = options.worker_fd });
-    control.client_sink = try options.daemon_dispatcher.frameSink(.{ .allocator = options.allocator, .fd = options.client_fd });
-    try control.worker_sink.writeFrame(options.frame.message_type, options.frame.payload);
-
-    control.task = dispatcher.dispatchTask(
-        OneShotTerminalDebugControl,
-        options.allocator,
-        control,
-        OneShotTerminalDebugControl.run,
-    );
-    try control.configureTask(&control.task);
-    try control.task.schedule(options.daemon_dispatcher);
-}
-
-const OneShotTerminalDebugControl = struct {
-    allocator: std.mem.Allocator,
-    client_fd: c.fd_t,
-    worker_fd: c.fd_t,
-    worker_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    worker_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
-    client_sink: dispatcher.Sink = dispatcher.Sink.uninitialized(),
-    task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
-    response_queued: bool = false,
-
-    fn configureTask(self: *OneShotTerminalDebugControl, task: *dispatcher.DispatchTask) !void {
-        task.clearSources();
-        task.clearSinks();
-        if (!self.response_queued) {
-            try task.requireSource(self.worker_source);
-            try task.requireSinkDrain(self.worker_sink);
-        } else {
-            try task.requireSinkDrain(self.client_sink);
-        }
-    }
-
-    fn deinit(self: *OneShotTerminalDebugControl) void {
-        self.task.deinit();
-        self.worker_source.deinit();
-        self.worker_sink.deinit();
-        self.client_sink.deinit();
-        if (self.client_fd >= 0) {
-            _ = c.close(self.client_fd);
-            self.client_fd = -1;
-        }
-        if (self.worker_fd >= 0) {
-            _ = c.close(self.worker_fd);
-            self.worker_fd = -1;
-        }
-        const allocator = self.allocator;
-        self.* = undefined;
-        allocator.destroy(self);
-    }
-
-    fn run(
-        self: *OneShotTerminalDebugControl,
-        _: *dispatcher.Dispatcher,
-        task: *dispatcher.DispatchTask,
-    ) !dispatch_io.DispatchTaskStatus {
-        if (!self.response_queued) {
-            switch (self.worker_sink.finalWriteStatus()) {
-                .pending => return .pending,
-                .failed => {
-                    self.deinit();
-                    return .done;
-                },
-                .drained => {},
-            }
-            var frame = switch (try self.worker_source.readFrame()) {
-                .blocked => return .pending,
-                .eof => {
-                    self.deinit();
-                    return .done;
-                },
-                .frame => |frame_value| frame_value,
-            };
-            defer frame.deinit(self.allocator);
-            try self.client_sink.writeOwnedFrame(&frame);
-            self.response_queued = true;
-            try self.configureTask(task);
-        }
-
-        if (self.response_queued) {
-            switch (self.client_sink.finalWriteStatus()) {
-                .pending => return .pending,
-                .drained, .failed => {
-                    self.deinit();
-                    return .done;
-                },
-            }
-        }
-        return .pending;
-    }
-};
-
 pub const TerminalMuxStream = struct {
     stream_id: u64,
     endpoint: worker_endpoint.Endpoint = .{},
     session_guid: []u8 = &.{},
-    inbound_next_offset: u64 = 0,
-    outbound_next_offset: u64 = 0,
+    inbound_next_index: u64 = 0,
+    outbound_next_index: u64 = 0,
     session_ready_logged: bool = false,
     ended: bool = false,
     cleanup_recorded: bool = false,
@@ -373,30 +194,32 @@ pub fn handleTerminalMuxStreamFrame(
 ) !void {
     var owned_mux_frame = mux_frame;
     defer owned_mux_frame.deinit(ctx.allocator);
-    const message = owned_mux_frame.message orelse return error.UnexpectedFrame;
+    const stream_frame = owned_mux_frame.frame orelse return error.UnexpectedFrame;
+    const message = stream_frame.message orelse return error.UnexpectedFrame;
+    const stream_id = owned_mux_frame.client_stream_id;
     switch (message) {
-        .open => handleTerminalMuxOpen(ctx, owned_mux_frame.stream_id) catch |err| {
+        .open => handleTerminalMuxOpen(ctx, stream_id) catch |err| {
             try sendTerminalMuxResetForError(.{
                 .allocator = ctx.allocator,
                 .mux_writer = ctx.mux_writer,
-                .stream_id = owned_mux_frame.stream_id,
+                .stream_id = stream_id,
                 .code = "OPEN_FAILED",
                 .err = err,
             });
         },
-        .payload => |payload| handleTerminalMuxPayload(ctx, owned_mux_frame.stream_id, payload) catch |err| {
+        .payload => |payload| handleTerminalMuxPayload(ctx, stream_id, payload) catch |err| {
             try sendTerminalMuxResetForError(.{
                 .allocator = ctx.allocator,
                 .mux_writer = ctx.mux_writer,
-                .stream_id = owned_mux_frame.stream_id,
+                .stream_id = stream_id,
                 .code = "STREAM_FAILED",
                 .err = err,
             });
-            try removeTerminalMuxStream(ctx, owned_mux_frame.stream_id);
+            try removeTerminalMuxStream(ctx, stream_id);
         },
         .ack, .open_ok => {},
-        .eof => try removeTerminalMuxStream(ctx, owned_mux_frame.stream_id),
-        .reset => try removeTerminalMuxStream(ctx, owned_mux_frame.stream_id),
+        .eof => try removeTerminalMuxStream(ctx, stream_id),
+        .reset => try removeTerminalMuxStream(ctx, stream_id),
     }
 }
 
@@ -410,7 +233,7 @@ pub fn handleTerminalMuxOpen(ctx: TerminalMuxContext, stream_id: u64) !void {
 // we acknowledge the mux open and forward the terminal open to the worker.
 const TerminalMuxPayloadOpen = struct {
     stream_id: u64,
-    payload_offset: u64,
+    payload_index: u64,
     open: pb.TerminalEmulatorItem.Open,
 };
 
@@ -423,7 +246,7 @@ fn handleTerminalMuxPayloadOpen(
 ) !void {
     const stream_id = request.stream_id;
     const te_open = request.open;
-    const payload_offset = request.payload_offset;
+    const payload_index = request.payload_index;
     const stream_index = findTerminalMuxStreamIndex(ctx.sessions, stream_id) orelse return error.UnexpectedFrame;
     if (ctx.sessions.items[stream_index].endpoint.active()) return;
     const action = teStreamActionName(te_open);
@@ -507,7 +330,7 @@ fn handleTerminalMuxPayloadOpen(
         _ = try ctx.sessions.items[stream_index].endpoint.drainWrites(d);
     }
     ctx.sessions.items[stream_index].session_guid = session_guid;
-    ctx.sessions.items[stream_index].inbound_next_offset = @max(ctx.sessions.items[stream_index].inbound_next_offset, payload_offset +| 1);
+    ctx.sessions.items[stream_index].inbound_next_index = @max(ctx.sessions.items[stream_index].inbound_next_index, payload_index +| 1);
     session_guid_owned = false;
     daemon_log.infof(
         ctx.allocator,
@@ -557,11 +380,11 @@ fn openTerminalMuxStream(
 
 // Forward a terminal-emulator payload from the tunnel into the worker endpoint.
 // The first payload may itself be the terminal open; subsequent payloads must
-// target an active endpoint and advance the inbound offset.
+// target an active endpoint and advance the inbound item index.
 fn handleTerminalMuxPayload(
     ctx: TerminalMuxContext,
     stream_id: u64,
-    payload: pb.DaemonTunnelItem.MuxStreamFrame.Payload,
+    payload: pb.ClientRemoteStreamFrame.Payload,
 ) !void {
     const index = findTerminalMuxStreamIndex(ctx.sessions, stream_id) orelse {
         try sendTerminalMuxReset(.{
@@ -573,7 +396,7 @@ fn handleTerminalMuxPayload(
         return;
     };
     const item = payload.item orelse return error.UnexpectedFrame;
-    const te_item = switch (item) {
+    const te_item = switch (item.payload orelse return error.UnexpectedFrame) {
         .terminal_emulator => |terminal_emulator| terminal_emulator,
         else => return error.UnexpectedFrame,
     };
@@ -582,14 +405,14 @@ fn handleTerminalMuxPayload(
         if (te_payload == .open) {
             try handleTerminalMuxPayloadOpen(ctx, .{
                 .stream_id = stream_id,
-                .payload_offset = payload.offset,
+                .payload_index = payload.index,
                 .open = te_payload.open,
             });
             return;
         }
     }
     if (!stream.endpoint.active()) return error.UnexpectedFrame;
-    stream.inbound_next_offset = @max(stream.inbound_next_offset, payload.offset +| 1);
+    stream.inbound_next_index = @max(stream.inbound_next_index, payload.index +| 1);
     if (te_item.payload) |te_payload| {
         if (te_payload == .session_hangup_request) {
             daemon_log.infof(
@@ -664,7 +487,7 @@ pub fn forwardTerminalRemoteFrameToMux(options: ForwardTerminalRemoteFrameToMuxO
     var item = try protocol.decodeClientRemoteTerminalEmulatorItem(allocator, frame.payload);
     defer item.deinit(allocator);
     try sendTerminalMuxPayload(mux_writer, stream, item);
-    stream.outbound_next_offset +|= 1;
+    stream.outbound_next_index +|= 1;
     if (item.payload) |item_payload| {
         if (item_payload == .session_ready and !stream.session_ready_logged) {
             stream.session_ready_logged = true;
@@ -681,7 +504,7 @@ pub fn forwardTerminalRemoteFrameToMux(options: ForwardTerminalRemoteFrameToMuxO
                 "terminal session ended stream_id={} session={s}",
                 .{ stream.stream_id, stream.session_guid },
             );
-            try sendTerminalMuxEof(mux_writer, stream.stream_id, stream.outbound_next_offset);
+            try sendTerminalMuxEof(mux_writer, stream.stream_id, stream.outbound_next_index);
         }
     }
     return true;
@@ -732,13 +555,13 @@ fn sendTerminalMuxPayload(
 ) !void {
     try sendTerminalMuxFrame(mux_writer, protocol.terminalMuxPayloadFrame(
         stream.stream_id,
-        stream.outbound_next_offset,
+        stream.outbound_next_index,
         item,
     ));
 }
 
-fn sendTerminalMuxEof(mux_writer: *dispatch_io.FrameSink, stream_id: u64, final_offset: u64) !void {
-    try sendTerminalMuxFrame(mux_writer, protocol.muxStreamEofFrame(stream_id, final_offset));
+fn sendTerminalMuxEof(mux_writer: *dispatch_io.FrameSink, stream_id: u64, final_index: u64) !void {
+    try sendTerminalMuxFrame(mux_writer, protocol.muxStreamEofFrame(stream_id, final_index));
 }
 
 const TerminalMuxResetOptions = struct {

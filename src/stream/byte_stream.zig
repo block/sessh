@@ -3,7 +3,7 @@ const std = @import("std");
 pub const StreamByteState = struct {
     outbound: std.ArrayList(u8) = .empty,
     outbound_base: u64 = 0,
-    recv_next_offset: u64 = 0,
+    recv_next_index: u64 = 0,
     peer_recv: u64 = 0,
     // ACKs decide what can be dropped. `outbound_sent_next` separately tracks
     // bytes sent on the current transport so a live transport does not resend
@@ -29,7 +29,7 @@ pub const StreamByteState = struct {
 };
 
 // Tracks one byte stream in each direction. `outbound` contains bytes waiting
-// for the peer. `inbound.recv_next_offset` is stricter: it advances only after
+// for the peer. `inbound.recv_next_index` is stricter: it advances only after
 // bytes have reached the local sink, so ACKs never get ahead of delivery.
 pub const StreamState = struct {
     allocator: std.mem.Allocator,
@@ -102,7 +102,7 @@ pub const StreamState = struct {
     }
 
     pub fn inboundQueuedNext(self: *const StreamState) u64 {
-        return self.inbound.recv_next_offset + self.inbound_pending.items.len;
+        return self.inbound.recv_next_index + self.inbound_pending.items.len;
     }
 
     pub fn queueInboundData(self: *StreamState, offset: u64, data: []const u8) !usize {
@@ -112,11 +112,11 @@ pub const StreamState = struct {
         var new_offset = offset;
         var new_data = data;
 
-        if (new_offset < self.inbound.recv_next_offset) {
-            const already_delivered: usize = @intCast(self.inbound.recv_next_offset - new_offset);
+        if (new_offset < self.inbound.recv_next_index) {
+            const already_delivered: usize = @intCast(self.inbound.recv_next_index - new_offset);
             if (already_delivered >= new_data.len) return 0;
             new_data = new_data[already_delivered..];
-            new_offset = self.inbound.recv_next_offset;
+            new_offset = self.inbound.recv_next_index;
         }
 
         const queued_next = self.inboundQueuedNext();
@@ -143,15 +143,15 @@ pub const StreamState = struct {
         const remaining = self.inbound_pending.items.len - n;
         std.mem.copyForwards(u8, self.inbound_pending.items[0..remaining], self.inbound_pending.items[n..]);
         self.inbound_pending.shrinkRetainingCapacity(remaining);
-        self.inbound.recv_next_offset += n;
+        self.inbound.recv_next_index += n;
         if (self.inbound_eof_pending and self.inbound_pending.items.len == 0) {
             self.inbound.inbound_eof = true;
             self.inbound_eof_pending = false;
         }
     }
 
-    pub fn markInboundEof(self: *StreamState, final_offset: u64) !void {
-        if (final_offset != self.inboundQueuedNext()) return error.StreamOffsetGap;
+    pub fn markInboundEof(self: *StreamState, final_index: u64) !void {
+        if (final_index != self.inboundQueuedNext()) return error.StreamOffsetGap;
         if (self.inbound_pending.items.len == 0) {
             self.inbound.inbound_eof = true;
         } else {
@@ -183,7 +183,7 @@ pub const StreamState = struct {
     }
 
     pub fn hasProgress(self: *const StreamState) bool {
-        return self.inbound.recv_next_offset != 0 or
+        return self.inbound.recv_next_index != 0 or
             self.inbound_pending.items.len != 0 or
             self.inbound_eof_pending or
             self.outbound.outbound_base != 0 or
@@ -289,13 +289,13 @@ test "byte stream queues inbound data before ACK delivery" {
     defer state.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), try state.queueInboundData(0, "abc"));
-    try std.testing.expectEqual(@as(u64, 0), state.inbound.recv_next_offset);
+    try std.testing.expectEqual(@as(u64, 0), state.inbound.recv_next_index);
     try std.testing.expectEqual(@as(u64, 3), state.inboundQueuedNext());
     try std.testing.expectEqual(@as(usize, 3), try state.queueInboundData(3, "def"));
     try std.testing.expectEqualStrings("abcdef", state.pendingInboundData());
 
     try state.noteInboundDelivered(2);
-    try std.testing.expectEqual(@as(u64, 2), state.inbound.recv_next_offset);
+    try std.testing.expectEqual(@as(u64, 2), state.inbound.recv_next_index);
     try std.testing.expectEqualStrings("cdef", state.pendingInboundData());
     try std.testing.expectEqual(@as(usize, 1), try state.queueInboundData(5, "fg"));
     try std.testing.expectEqualStrings("cdefg", state.pendingInboundData());

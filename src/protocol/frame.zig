@@ -184,6 +184,16 @@ fn ownedFrameFromMessage(allocator: std.mem.Allocator, message_type: MessageType
     };
 }
 
+pub fn frameCanCarryScmRightsFd(allocator: std.mem.Allocator, frame: *const OwnedFrame) !bool {
+    if (frame.message_type != .client_daemon) return false;
+    var item = try decodePayload(pb.ClientDaemonItem, allocator, frame.payload);
+    defer item.deinit(allocator);
+    return switch (item.payload orelse return false) {
+        .proxy_fd_pass_open => true,
+        else => false,
+    };
+}
+
 // Put an already-encoded message into the protobuf container used on the wire.
 // The compatibility hello still uses HelloFrame. Everything after hello uses
 // Frame, which can also declare that raw bytes or an SCM_RIGHTS descriptor
@@ -231,7 +241,7 @@ fn encodeMessagePayload(
             });
         },
         .client_remote => blk: {
-            var message = try decodePayload(pb.ClientRemoteItem, allocator, options.payload);
+            var message = try decodePayload(pb.ClientRemoteStreamFrame, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, pb.Frame{
                 .attached = try optionalAttached(options.attached_bytes_len, options.attached_kind),
@@ -292,8 +302,11 @@ test "generated protobuf payload round trip" {
 
 test "protobuf frame container round trip" {
     const blocking = core_blocking.fromTest();
-    const payload = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
-        .payload = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } },
+    const payload = try encodePayload(std.testing.allocator, pb.ClientRemoteStreamFrame{
+        .message = .{ .payload = .{
+            .index = 0,
+            .item = .{ .payload = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } } },
+        } },
     });
     defer std.testing.allocator.free(payload);
     const frame_bytes = try encodeFrame(std.testing.allocator, .client_remote, payload);
@@ -308,10 +321,14 @@ test "protobuf frame container round trip" {
     try std.testing.expectEqual(MessageType.client_remote, frame.message_type);
     try std.testing.expectEqual(@as(usize, 0), frame.attached_bytes.len);
 
-    var item = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, frame.payload);
-    defer item.deinit(std.testing.allocator);
-    const item_payload = item.payload orelse return error.MissingClientRemotePayload;
-    switch (item_payload) {
+    var stream = try decodePayload(pb.ClientRemoteStreamFrame, std.testing.allocator, frame.payload);
+    defer stream.deinit(std.testing.allocator);
+    const payload_message = switch (stream.message orelse return error.MissingClientRemotePayload) {
+        .payload => |stream_payload| stream_payload,
+        else => return error.UnexpectedClientRemotePayload,
+    };
+    const item = payload_message.item orelse return error.MissingClientRemotePayload;
+    switch (item.payload orelse return error.MissingClientRemotePayload) {
         .terminal_emulator => |terminal_emulator| switch (terminal_emulator.payload orelse return error.MissingTerminalEmulatorPayload) {
             .input_ack => |ack| try std.testing.expectEqual(@as(u64, 42), ack.input_seq),
             else => return error.UnexpectedTerminalEmulatorPayload,
@@ -320,15 +337,15 @@ test "protobuf frame container round trip" {
     }
 }
 
-test "mux stream frame preserves stream id offset and proxy payload" {
+test "mux stream frame preserves stream id index and proxy payload" {
     const blocking = core_blocking.fromTest();
     const payload = try encodePayload(std.testing.allocator, pb.DaemonTunnelItem{
         .payload = .{ .mux_stream = .{
-            .stream_id = 7,
-            .message = .{ .payload = .{
-                .offset = 42,
-                .item = .{ .proxy = .{ .payload = .{ .data = "hello" } } },
-            } },
+            .client_stream_id = 7,
+            .frame = .{ .message = .{ .payload = .{
+                .index = 42,
+                .item = .{ .payload = .{ .proxy = .{ .payload = .{ .data = "hello" } } } },
+            } } },
         } },
     });
     defer std.testing.allocator.free(payload);
@@ -352,14 +369,15 @@ test "mux stream frame preserves stream id offset and proxy payload" {
         .mux_stream => |mux| mux,
         else => return error.UnexpectedDaemonTunnelPayload,
     };
-    try std.testing.expectEqual(@as(u64, 7), decoded.stream_id);
+    try std.testing.expectEqual(@as(u64, 7), decoded.client_stream_id);
 
-    const message = decoded.message orelse return error.MissingMuxMessage;
+    const stream = decoded.frame orelse return error.MissingMuxFrame;
+    const message = stream.message orelse return error.MissingMuxMessage;
     switch (message) {
         .payload => |mux_payload| {
-            try std.testing.expectEqual(@as(u64, 42), mux_payload.offset);
+            try std.testing.expectEqual(@as(u64, 42), mux_payload.index);
             const item = mux_payload.item orelse return error.MissingMuxPayloadItem;
-            switch (item) {
+            switch (item.payload orelse return error.MissingMuxPayloadItem) {
                 .proxy => |proxy_item| {
                     const proxy_payload = proxy_item.payload orelse return error.MissingProxyPayload;
                     switch (proxy_payload) {

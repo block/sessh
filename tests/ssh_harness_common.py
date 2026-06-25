@@ -26,8 +26,6 @@ from harness_cleanup import cleanup_runtime
 from socket_harness import (
     CLIENT_DAEMON,
     DRAW,
-    SESSION_CLIENT_CONTROL_RESPONSE,
-    SESSION_CLIENT_DEBUG_SEVER_CONNECTION_REQUEST,
     SESSION_READY,
     TERMINAL_STREAM_OPEN,
     pack_session_create,
@@ -174,13 +172,19 @@ def process_diagnostics(result):
 
 
 def sever_session_clients(env, timeout=30.0):
-    request = sessh_pb().TerminalEmulatorItem.SessionClientDebugSeverConnectionRequest()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(str(daemon_socket_path(fake_remote_runtime_root(env))))
-        send_hello(conn)
-        send_frame(conn, SESSION_CLIENT_DEBUG_SEVER_CONNECTION_REQUEST, request.SerializeToString())
-        recv_until_message(conn, SESSION_CLIENT_CONTROL_RESPONSE, timeout=timeout)
+    kill_file = Path(
+        env.get(
+            "SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE",
+            str(Path(env["SESSH_TEST_ROOT"]) / "kill-fake-ssh-once"),
+        )
+    )
+    kill_file.parent.mkdir(parents=True, exist_ok=True)
+    kill_file.write_text("")
+    deadline = time.monotonic() + timeout
+    while kill_file.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for fake ssh kill trigger: {kill_file}")
+        time.sleep(0.01)
 
 
 def ssh_failure_diagnostics(message, result, fake_log, fake_trace):

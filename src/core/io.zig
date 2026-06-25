@@ -84,7 +84,11 @@ pub fn writeSomeNonBlocking(fd: c.fd_t, bytes: []const u8) !WriteSomeResult {
     // failed write is terminal for dispatcher sinks.
     var flags_guard = core_fds.StatusFlagsGuard.setNonBlocking(fd) catch return error.WriteFailed;
     defer flags_guard.restore();
+    return writeSome(fd, bytes);
+}
 
+pub fn writeSome(fd: c.fd_t, bytes: []const u8) !WriteSomeResult {
+    if (bytes.len == 0) return .{ .wrote = 0 };
     while (true) {
         const n = c.write(fd, bytes.ptr, bytes.len);
         if (n > 0) return .{ .wrote = @intCast(n) };

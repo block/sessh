@@ -1,6 +1,7 @@
 // Shared mux helpers for daemon-to-daemon tunnels. One SSH connection carries
-// many independent byte streams, each identified by `MuxStreamFrame.stream_id`;
-// daemon/tunnel.zig owns the per-stream handler state.
+// many independent client-originated streams, each identified by
+// `MuxStreamFrame.client_stream_id`; daemon/tunnel.zig owns the per-stream
+// handler state.
 const std = @import("std");
 
 const protocol = @import("../protocol/mod.zig");
@@ -47,30 +48,30 @@ pub fn encodeMuxStreamPayload(
     return encodeDaemonTunnelPayload(allocator, .{ .mux_stream = mux_frame });
 }
 
-// Encodes only the MuxStreamFrame.Open envelope described in proto/sessh.proto;
-// the terminal/proxy typed open payload is sent as a separate mux frame.
+// Encodes only the ClientRemoteStreamFrame.Open carried by the mux envelope;
+// the terminal/proxy typed open payload is sent as a separate stream frame.
 pub fn encodeMuxEnvelopeOpenFrameBytes(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    recv_next_offset: u64,
+    recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxStreamFrameBytes(allocator, protocol.muxStreamOpenFrame(stream_id, recv_next_offset));
+    return encodeMuxStreamFrameBytes(allocator, protocol.muxStreamOpenFrame(stream_id, recv_next_index));
 }
 
 pub fn encodeAckPayload(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    recv_next_offset: u64,
+    recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxStreamPayload(allocator, protocol.muxStreamAckFrame(stream_id, recv_next_offset));
+    return encodeMuxStreamPayload(allocator, protocol.muxStreamAckFrame(stream_id, recv_next_index));
 }
 
 pub fn encodeOpenOkPayload(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    recv_next_offset: u64,
+    recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxStreamPayload(allocator, protocol.muxStreamOpenOkFrame(stream_id, recv_next_offset));
+    return encodeMuxStreamPayload(allocator, protocol.muxStreamOpenOkFrame(stream_id, recv_next_index));
 }
 
 test "stream id allocator starts at one and advances" {

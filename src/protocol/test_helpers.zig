@@ -160,6 +160,9 @@ pub fn readFrameForTest(allocator: std.mem.Allocator, fd: c.fd_t) !frame.OwnedFr
         .SCM_RIGHTS => {
             if (decoded.attached_bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
             decoded.frame.fd = try recvScmRightsForTest(fd);
+            if (!try frame.frameCanCarryScmRightsFd(allocator, &decoded.frame)) {
+                return error.InvalidFileDescriptorCarrierFrame;
+            }
             return decoded.frame;
         },
         _ => return error.InvalidFrame,

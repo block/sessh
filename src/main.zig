@@ -305,7 +305,7 @@ test {
     _ = @import("transport/pooled_ssh_identity.zig");
     _ = @import("transport/pooled_ssh.zig");
     _ = @import("transport/proxy_entry.zig");
-    _ = @import("transport/raw_proxy_client.zig");
+    _ = @import("transport/proxy_fd_pass.zig");
     _ = @import("transport/remote_shell.zig");
     _ = @import("transport/send_env.zig");
     _ = @import("transport/ssh_failure.zig");

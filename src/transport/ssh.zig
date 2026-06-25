@@ -32,6 +32,7 @@ const reconnect = @import("../reconnect/mod.zig");
 const remote_shell = @import("remote_shell.zig");
 const ssh_transport_process = @import("ssh_transport_process.zig");
 const pooled_ssh = @import("pooled_ssh.zig");
+const proxy_fd_pass = @import("proxy_fd_pass.zig");
 const foreground_frame_io = @import("foreground_frame_io.zig");
 const guid_ref = @import("../core/guid.zig");
 const ssh_transport_acquire = @import("ssh_transport_acquire.zig");
@@ -47,8 +48,7 @@ pub const SshTtyRequest = ssh_opts.SshTtyRequest;
 pub const classifySshOptions = ssh_opts.classifySshOptions;
 pub const activePooledSshTransportCount = pooled_ssh.activePooledSshTransportCount;
 pub const registerPooledSshTransportFromDaemon = pooled_ssh.registerPooledSshTransportFromDaemon;
-pub const registerPooledTerminalDebugFromDaemon = pooled_ssh.registerPooledTerminalDebugFromDaemon;
-pub const registerProxyFdPassOpenFromDaemon = pooled_ssh.registerProxyFdPassOpenFromDaemon;
+pub const registerProxyFdPassOpenFromDaemon = proxy_fd_pass.registerFromDaemon;
 pub const enqueueCleanupRequestToRemote = pooled_ssh.enqueueCleanupRequestToRemote;
 
 const appendDefaultSshOptions = ssh_transport_process.appendDefaultSshOptions;

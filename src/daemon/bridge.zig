@@ -7,7 +7,6 @@ const c = std.c;
 const core_blocking = @import("../core/blocking.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 const dispatcher = @import("../core/dispatcher.zig");
-const core_fds = @import("../core/fds.zig");
 const user_error = @import("../core/user_error.zig");
 const protocol = @import("../protocol/mod.zig");
 const session_daemon_handler = @import("../session/daemon_handler.zig");
@@ -67,10 +66,6 @@ fn forwardBridgeFramesToDaemon(
         if (fds.stdout != fds.stdin) _ = c.shutdown(fds.stdout, c.SHUT.WR);
         _ = c.shutdown(fds.daemon, c.SHUT.WR);
     }
-
-    try core_fds.setNonBlocking(fds.stdin);
-    try core_fds.setNonBlocking(fds.stdout);
-    try core_fds.setNonBlocking(fds.daemon);
 
     const stdio_dispatcher = dispatcher.get();
     var client_to_daemon = try BridgeFramePipe.init(
@@ -196,20 +191,27 @@ const BridgeFramePipe = struct {
         if (owned_frame.message_type != .client_remote) return self.sink.writeOwnedFrame(owned_frame);
         if (owned_frame.fd != null) return error.FdSendUnsupported;
 
-        var item = try protocol.decodeClientRemoteTerminalEmulatorItem(self.allocator, owned_frame.payload);
-        defer item.deinit(self.allocator);
-        if (item.payload) |item_payload| {
-            switch (item_payload) {
-                .open => |request| {
-                    return self.writeEnvironmentOpen(request);
-                },
-                else => {},
-            }
+        var stream_frame = protocol.decodeClientRemoteStreamFrame(self.allocator, owned_frame.payload) catch {
+            return self.sink.writeOwnedFrame(owned_frame);
+        };
+        defer stream_frame.deinit(self.allocator);
+        const stream_payload = switch (stream_frame.message orelse return self.sink.writeOwnedFrame(owned_frame)) {
+            .payload => |payload| payload,
+            else => return self.sink.writeOwnedFrame(owned_frame),
+        };
+        const client_remote = stream_payload.item orelse return self.sink.writeOwnedFrame(owned_frame);
+        const terminal_item = switch (client_remote.payload orelse return self.sink.writeOwnedFrame(owned_frame)) {
+            .terminal_emulator => |terminal| terminal,
+            else => return self.sink.writeOwnedFrame(owned_frame),
+        };
+        const terminal_payload = terminal_item.payload orelse return self.sink.writeOwnedFrame(owned_frame);
+        switch (terminal_payload) {
+            .open => |request| return self.writeEnvironmentOpen(stream_payload.index, request),
+            else => return self.sink.writeOwnedFrame(owned_frame),
         }
-        return self.sink.writeOwnedFrame(owned_frame);
     }
 
-    fn writeEnvironmentOpen(self: *BridgeFramePipe, request: pb.TerminalEmulatorItem.Open) !void {
+    fn writeEnvironmentOpen(self: *BridgeFramePipe, payload_index: u64, request: pb.TerminalEmulatorItem.Open) !void {
         const open_payload = try protocol.encodePayload(self.allocator, request);
         defer self.allocator.free(open_payload);
         const payload = try session_daemon_handler.sessionOpenPayloadWithCurrentEnvironment(self.allocator, open_payload);
@@ -217,7 +219,10 @@ const BridgeFramePipe = struct {
         var open = try protocol.decodePayload(pb.TerminalEmulatorItem.Open, self.allocator, payload);
         defer open.deinit(self.allocator);
         const terminal_item = pb.TerminalEmulatorItem{ .payload = .{ .open = open } };
-        const client_remote_payload = try protocol.encodeTerminalEmulatorItemPayload(self.allocator, terminal_item);
+        const client_remote_payload = try protocol.encodeClientRemoteStreamFramePayload(
+            self.allocator,
+            protocol.clientRemoteStreamPayloadFrame(payload_index, .{ .payload = .{ .terminal_emulator = terminal_item } }),
+        );
         defer self.allocator.free(client_remote_payload);
         return self.sink.writeFrame(.client_remote, client_remote_payload);
     }

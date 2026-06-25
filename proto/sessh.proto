@@ -44,9 +44,8 @@ message Frame {
     // Local client <-> local daemon API traffic. These frames are never
     // forwarded to the remote daemon.
     ClientDaemonItem client_daemon = 40;
-    // Logical visible-client <-> remote endpoint traffic. Daemon-to-daemon
-    // tunnels carry these inside mux payloads.
-    ClientRemoteItem client_remote = 41;
+    // Logical visible-client <-> remote endpoint stream traffic.
+    ClientRemoteStreamFrame client_remote = 41;
     // Local daemon <-> remote daemon tunnel traffic.
     DaemonTunnelItem daemon_tunnel = 42;
   }
@@ -221,6 +220,65 @@ message ClientRemoteItem {
   }
 }
 
+// Ordered logical client stream frame. On local client/daemon IPC this is
+// carried directly by Frame.client_remote. Across daemon-to-daemon tunnels it
+// is wrapped by MuxStreamFrame, which adds only the cross-machine stream ID.
+message ClientRemoteStreamFrame {
+  // Opens or resumes a client-originated stream. The terminal/proxy-specific
+  // open is a typed payload sent in Payload.item, so this shared open only
+  // reports the peer's durable receive index.
+  message Open {
+    // First payload index this side still needs from the peer.
+    uint64 recv_next_index = 1;
+  }
+
+  // Accepts a stream open and reports the acceptor's receive state. This is not
+  // a required round-trip barrier; peers may pipeline payload after open when
+  // they already know the peer's receive index.
+  message OpenOk {
+    uint64 recv_next_index = 1;
+  }
+
+  // Ordered durable payload. `index` is a payload item index within this
+  // logical stream, not a byte offset. The first typed payload after Open uses
+  // index 0, and each subsequent Payload increments by 1 regardless of item
+  // size.
+  message Payload {
+    uint64 index = 1;
+    ClientRemoteItem item = 2;
+  }
+
+  message Ack {
+    // First payload index not yet received from the peer.
+    uint64 recv_next_index = 1;
+  }
+
+  // Graceful end of this peer's outbound direction for the stream. The final
+  // index is the first payload index after the last payload item, so EOF can be
+  // acknowledged and replayed idempotently after reconnect.
+  message Eof {
+    uint64 final_index = 1;
+  }
+
+  // Abrupt stream termination, analogous to TCP RST or HTTP/2 RST_STREAM.
+  // Graceful terminal session exit is sent as terminal-emulator payload before
+  // Eof.
+  message Reset {
+    string code = 1;
+    string message = 2;
+    optional string hint = 3;
+  }
+
+  oneof message {
+    Open open = 1;
+    OpenOk open_ok = 2;
+    Payload payload = 3;
+    Ack ack = 4;
+    Eof eof = 5;
+    Reset reset = 6;
+  }
+}
+
 message DaemonTunnelItem {
   // Tunnel liveness probe. Ping/Pong live outside all logical streams, so
   // handling them must not advance stream offsets or mutate terminal contents.
@@ -232,75 +290,12 @@ message DaemonTunnelItem {
   }
 
   // One logical stream frame inside the daemon-to-daemon SSH tunnel. This is
-  // the mux envelope: it names the logical stream and carries stream-level
-  // sequencing, acknowledgements, EOF, and reset. The terminal/proxy message
-  // inside Payload.item is the typed payload; it decides which application
-  // handler owns the stream.
-  //
-  // Keeping stream identity in the envelope lets TerminalEmulatorItem and
-  // ProxyStreamItem remain usable on non-muxed local IPC sockets, where socket
-  // ordering already supplies stream identity.
+  // only the mux envelope: it names the client-originated logical stream on the
+  // shared tunnel. ClientRemoteStreamFrame carries the stream lifecycle,
+  // sequencing, EOF, reset, and typed terminal/proxy payload.
   message MuxStreamFrame {
-    uint64 stream_id = 1;
-
-    // Opens or resumes the mux envelope. The terminal/proxy-specific open is a
-    // typed payload sent in Payload.item, so this shared open only reports the
-    // peer's durable receive offset.
-    message Open {
-      // First outbound unit this side still needs from the peer. The payload
-      // family defines whether this is a byte offset or an ordered item offset.
-      uint64 recv_next_offset = 1;
-    }
-
-    // Accepts a mux stream open and reports the acceptor's receive state. This
-    // is not a required round-trip barrier; peers may pipeline payload after
-    // open when they already know the peer's receive offset.
-    message OpenOk {
-      uint64 recv_next_offset = 1;
-    }
-
-    // Ordered durable payload carried by the mux envelope. The oneof below is
-    // the typed payload: terminal-emulator items count ordered messages, while
-    // proxy data uses byte offsets and treats ProxyStreamItem.Open as setup that
-    // does not consume byte-offset space.
-    message Payload {
-      uint64 offset = 1;
-
-      oneof item {
-        TerminalEmulatorItem terminal_emulator = 2;
-        ProxyStreamItem proxy = 3;
-      }
-    }
-
-    message Ack {
-      // First byte offset not yet received from the peer.
-      uint64 recv_next_offset = 1;
-    }
-
-    // Graceful end of this peer's outbound direction for the mux stream. The
-    // final offset is the first byte offset after the last payload item, so EOF
-    // can be acknowledged and replayed idempotently after reconnect.
-    message Eof {
-      uint64 final_offset = 1;
-    }
-
-    // Abrupt mux-stream termination, analogous to TCP RST or HTTP/2 RST_STREAM.
-    // Graceful terminal session exit is sent as terminal-emulator payload before
-    // Eof.
-    message Reset {
-      string code = 1;
-      string message = 2;
-      optional string hint = 3;
-    }
-
-    oneof message {
-      Open open = 2;
-      OpenOk open_ok = 3;
-      Payload payload = 4;
-      Ack ack = 5;
-      Eof eof = 6;
-      Reset reset = 7;
-    }
+    uint64 client_stream_id = 1;
+    ClientRemoteStreamFrame frame = 2;
   }
 
   // Opaque identity for a remote process or resource owner that the remote
@@ -361,9 +356,8 @@ message DaemonTunnelItem {
   }
 }
 
-// Ordered terminal-emulator protocol item. On local client/daemon IPC this is
-// carried by Frame.client_remote. Across daemon-to-daemon tunnels it is the
-// typed payload inside the MuxStreamFrame mux envelope.
+// Ordered terminal-emulator protocol item. It is the typed payload inside
+// ClientRemoteStreamFrame.Payload.item.
 message TerminalEmulatorItem {
   // Terminal-emulator open details for a client/daemon connection or mux stream.
   message Open {
@@ -507,19 +501,6 @@ message TerminalEmulatorItem {
     string session_guid = 1;
   }
 
-  // Debug-only request that severs all visible client connections.
-  message SessionClientDebugSeverConnectionRequest {}
-
-  // Debug-only request that makes all visible client connections stop
-  // responding for a bounded duration. Omitted or zero seconds asks the
-  // receiver to use its default debug-unresponsive duration.
-  message SessionClientDebugUnresponsiveConnectionRequest {
-    uint32 seconds = 1;
-  }
-
-  // Confirms that a debug client-control request was accepted.
-  message SessionClientControlResponse {}
-
   // Requests ssh-shaped hangup for the remote PTY session. This is sent by a
   // daemon when its local visible-client socket closes.
   message SessionHangupRequest {}
@@ -613,21 +594,16 @@ message TerminalEmulatorItem {
     Draw draw = 8;
     RepaintResponse repaint_response = 9;
     TtyTranscriptChunk tty_transcript_chunk = 10;
-    SessionClientControlResponse session_client_control_response = 12;
-    SessionClientDebugSeverConnectionRequest debug_sever_connection_request = 13;
-    SessionClientDebugUnresponsiveConnectionRequest debug_unresponsive_connection_request = 14;
     SessionHangupRequest session_hangup_request = 15;
   }
 }
 
-// Ordered proxy byte-stream item. On local client/daemon IPC this is carried by
-// Frame.client_remote. Across daemon-to-daemon tunnels it is the typed payload
-// inside the MuxStreamFrame mux envelope. Data is offset-free here; mux offsets
-// live in MuxStreamFrame.Payload, and local IPC relies on socket ordering.
+// Ordered proxy byte-stream item. It is the typed payload inside
+// ClientRemoteStreamFrame.Payload.item. Data is index-free here; payload indexes
+// live in ClientRemoteStreamFrame.Payload.
 message ProxyStreamItem {
-  // Proxy byte-stream open details. When muxed, this is sent as the first typed
-  // proxy payload after MuxStreamFrame.Open and does not consume proxy byte
-  // offset space; data may still start at offset 0.
+  // Proxy byte-stream open details. When muxed, this is sent as the first
+  // typed proxy payload after ClientRemoteStreamFrame.Open at payload index 0.
   message Open {
     string proxy_guid = 1;
     string proxy_host = 2;

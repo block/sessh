@@ -7,7 +7,6 @@ const core_blocking = @import("../core/blocking.zig");
 const c = std.c;
 const posix = std.posix;
 
-const config = @import("../core/config.zig");
 const core_fds = @import("../core/fds.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const input_translation = @import("input_translation.zig");
@@ -214,12 +213,7 @@ const DispatcherTerminalWorker = struct {
         self.pending_watch.cancel(daemon_dispatcher);
 
         const visible_client = &self.terminal_worker.visible_client;
-        if (visible_client.active) {
-            const debug_unresponsive = visible_client.debug_unresponsive_until_ms > clock.monotonic_ms;
-            if (debug_unresponsive) self.visible_watch.cancel(daemon_dispatcher);
-        } else {
-            self.visible_watch.cancel(daemon_dispatcher);
-        }
+        if (!visible_client.active) self.visible_watch.cancel(daemon_dispatcher);
 
         try self.refreshFdTask(daemon_dispatcher);
         try self.updateTimer(daemon_dispatcher, clock);
@@ -297,9 +291,8 @@ const DispatcherTerminalWorker = struct {
             try self.fd_task.requireSinkDrain(session.pty_sink);
         }
         if (self.listen_watch.active()) try self.fd_task.requireSource(self.listen_watch.source);
-        const clock = terminalWorkerPollClock(&self.terminal_worker);
         const visible_client = &self.terminal_worker.visible_client;
-        if (visible_client.active and visible_client.debug_unresponsive_until_ms <= clock.monotonic_ms) {
+        if (visible_client.active) {
             if (!visible_client.close_after_flush) try self.fd_task.requireSource(visible_client.source);
             if (visible_client.close_after_flush) {
                 try self.fd_task.requireSinkDrain(visible_client.sink);
@@ -549,62 +542,6 @@ test "terminal worker cleanup sends hangup through foreground frame writer" {
     try std.testing.expectEqual(protocol.TerminalEmulatorPayload{ .session_hangup_request = .{} }, item.payload.?);
 }
 
-pub fn connectSingleLiveTerminalWorker(allocator: std.mem.Allocator) !c.fd_t {
-    var found_guid: ?[]const u8 = null;
-    for (terminal_worker_handles.items) |control| {
-        if (found_guid != null) {
-            return error.AmbiguousSession;
-        }
-        found_guid = control.guid;
-    }
-    return connectTerminalWorkerHandle(allocator, found_guid orelse return error.SessionNotFound);
-}
-
-pub fn connectSingleLiveTerminalWorkerFromDaemon(
-    allocator: std.mem.Allocator,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-) !c.fd_t {
-    var found_guid: ?[]const u8 = null;
-    for (terminal_worker_handles.items) |control| {
-        if (found_guid != null) {
-            return error.AmbiguousSession;
-        }
-        found_guid = control.guid;
-    }
-    return connectTerminalWorker(allocator, daemon_dispatcher, found_guid orelse return error.SessionNotFound);
-}
-
-test "single live terminal worker ambiguity does not allocate a guid copy" {
-    defer if (terminal_worker_handles.items.len == 0) {
-        terminal_worker_handles.deinit(app_allocator.allocator());
-        terminal_worker_handles = .empty;
-    };
-
-    var first = TerminalWorkerHandle.initOwnedProcess(
-        std.testing.allocator,
-        try std.testing.allocator.dupe(u8, "s-11111111-1111-1111-1111-111111111111"),
-        try std.testing.allocator.dupe(u8, "/tmp/sessh-unused-first.sock"),
-    );
-    try registerTerminalWorker(&first);
-    defer {
-        unregisterTerminalWorker(&first);
-        first.deinit(null);
-    }
-
-    var second = TerminalWorkerHandle.initOwnedProcess(
-        std.testing.allocator,
-        try std.testing.allocator.dupe(u8, "s-22222222-2222-2222-2222-222222222222"),
-        try std.testing.allocator.dupe(u8, "/tmp/sessh-unused-second.sock"),
-    );
-    try registerTerminalWorker(&second);
-    defer {
-        unregisterTerminalWorker(&second);
-        second.deinit(null);
-    }
-
-    try std.testing.expectError(error.AmbiguousSession, connectSingleLiveTerminalWorker(std.testing.allocator));
-}
-
 pub fn registerTerminalWorker(control: *TerminalWorkerHandle) !void {
     for (terminal_worker_handles.items) |existing| {
         if (std.mem.eql(u8, existing.guid, control.guid)) return error.SessionExists;
@@ -743,7 +680,6 @@ fn finishDispatcherTerminalWorkerEvent(
 fn runTerminalWorkerMaintenance(terminal_worker: *TerminalWorker) void {
     const now_ms = terminalWorkerMonotonicMs(terminal_worker);
     const now_unix_ms = nowUnixMs();
-    clearExpiredDebugUnresponsiveVisibleClients(terminal_worker, now_ms);
     flushExpiredSynchronizedOutputSessions(terminal_worker, now_ms);
     if (!reapPtyHangupSessionIfExited(terminal_worker) and
         !reapPtyEofSessionIfExited(terminal_worker, now_ms, now_unix_ms))
@@ -770,18 +706,9 @@ fn terminalWorkerPollClock(terminal_worker: *TerminalWorker) terminal_worker_lif
     };
 }
 
-fn clearExpiredDebugUnresponsiveVisibleClients(terminal_worker: *TerminalWorker, now_ms: i64) void {
-    const visible_client = &terminal_worker.visible_client;
-    if (!visible_client.active) return;
-    if (visible_client.debug_unresponsive_until_ms != 0 and visible_client.debug_unresponsive_until_ms <= now_ms) {
-        visible_client.debug_unresponsive_until_ms = 0;
-    }
-}
-
 fn terminalWorkerPollTimeoutMs(terminal_worker: *const TerminalWorker, clock: terminal_worker_lifecycle.PollClock) i32 {
     return terminal_worker_lifecycle.pollTimeoutMs(.{
         .session = &terminal_worker.session,
-        .visible_client = &terminal_worker.visible_client,
         .clock = clock,
         .timing = terminal_worker_poll_timing,
     });
@@ -905,7 +832,7 @@ const PendingWorkerFrameResult = enum {
 };
 
 // Interpret the first terminal-emulator item on a pending client connection.
-// Only open/debug/hangup control is valid here; ordinary input/draw traffic is
+// Only open/hangup control is valid here; ordinary input/draw traffic is
 // accepted only after connectPendingWorkerClient installs the visible client.
 fn handlePendingWorkerClientFrame(
     terminal_worker: *TerminalWorker,
@@ -928,14 +855,6 @@ fn handlePendingWorkerClientFrame(
             switch (terminal_worker_protocol.classifyFirstTerminalItem(item)) {
                 .resize => return .continue_reading,
                 .open => return try handlePendingWorkerOpen(terminal_worker, pending_client, item_payload.open),
-                .debug_sever_connection_request => {
-                    try handleDebugSeverConnectionRequest(terminal_worker, pending_client);
-                    return .close;
-                },
-                .debug_unresponsive_connection_request => {
-                    try handleDebugUnresponsiveConnectionRequest(terminal_worker, pending_client, item_payload.debug_unresponsive_connection_request);
-                    return .close;
-                },
                 .session_hangup_request => {
                     handleSessionHangupRequest(terminal_worker);
                     return .close;
@@ -1065,11 +984,6 @@ fn flushVisibleClientOutput(terminal_worker: *TerminalWorker) void {
         disconnectVisibleClient(terminal_worker);
         return;
     }
-    if (visible_client.debug_unresponsive_until_ms != 0) {
-        const now_ms = terminalWorkerMonotonicMs(terminal_worker);
-        if (visible_client.debug_unresponsive_until_ms > now_ms) return;
-        visible_client.debug_unresponsive_until_ms = 0;
-    }
 
     if (!visible_client.hasPendingWrite() and visible_client.close_after_flush) {
         disconnectVisibleClient(terminal_worker);
@@ -1080,42 +994,6 @@ fn handleSessionPtyWriteError(terminal_worker: *TerminalWorker) void {
     const session = &terminal_worker.session;
     if (!session.alive or !session.pty_sink.isInitialized()) return;
     if (session.pty_sink.takeWriteError() != null) endSessionFromPtyClose(terminal_worker);
-}
-
-fn handleDebugSeverConnectionRequest(terminal_worker: *TerminalWorker, pending_client: *PendingWorkerClient) !void {
-    _ = try visibleClientForDebugControl(terminal_worker, pending_client) orelse return;
-    disconnectVisibleClient(terminal_worker);
-    try sendClientControlResponse(pending_client);
-}
-
-fn handleDebugUnresponsiveConnectionRequest(
-    terminal_worker: *TerminalWorker,
-    pending_client: *PendingWorkerClient,
-    request: pb.TerminalEmulatorItem.SessionClientDebugUnresponsiveConnectionRequest,
-) !void {
-    const seconds = if (request.seconds == 0)
-        config.default_debug_unresponsive_seconds
-    else
-        request.seconds;
-    const until_ms = terminalWorkerMonotonicMs(terminal_worker) + @as(i64, seconds) * std.time.ms_per_s;
-    const visible_client = try visibleClientForDebugControl(terminal_worker, pending_client) orelse return;
-    visible_client.debug_unresponsive_until_ms = until_ms;
-    try sendClientControlResponse(pending_client);
-}
-
-fn visibleClientForDebugControl(terminal_worker: *TerminalWorker, pending_client: *PendingWorkerClient) !?*VisibleClient {
-    const visible_client = &terminal_worker.visible_client;
-    if (visible_client.active and !visible_client.close_after_flush) return visible_client;
-    try sendError(pending_client, .{
-        .code = "NO_VISIBLE_CLIENT",
-        .message = "no visible client connection",
-    });
-    return null;
-}
-
-fn sendClientControlResponse(pending_client: *PendingWorkerClient) !void {
-    try pending_client.queueTerminalEmulatorFrame(.{ .session_client_control_response = .{} });
-    pending_client.close_after_flush = true;
 }
 
 fn queueTtyTranscriptChunkForSession(
