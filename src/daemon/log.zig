@@ -59,7 +59,7 @@ pub fn subscribe(
         .write_task = undefined,
     };
     errdefer subscriber.sink.deinit();
-    subscriber.write_task = dispatcher.dispatchTask(
+    subscriber.write_task = dispatcher.initTask(
         Subscriber,
         allocator,
         subscriber,

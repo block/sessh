@@ -30,7 +30,7 @@ def start_gap_session(env, shell, scrollback_limit):
     conn.settimeout(5.0)
     conn.connect(str(socket_path(env)))
     send_hello(conn)
-    send_resize(conn, 3, 40)
+    set_terminal_size(3, 40)
     create_and_open_session(conn, shell, scrollback=scrollback_limit)
     message_type, payload = recv_frame(conn)
     if message_type != SESSION_READY:
@@ -44,7 +44,7 @@ def open_gap_session(env, reconnect_cursor=None):
     reopened.settimeout(5.0)
     reopened.connect(str(socket_path(env)))
     send_hello(reopened)
-    send_resize(reopened, 3, 40)
+    set_terminal_size(3, 40)
     send_frame(
         reopened,
         SESSION_OPEN,
@@ -163,7 +163,7 @@ def run_resize_epoch_does_not_clear_reconnect_scrollback_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, 3, 40)
+                set_terminal_size(3, 40)
                 create_and_open_session(conn, shell, scrollback=20)
 
                 message_type, payload = recv_frame(conn)
@@ -194,7 +194,7 @@ def run_resize_epoch_does_not_clear_reconnect_scrollback_test(base_env):
             try:
                 reopened.connect(str(socket_path(env)))
                 send_hello(reopened)
-                send_resize(reopened, 3, 20)
+                set_terminal_size(3, 20)
                 send_frame(
                     reopened,
                     SESSION_OPEN,
@@ -242,7 +242,7 @@ def run_screen_repaint_after_presentation_reset_clears_rows_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, 3, 40)
+                set_terminal_size(3, 40)
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -337,7 +337,7 @@ def run_bridge_starts_daemon_session_test(base_env):
         conn = FdConn(proc.stdout.fileno(), proc.stdin.fileno())
         try:
             send_hello(conn)
-            send_resize(conn, rows=4, cols=40)
+            set_terminal_size(rows=4, cols=40)
             create_and_open_session(conn, shell)
             message_type, payload = recv_frame(conn)
             if message_type != SESSION_READY:

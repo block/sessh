@@ -73,6 +73,7 @@ pub const LocalStreamOptions = struct {
     guid: []const u8 = "",
     proxy_host: []const u8 = "",
     proxy_port: u16 = 0,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire = null,
     stream_fds: LocalStreamFds,
     reconnect_input_fd: c.fd_t = -1,
     status_mode: StreamReconnectStatusMode,
@@ -125,6 +126,7 @@ const StreamActiveClientOptions = struct {
     close_outbound_on_inbound_eof: bool = false,
     reset_on_source_eof: bool = false,
     send_proxy_open: bool = false,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire = null,
 };
 
 // Owns one active transport. The byte-offset state is outside this type so a
@@ -150,6 +152,7 @@ const StreamActiveClient = struct {
     liveness: StreamLiveness,
     interrupt_fd: c.fd_t = -1,
     pending_sink_delivery_len: usize = 0,
+    outbound_item_next: u64 = 0,
     transport_write_shutdown_requested: bool = false,
     transport_disconnected_event_seen: bool = false,
 
@@ -161,8 +164,7 @@ const StreamActiveClient = struct {
         // A new active transport starts with the peer unready and no EOF sent.
         // Resume/open frames will re-establish offsets before source bytes are
         // allowed to drain onto the mux tunnel.
-        state.peer_ready = false;
-        state.outbound.outbound_eof_sent = false;
+        state.beginTransport();
         try core_fds.setNonBlocking(transport_fds.read);
         try core_fds.setNonBlocking(transport_fds.write);
         if (options.replacement_listen_fd >= 0) try core_fds.setNonBlocking(options.replacement_listen_fd);
@@ -189,6 +191,7 @@ const StreamActiveClient = struct {
         errdefer client.deinit();
         client.queueResumeMessage(if (options.send_proxy_open) .send_proxy_open else .resume_only) catch return error.StreamTransportClosed;
         state.peer_ready = true;
+        client.queuePending() catch return error.StreamTransportClosed;
         _ = client.drainTransportWrites() catch {};
         return client;
     }
@@ -220,7 +223,26 @@ const StreamActiveClient = struct {
 
     fn writeProxyStreamItem(self: *StreamActiveClient, item: pb.ProxyStreamItem) !void {
         self.ensureTransportWriter();
-        const payload = try protocol.encodeProxyStreamItemPayload(self.state.allocator, item);
+        const frame = protocol.clientRemoteStreamPayloadFrame(
+            self.outbound_item_next,
+            .{ .payload = .{ .proxy = item } },
+        );
+        try self.transport_writer.frame().writeClientRemoteStream(frame);
+        self.outbound_item_next +|= 1;
+    }
+
+    fn writeProxyOpen(self: *StreamActiveClient) !void {
+        self.ensureTransportWriter();
+        const request = protocol.clientRemoteOpenProxy(.{
+            .proxy_guid = self.state.guid,
+            .proxy_host = self.state.proxy_host,
+            .proxy_port = self.state.proxy_port,
+        });
+        const envelope = if (self.options.transport) |transport|
+            protocol.clientRemoteEnvelopeOpenWithTransport(transport, request)
+        else
+            protocol.clientRemoteEnvelopeOpen(request);
+        const payload = try protocol.encodeClientRemoteEnvelopePayload(self.state.allocator, envelope);
         defer self.state.allocator.free(payload);
         try self.transport_writer.frame().writeFrame(.client_remote, payload);
     }
@@ -235,11 +257,7 @@ const StreamActiveClient = struct {
         // stream with a fresh proxy open; daemon-to-daemon mux replay is owned
         // below this boundary.
         if (mode != .send_proxy_open) return;
-        try self.writeProxyStreamItem(protocol.proxyStreamItem(.{ .open = .{
-            .proxy_guid = self.state.guid,
-            .proxy_host = self.state.proxy_host,
-            .proxy_port = self.state.proxy_port,
-        } }));
+        try self.writeProxyOpen();
     }
 
     fn queueOpenOk(self: *StreamActiveClient) !void {
@@ -247,16 +265,14 @@ const StreamActiveClient = struct {
     }
 
     fn queueAck(self: *StreamActiveClient, offset: u64) !void {
-        _ = self;
-        _ = offset;
+        try self.writeProxyStreamItem(protocol.proxyStreamAckItem(offset));
     }
 
     fn queueData(self: *StreamActiveClient, payload: ProxyDataPayload) !void {
-        try self.writeProxyStreamItem(protocol.proxyStreamItem(.{ .data = payload.data }));
+        try self.writeProxyStreamItem(protocol.proxyStreamDataItem(payload.offset, payload.data));
     }
 
-    fn queueEof(self: *StreamActiveClient, offset: u64) !void {
-        _ = offset;
+    fn queueEof(self: *StreamActiveClient) !void {
         self.transport_write_shutdown_requested = true;
     }
 
@@ -300,7 +316,7 @@ const StreamActiveClient = struct {
             outbound.outbound_sent_next = offset + len;
         }
         if (outbound.outbound_eof and !outbound.outbound_eof_acked and !outbound.outbound_eof_sent) {
-            try self.queueEof(outbound.outboundNext());
+            try self.queueEof();
             outbound.outbound_eof_sent = true;
         }
     }
@@ -309,7 +325,6 @@ const StreamActiveClient = struct {
         if (!self.transport_writer.isInitialized()) return .drained;
         const status = try self.transport_writer.frame().writeReady();
         if (status == .drained) {
-            try self.state.ackOutbound(self.state.outbound.outbound_sent_next);
             self.shutdownTransportWriteIfReady();
         }
         return status;
@@ -594,7 +609,7 @@ const StreamActiveClientStepWait = struct {
 
     fn run(self: *StreamActiveClientStepWait, timeout_ms: i32) !StreamStepOutcome {
         const d = dispatcher.get();
-        self.io_task = dispatcher.dispatchTask(StreamActiveClientStepWait, self.client.state.allocator, self, runIo);
+        self.io_task = dispatcher.initTask(StreamActiveClientStepWait, self.client.state.allocator, self, runIo);
         defer self.io_task.deinit();
         self.io_task.setSourceReadiness(.any);
         try self.client.configureStepTask(d, &self.io_task);
@@ -602,7 +617,7 @@ const StreamActiveClientStepWait = struct {
         if (has_io) try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
-            self.timer_task = dispatcher.timerDispatchTask(StreamActiveClientStepWait, self.client.state.allocator, self, runTimer);
+            self.timer_task = dispatcher.initTimerTask(StreamActiveClientStepWait, self.client.state.allocator, self, runTimer);
             self.timer_task.setTimerAfter(d, @intCast(timeout_ms));
             try self.timer_task.schedule(d);
         }
@@ -832,7 +847,7 @@ const DisconnectedReplacementWait = struct {
 
     fn run(self: *DisconnectedReplacementWait) !c.fd_t {
         const d = dispatcher.get();
-        self.task = dispatcher.dispatchTask(DisconnectedReplacementWait, self.state.allocator, self, runTask);
+        self.task = dispatcher.initTask(DisconnectedReplacementWait, self.state.allocator, self, runTask);
         defer self.task.deinit();
         self.task.setSourceReadiness(.any);
         while (self.replacement_fd < 0) {
@@ -991,6 +1006,7 @@ pub fn runLocalStream(
                     .close_outbound_on_inbound_eof = true,
                     .reset_on_source_eof = options.reset_on_source_eof,
                     .send_proxy_open = true,
+                    .transport = options.transport,
                 },
             ) catch {
                 transport.close();
@@ -1142,7 +1158,7 @@ fn runConnectedStream(
 }
 
 // Decode one frame from the local daemon side. Proxy bytes arrive as
-// ClientRemoteStreamFrame proxy payloads; daemon-tunnel mux controls are
+// ClientRemoteStream proxy payloads; daemon-tunnel mux controls are
 // deliberately below this boundary.
 fn handleTransportFrame(
     active_client: *StreamActiveClient,
@@ -1156,13 +1172,23 @@ fn handleTransportFrame(
 
     switch (mutable.message_type) {
         .client_remote => {
-            var item = try protocol.decodeClientRemoteProxyStreamItem(active_client.state.allocator, mutable.payload);
-            defer item.deinit(active_client.state.allocator);
-            try handleProxyStreamPayload(.{
-                .active_client = active_client,
-                .options = options,
-                .item = item,
-            });
+            var stream_frame = try protocol.decodeClientRemoteContentStreamFrame(active_client.state.allocator, &mutable);
+            defer stream_frame.deinit(active_client.state.allocator);
+            switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
+                .payload => |payload| {
+                    const item = payload.item orelse return error.StreamUnexpectedFrame;
+                    const proxy = switch (item.payload orelse return error.StreamUnexpectedFrame) {
+                        .proxy => |proxy_item| proxy_item,
+                        else => return error.StreamUnexpectedFrame,
+                    };
+                    try handleProxyStreamPayload(.{
+                        .active_client = active_client,
+                        .options = options,
+                        .item = proxy,
+                    });
+                },
+                .@"resume", .resume_ok, .ack => {},
+            }
         },
         .error_message => {
             var message = try protocol.decodePayload(protocol.hpb.Error, active_client.state.allocator, mutable.payload);
@@ -1222,6 +1248,7 @@ const ProxyStreamPayloadContext = struct {
 const InboundProxyDataContext = struct {
     active_client: *StreamActiveClient,
     options: *const StreamActiveClientOptions,
+    offset: u64,
     data: []const u8,
 };
 
@@ -1231,15 +1258,16 @@ fn handleProxyStreamPayload(context: ProxyStreamPayloadContext) !void {
         .data => |data| try handleInboundData(.{
             .active_client = context.active_client,
             .options = context.options,
-            .data = data,
+            .offset = data.offset,
+            .data = data.chunk,
         }),
-        .open => return error.StreamUnexpectedFrame,
+        .ack => |ack| try context.active_client.state.ackOutbound(ack.recv_next_byte),
     }
 }
 
 fn handleInboundData(context: InboundProxyDataContext) !void {
     const sink = context.options.sink;
-    const queued = try context.active_client.state.queueInboundData(context.active_client.state.inboundQueuedNext(), context.data);
+    const queued = try context.active_client.state.queueInboundData(context.offset, context.data);
     if (queued != 0 and sink.fd < 0) return error.StreamSinkClosed;
     _ = try context.active_client.drainSinkWrites();
 }
@@ -1270,12 +1298,23 @@ const test_frames = if (builtin.is_test) struct {
     };
 
     fn sendData(request: SendDataRequest) !void {
-        const payload = try protocol.encodeProxyStreamItemPayload(
+        const envelope = try protocol.encodeClientRemoteEnvelopePayload(
             request.state.allocator,
-            protocol.proxyStreamItem(.{ .data = request.payload.data }),
+            protocol.clientRemoteEnvelopeContent(),
         );
-        defer request.state.allocator.free(payload);
-        try protocol_test_helpers.sendFrameBlocking(request.fd, .client_remote, payload);
+        defer request.state.allocator.free(envelope);
+        const attached = try protocol.encodeClientRemoteStreamFramePayload(
+            request.state.allocator,
+            protocol.clientRemoteStreamPayloadFrame(0, .{
+                .payload = .{ .proxy = protocol.proxyStreamDataItem(request.payload.offset, request.payload.data) },
+            }),
+        );
+        defer request.state.allocator.free(attached);
+        try protocol_test_helpers.sendFrameWithAttachedKindAndBytesBlocking(request.fd, .{
+            .message_type = .client_remote,
+            .payload = envelope,
+            .attached_bytes = attached,
+        });
     }
 
     fn sendPending(state: *StreamState, transport_write_fd: c.fd_t) !void {
@@ -1465,14 +1504,14 @@ const ReconnectInputDispatcherPoll = struct {
     // be no transport fd to watch yet.
     fn run(self: *ReconnectInputDispatcherPoll, timeout_ms: i32) !void {
         const d = dispatcher.get();
-        self.io_task = dispatcher.dispatchTask(ReconnectInputDispatcherPoll, self.control.state.allocator, self, runIo);
+        self.io_task = dispatcher.initTask(ReconnectInputDispatcherPoll, self.control.state.allocator, self, runIo);
         self.io_task.setSourceReadiness(.any);
         try self.configureIoTask(d);
         const has_io = self.io_task.sources.items.len != 0;
         if (has_io) try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
-            self.timer_task = dispatcher.timerDispatchTask(ReconnectInputDispatcherPoll, self.control.state.allocator, self, runTimer);
+            self.timer_task = dispatcher.initTimerTask(ReconnectInputDispatcherPoll, self.control.state.allocator, self, runTimer);
             self.timer_task.setTimerAfter(d, @intCast(timeout_ms));
             try self.timer_task.schedule(d);
         }
@@ -1615,11 +1654,11 @@ fn readControlInput(control_fd: c.fd_t, input_control: *StreamInputControl, read
 }
 
 const test_support = if (builtin.is_test) struct {
-    fn expectMuxStreamFrame(fd: c.fd_t) !pb.DaemonTunnelItem.MuxStreamFrame {
+    fn expectMuxEnvelope(fd: c.fd_t) !pb.DaemonTunnelItem.MuxEnvelope {
         var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fd);
         defer frame.deinit(std.testing.allocator);
         try std.testing.expectEqual(protocol.MessageType.daemon_tunnel, frame.message_type);
-        var mux = try protocol.decodeDaemonMuxStreamFrame(std.testing.allocator, frame.payload);
+        var mux = try protocol.decodeDaemonMuxEnvelope(std.testing.allocator, frame.payload);
         errdefer mux.deinit(std.testing.allocator);
         try std.testing.expectEqual(proxy_mux_stream_id, mux.client_stream_id);
         return mux;
@@ -1629,20 +1668,19 @@ const test_support = if (builtin.is_test) struct {
         var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fd);
         defer frame.deinit(std.testing.allocator);
         try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
-        var item = try protocol.decodeClientRemoteProxyStreamItem(std.testing.allocator, frame.payload);
+        var item = try protocol.decodeClientRemoteProxyStreamItemFrame(std.testing.allocator, &frame);
         defer item.deinit(std.testing.allocator);
         const payload = item.payload orelse return error.UnexpectedProxyFrame;
         switch (payload) {
-            .data => |data| try std.testing.expectEqualStrings(expected_data, data),
+            .data => |data| try std.testing.expectEqualStrings(expected_data, data.chunk),
             else => return error.UnexpectedProxyFrame,
         }
     }
 
     fn expectResetFrame(fd: c.fd_t, expected_code: []const u8) !void {
-        var mux = try expectMuxStreamFrame(fd);
+        var mux = try expectMuxEnvelope(fd);
         defer mux.deinit(std.testing.allocator);
-        const stream_frame = mux.frame orelse return error.UnexpectedMuxFrame;
-        const message = stream_frame.message orelse return error.UnexpectedMuxFrame;
+        const message = mux.message orelse return error.UnexpectedMuxFrame;
         switch (message) {
             .reset => |reset| try std.testing.expectEqualStrings(expected_code, reset.code),
             else => return error.UnexpectedMuxFrame,
@@ -1873,7 +1911,6 @@ test "proxy mux close queues startup reset through dispatcher" {
         .stream = .{
             .stream_id = 42,
             .endpoint = .{ .fd = fds[1] },
-            .open = .{},
             .cleanup_recorded = false,
         },
         .send_startup_failed = true,
@@ -1896,7 +1933,6 @@ test "proxy mux close after cleanup record sends no startup reset" {
         .stream = .{
             .stream_id = 42,
             .endpoint = .{ .fd = fds[1] },
-            .open = .{},
             .cleanup_recorded = true,
         },
         .send_startup_failed = true,

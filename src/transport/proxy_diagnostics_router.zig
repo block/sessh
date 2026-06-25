@@ -67,7 +67,7 @@ pub fn registerOpenFromDaemon(options: RegisterOpenFromDaemonOptions) !void {
     errdefer context.source.deinit();
     context.sink = try options.daemon_dispatcher.frameSink(.{ .allocator = allocator, .fd = fd });
     errdefer context.sink.deinit();
-    context.task = dispatcher.dispatchTask(
+    context.task = dispatcher.initTask(
         VisibleConnection,
         allocator,
         context,

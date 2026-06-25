@@ -383,7 +383,7 @@ test "terminal worker repaint after local ui requests screen-only repaint" {
     var frame = try readVisibleClientFrameMaybeCancelled(core_blocking.fromTest(), client_to_remote[0], null);
     defer frame.deinit(app_allocator.allocator());
     try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
-    var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+    var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
     defer item.deinit(app_allocator.allocator());
     const item_payload = item.payload orelse return error.MissingTerminalEmulatorPayload;
     const resize = switch (item_payload) {
@@ -407,6 +407,7 @@ test "terminal worker repaint after local ui requests screen-only repaint" {
 pub const StartNewSessionOptions = struct {
     blocking: core_blocking.Blocking,
     worker_fds: TerminalWorkerFds,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire = null,
     scrollback_row_count: u32,
     session_guid: []const u8,
     command_argv: []const []const u8,
@@ -455,6 +456,23 @@ pub fn reconnectSessionOnTerminalWorkerCancellable(
     });
 }
 
+pub fn reconnectSessionOnTerminalWorkerCancellableWithTransport(
+    blocking: core_blocking.Blocking,
+    worker_fds: TerminalWorkerFds,
+    transport: pb.ClientDaemonItem.SshTransportAcquire,
+    session: *VisibleClientSessionState,
+    cancelled: *const bool,
+) !void {
+    try reconnectSessionOnTerminalWorkerInner(.{
+        .blocking = blocking,
+        .worker_fds = worker_fds,
+        .transport = transport,
+        .session = session,
+        .cancelled = cancelled,
+        .wait_for_repaint = false,
+    });
+}
+
 // Shared reconnect request shape for blocking reconnect and cancellable
 // reconnect races. The cancellable form is used while an old transport may
 // still recover, so it must be able to abandon the new read without consuming
@@ -462,6 +480,7 @@ pub fn reconnectSessionOnTerminalWorkerCancellable(
 const ReconnectTerminalWorkerRequest = struct {
     blocking: core_blocking.Blocking,
     worker_fds: TerminalWorkerFds,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire = null,
     session: *VisibleClientSessionState,
     cancelled: ?*const bool = null,
     wait_for_repaint: bool,
@@ -533,11 +552,12 @@ const ReconnectTerminalWorkerLoop = struct {
             self.sink.frame(),
             terminal.currentWindowSize(),
             self.request.session,
+            self.request.transport,
         );
 
-        self.task = dispatcher_mod.dispatchTask(ReconnectTerminalWorkerLoop, app_allocator.allocator(), self, runIo);
+        self.task = dispatcher_mod.initTask(ReconnectTerminalWorkerLoop, app_allocator.allocator(), self, runIo);
         self.task.setSourceReadiness(.any);
-        self.cancel_task = dispatcher_mod.timerDispatchTask(ReconnectTerminalWorkerLoop, app_allocator.allocator(), self, runCancelCheck);
+        self.cancel_task = dispatcher_mod.initTimerTask(ReconnectTerminalWorkerLoop, app_allocator.allocator(), self, runCancelCheck);
         try self.configureTasks();
 
         while (self.result == null) {
@@ -635,7 +655,7 @@ const ReconnectTerminalWorkerLoop = struct {
     fn handleFrame(self: *ReconnectTerminalWorkerLoop, frame: protocol.OwnedFrame) !void {
         switch (frame.message_type) {
             .client_remote => {
-                var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+                var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
                 switch (item_payload) {
@@ -715,7 +735,7 @@ const ReconnectRepaintWaitLoop = struct {
 
     fn run(self: *ReconnectRepaintWaitLoop) !void {
         if (!self.session.pending_repaint.active()) return;
-        self.task = dispatcher_mod.dispatchTask(ReconnectRepaintWaitLoop, app_allocator.allocator(), self, runTask);
+        self.task = dispatcher_mod.initTask(ReconnectRepaintWaitLoop, app_allocator.allocator(), self, runTask);
         try self.task.requireSource(self.source);
         try self.task.schedule(self.dispatcher);
         while (self.result == null) {
@@ -786,7 +806,7 @@ fn handleReconnectRepaintFrame(
 ) !void {
     switch (frame.message_type) {
         .client_remote => {
-            var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+            var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
             switch (item_payload) {
@@ -865,11 +885,11 @@ const LocalTransportDiagnosticsDrain = struct {
     }
 
     fn run(self: *LocalTransportDiagnosticsDrain, timeout_ms: u64) !void {
-        self.frame_task = dispatcher_mod.dispatchTask(LocalTransportDiagnosticsDrain, app_allocator.allocator(), self, drainDiagnosticsFrames);
+        self.frame_task = dispatcher_mod.initTask(LocalTransportDiagnosticsDrain, app_allocator.allocator(), self, drainDiagnosticsFrames);
         try self.frame_task.requireSource(self.source);
         try self.frame_task.schedule(self.dispatcher);
 
-        self.timer_task = dispatcher_mod.timerDispatchTask(LocalTransportDiagnosticsDrain, app_allocator.allocator(), self, stopDiagnosticsDrain);
+        self.timer_task = dispatcher_mod.initTimerTask(LocalTransportDiagnosticsDrain, app_allocator.allocator(), self, stopDiagnosticsDrain);
         self.timer_task.setTimerAfter(self.dispatcher, timeout_ms);
         try self.timer_task.schedule(self.dispatcher);
 
@@ -930,7 +950,7 @@ fn readVisibleClientSessionState(blocking: core_blocking.Blocking, read_fd: c.fd
         switch (frame.message_type) {
             .error_message => return initialSessionError(blocking, frame.payload),
             .client_remote => {
-                var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+                var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
                 const ready = switch (item_payload) {
@@ -1067,7 +1087,7 @@ fn sendSessionCreate(
         .capture_tty_transcript = tty_transcript.enabled(),
         .create = create,
     };
-    try sendTerminalEmulatorPayloadForeground(options.blocking, options.worker_fds.write, .{ .open = message });
+    try sendTerminalEmulatorOpenForeground(options.blocking, options.worker_fds.write, message, options.transport);
     return repaint_request_seq;
 }
 
@@ -1093,7 +1113,7 @@ fn sendSessionOpen(
         }),
         .capture_tty_transcript = tty_transcript.enabled(),
     };
-    try sendTerminalEmulatorPayloadForeground(blocking, write_fd, .{ .open = message });
+    try sendTerminalEmulatorOpenForeground(blocking, write_fd, message, null);
     return repaint_request_seq;
 }
 
@@ -1101,6 +1121,7 @@ fn queueSessionOpen(
     writer: *dispatch_io.FrameSink,
     size: WindowSize,
     session: *const VisibleClientSessionState,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire,
 ) !u64 {
     const repaint_request_seq = repaint_mod.allocateRequestSeq();
     const message = pb.TerminalEmulatorItem.Open{
@@ -1115,8 +1136,46 @@ fn queueSessionOpen(
         }),
         .capture_tty_transcript = tty_transcript.enabled(),
     };
-    try queueTerminalEmulatorPayload(writer, .{ .open = message });
+    try queueTerminalEmulatorOpen(writer, message, transport);
     return repaint_request_seq;
+}
+
+fn clientRemoteTerminalOpenEnvelope(
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire,
+    open: pb.TerminalEmulatorItem.Open,
+) pb.ClientRemoteEnvelope {
+    const request = protocol.clientRemoteOpenTerminal(open);
+    return if (transport) |acquire|
+        protocol.clientRemoteEnvelopeOpenWithTransport(acquire, request)
+    else
+        protocol.clientRemoteEnvelopeOpen(request);
+}
+
+fn sendTerminalEmulatorOpenForeground(
+    blocking: core_blocking.Blocking,
+    fd: c.fd_t,
+    open: pb.TerminalEmulatorItem.Open,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire,
+) !void {
+    const encoded = try protocol.encodeClientRemoteEnvelopePayload(
+        app_allocator.allocator(),
+        clientRemoteTerminalOpenEnvelope(transport, open),
+    );
+    defer app_allocator.allocator().free(encoded);
+    try writeVisibleClientFrameForeground(blocking, fd, .client_remote, encoded);
+}
+
+fn queueTerminalEmulatorOpen(
+    writer: *dispatch_io.FrameSink,
+    open: pb.TerminalEmulatorItem.Open,
+    transport: ?pb.ClientDaemonItem.SshTransportAcquire,
+) !void {
+    const encoded = try protocol.encodeClientRemoteEnvelopePayload(
+        app_allocator.allocator(),
+        clientRemoteTerminalOpenEnvelope(transport, open),
+    );
+    defer app_allocator.allocator().free(encoded);
+    try writer.writeFrame(.client_remote, encoded);
 }
 
 fn sendTerminalEmulatorPayloadForeground(
@@ -1124,22 +1183,28 @@ fn sendTerminalEmulatorPayloadForeground(
     fd: c.fd_t,
     payload: protocol.TerminalEmulatorPayload,
 ) !void {
-    const encoded = try protocol.encodeClientRemotePayload(app_allocator.allocator(), .{
-        .terminal_emulator = .{ .payload = payload },
+    const envelope = try protocol.encodeClientRemoteEnvelopePayload(app_allocator.allocator(), protocol.clientRemoteEnvelopeContent());
+    defer app_allocator.allocator().free(envelope);
+    const attached = try protocol.encodeClientRemoteStreamFramePayload(
+        app_allocator.allocator(),
+        protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = .{ .payload = payload } } }),
+    );
+    defer app_allocator.allocator().free(attached);
+    try foreground_frame_io.writeFrameWithAttachedBytes(.{
+        .blocking = blocking,
+        .allocator = app_allocator.allocator(),
+        .fd = fd,
+        .message_type = .client_remote,
+        .payload = envelope,
+        .attached_bytes = attached,
     });
-    defer app_allocator.allocator().free(encoded);
-    try writeVisibleClientFrameForeground(blocking, fd, .client_remote, encoded);
 }
 
 fn queueTerminalEmulatorPayload(
     writer: *dispatch_io.FrameSink,
     payload: protocol.TerminalEmulatorPayload,
 ) !void {
-    const encoded = try protocol.encodeClientRemotePayload(app_allocator.allocator(), .{
-        .terminal_emulator = .{ .payload = payload },
-    });
-    defer app_allocator.allocator().free(encoded);
-    try writer.writeFrame(.client_remote, encoded);
+    try writer.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
 }
 
 fn readSessionEndedOrError(blocking: core_blocking.Blocking, conn: c.fd_t) !bool {
@@ -1155,7 +1220,7 @@ fn readSessionEndedOrError(blocking: core_blocking.Blocking, conn: c.fd_t) !bool
                 return true;
             },
             .client_remote => {
-                var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+                var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
                 switch (item_payload) {
@@ -1325,7 +1390,7 @@ const VisibleTerminalLoop = struct {
     // terminal input is scheduled only when output backpressure can accept the
     // resulting work.
     fn run(self: *VisibleTerminalLoop) !VisibleClientEnd {
-        self.input_task = dispatcher_mod.dispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, runInputTask);
+        self.input_task = dispatcher_mod.initTask(VisibleTerminalLoop, app_allocator.allocator(), self, runInputTask);
         try self.input_task.requireSource(self.input_source);
         if (self.worker_fds.write >= 0) {
             try self.input_task.requireSinkCapacity(self.worker_sink);
@@ -1333,12 +1398,12 @@ const VisibleTerminalLoop = struct {
         try self.input_task.requireSinkCapacity(self.stdout_sink);
         try self.input_task.schedule(self.dispatcher);
 
-        self.worker_task = dispatcher_mod.dispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopWorker);
+        self.worker_task = dispatcher_mod.initTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopWorker);
         try self.worker_task.requireSource(self.worker_source);
         try self.worker_task.requireSinkCapacity(self.stdout_sink);
         try self.worker_task.schedule(self.dispatcher);
 
-        self.timer_task = dispatcher_mod.timerDispatchTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopTimer);
+        self.timer_task = dispatcher_mod.initTimerTask(VisibleTerminalLoop, app_allocator.allocator(), self, handleVisibleTerminalLoopTimer);
         try self.updateFdInterests();
         try self.updateTimer();
         _ = try self.blocking.loop();
@@ -1714,7 +1779,7 @@ fn handleEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWork
     defer frame.deinit(app_allocator.allocator());
     switch (frame.message_type) {
         .client_remote => {
-            var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+            var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
             switch (item_payload) {
@@ -1783,7 +1848,7 @@ fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalW
     defer frame.deinit(app_allocator.allocator());
     switch (frame.message_type) {
         .client_remote => {
-            var item = try protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload);
+            var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
             switch (item_payload) {

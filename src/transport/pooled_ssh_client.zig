@@ -18,6 +18,7 @@ const Client = pooled_ssh_model.Client;
 pub const CreateOptions = struct {
     fd: c.fd_t,
     request: pb.ClientDaemonItem.SshTransportAcquire,
+    initial_open: pb.ClientRemoteOpen,
     send_env: []const []const u8,
 };
 
@@ -35,6 +36,8 @@ pub fn createFromAcquire(
     errdefer string_list.freeOwned(allocator, send_env_copy);
     var client_environment = try client_env.clone(allocator, request.client_environment.items);
     errdefer client_env.deinit(allocator, &client_environment);
+    var initial_open = try cloneClientRemoteOpen(allocator, options.initial_open);
+    errdefer initial_open.deinit(allocator);
 
     client.* = .{
         .fd = options.fd,
@@ -43,12 +46,23 @@ pub fn createFromAcquire(
         .send_env = send_env_copy,
         .client_environment = client_environment,
         .isolation_mode = ssh_transport_acquire.protoIsolationModeFromAcquire(request),
+        .initial_open = initial_open,
     };
     local_cleanup = null;
     send_env_copy = &.{};
     client_environment = .empty;
+    initial_open = .{};
     client.initReader(allocator);
     return client;
+}
+
+fn cloneClientRemoteOpen(
+    allocator: std.mem.Allocator,
+    initial_open: pb.ClientRemoteOpen,
+) !pb.ClientRemoteOpen {
+    const encoded = try protocol.encodePayload(allocator, initial_open);
+    defer allocator.free(encoded);
+    return protocol.decodePayload(pb.ClientRemoteOpen, allocator, encoded);
 }
 
 fn localCleanupIdentityFromAcquire(
@@ -80,6 +94,11 @@ test "pooled client creation owns acquire-derived fields" {
     const client = try createFromAcquire(allocator, .{
         .fd = -1,
         .request = request,
+        .initial_open = .{ .payload = .{ .proxy = .{
+            .proxy_guid = "p-11111111-1111-4111-8111-111111111111",
+            .proxy_host = "localhost",
+            .proxy_port = 22,
+        } } },
         .send_env = &send_env,
     });
     defer {

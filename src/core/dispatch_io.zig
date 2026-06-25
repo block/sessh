@@ -575,6 +575,31 @@ pub const FrameSink = struct {
         try self.appendEntry(entry, null);
     }
 
+    pub fn writeFrameWithAttachedBytes(
+        self: *FrameSink,
+        message_type: protocol.MessageType,
+        payload: []const u8,
+        attached_bytes: []const u8,
+    ) !void {
+        var entry = try FrameSinkEntry.initWithAttachedKindAndBytes(self.allocator, .{
+            .message_type = message_type,
+            .payload = payload,
+            .attached_bytes = attached_bytes,
+        });
+        errdefer entry.deinit();
+        try self.appendEntry(entry, null);
+    }
+
+    pub fn writeFrameWithAttachedBytesBounded(self: *FrameSink, request: BoundedAttachedFrameWrite) !void {
+        var entry = try FrameSinkEntry.initWithAttachedKindAndBytes(self.allocator, .{
+            .message_type = request.message_type,
+            .payload = request.payload,
+            .attached_bytes = request.attached_bytes,
+        });
+        errdefer entry.deinit();
+        try self.appendEntry(entry, request.max_pending_bytes);
+    }
+
     pub fn writeOwnedFrame(self: *FrameSink, frame: *protocol.OwnedFrame) !void {
         if (frame.fd) |fd| {
             frame.fd = null;
@@ -599,9 +624,20 @@ pub const FrameSink = struct {
         self: *FrameSink,
         payload: protocol.ClientRemotePayload,
     ) !void {
-        const encoded = try protocol.encodeClientRemotePayload(self.allocator, payload);
-        defer self.allocator.free(encoded);
-        try self.writeFrame(.client_remote, encoded);
+        try self.writeClientRemoteStream(
+            protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = payload }),
+        );
+    }
+
+    pub fn writeClientRemoteStream(
+        self: *FrameSink,
+        stream: protocol.pb.ClientRemoteStream,
+    ) !void {
+        const envelope = try protocol.encodeClientRemoteEnvelopePayload(self.allocator, protocol.clientRemoteEnvelopeContent());
+        defer self.allocator.free(envelope);
+        const attached = try protocol.encodeClientRemoteStreamFramePayload(self.allocator, stream);
+        defer self.allocator.free(attached);
+        try self.writeFrameWithAttachedBytes(.client_remote, envelope, attached);
     }
 
     pub fn writeTerminalEmulatorPayload(
@@ -611,11 +647,24 @@ pub const FrameSink = struct {
         try self.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
     }
 
-    pub fn writeMuxStreamFrame(
+    pub fn writeMuxEnvelope(
         self: *FrameSink,
-        message: pb.DaemonTunnelItem.MuxStreamFrame,
+        message: pb.DaemonTunnelItem.MuxEnvelope,
     ) !void {
-        try self.writeDaemonTunnelPayload(.{ .mux_stream = message });
+        try self.writeDaemonTunnelPayload(.{ .mux_envelope = message });
+    }
+
+    pub fn writeMuxEnvelopeStream(
+        self: *FrameSink,
+        client_stream_id: u64,
+        stream: protocol.pb.ClientRemoteStream,
+    ) !void {
+        const envelope = protocol.muxEnvelopeContent(client_stream_id);
+        const payload = try protocol.encodeMuxEnvelopePayload(self.allocator, envelope);
+        defer self.allocator.free(payload);
+        const attached = try protocol.encodeClientRemoteStreamFramePayload(self.allocator, stream);
+        defer self.allocator.free(attached);
+        try self.writeFrameWithAttachedBytes(.daemon_tunnel, payload, attached);
     }
 
     pub fn writeReadyTo(self: *FrameSink, fd: c.fd_t) !SinkWriteStatus {
@@ -675,6 +724,13 @@ pub const FrameSinkOptions = struct {
 pub const BoundedFrameWrite = struct {
     message_type: protocol.MessageType,
     payload: []const u8,
+    max_pending_bytes: usize,
+};
+
+pub const BoundedAttachedFrameWrite = struct {
+    message_type: protocol.MessageType,
+    payload: []const u8,
+    attached_bytes: []const u8,
     max_pending_bytes: usize,
 };
 
@@ -756,6 +812,13 @@ const FrameSinkEntry = union(enum) {
         payload: []const u8,
     ) !FrameSinkEntry {
         return .{ .frame = try FrameBytesEntry.init(allocator, message_type, payload) };
+    }
+
+    fn initWithAttachedKindAndBytes(
+        allocator: std.mem.Allocator,
+        options: protocol.AttachedFrameOptions,
+    ) !FrameSinkEntry {
+        return .{ .frame = try FrameBytesEntry.initWithAttachedKindAndBytes(allocator, options) };
     }
 
     fn initOwnedFrame(allocator: std.mem.Allocator, frame: protocol.OwnedFrame) !FrameSinkEntry {

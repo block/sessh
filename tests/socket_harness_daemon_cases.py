@@ -14,7 +14,7 @@ def run_login_shell_profile_test(_base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, Path("/bin/sh"))
                 message_type, _payload = recv_frame(conn)
                 if message_type != SESSION_READY:
@@ -51,7 +51,7 @@ def run_session_create_command_argv_test(_base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell, command_argv=[command, "arg-one"])
                 message_type, _payload = recv_frame(conn)
                 if message_type != SESSION_READY:
@@ -94,7 +94,7 @@ def run_session_create_shell_command_test(_base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell, shell_command=shell_command)
                 message_type, _payload = recv_frame(conn)
                 if message_type != SESSION_READY:
@@ -124,7 +124,7 @@ def run_session_create_tty_settings_test(_base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(
                     conn,
                     "/bin/sh",
@@ -203,6 +203,7 @@ def send_hello(conn, major_delta=0, minor_delta=0, version_override=None, expect
     if peer.protocol_major != major or peer.protocol_minor != minor or peer.version != version:
         raise AssertionError(f"unexpected peer HELLO_REQUEST: {peer!r}")
     send_frame(conn, HELLO_OK, sessh_hpb().HelloOk().SerializeToString())
+    set_terminal_transport_mode(conn, TERMINAL_TRANSPORT_MUX)
     return message_type, payload
 
 
@@ -553,15 +554,15 @@ def run_daemon_log_session_lifecycle_test(_base_env):
             recv_until_message(conn, SESSION_READY)
             recv_until_message(conn, SESSION_ENDED)
 
-            output += read_until_pipe(log_proc.stdout, b"terminal stream remote connected", timeout=5.0)
+            output += read_until_pipe(log_proc.stdout, b"terminal mux stream open ok", timeout=5.0)
             text = output.decode("utf-8", "replace")
             for expected in (
-                "terminal stream opening session=",
+                "terminal mux stream opening stream_id=",
                 "action=create",
                 "terminal session creating session=",
                 "terminal worker connected session=",
                 "isolation_mode=process",
-                "terminal stream remote connected session=",
+                "terminal mux stream open ok stream_id=",
             ):
                 if expected not in text:
                     raise AssertionError(f"daemon log missing {expected!r}: {text!r}")
@@ -612,11 +613,11 @@ def run_daemon_log_mux_session_lifecycle_test(_base_env):
             conn.connect(str(socket_path(env)))
             send_hello(conn)
             send_mux_te_open(conn, shell, stream_id=1, session_id=session_id)
-            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
                 pass
             recv_mux_te_payload(conn, "session_ready")
             ended_mux = recv_mux_te_payload_frame(conn, "session_ended")
-            recv_mux_eof(conn, stream_id=1, expected_final_index=ended_mux.frame.payload.index + 1)
+            recv_mux_eof(conn, stream_id=1)
 
             output += read_until_pipe(log_proc.stdout, b"terminal session ended stream_id=1", timeout=5.0)
             text = output.decode("utf-8", "replace")
@@ -680,11 +681,11 @@ def run_daemon_log_mux_session_in_daemon_worker_test(_base_env):
             send_hello(conn)
             isolation_mode = sessh_pb().ISOLATION_MODE_NONE
             send_mux_te_open(conn, shell, stream_id=1, session_id=session_id, isolation_mode=isolation_mode)
-            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
                 pass
             recv_mux_te_payload(conn, "session_ready")
             ended_mux = recv_mux_te_payload_frame(conn, "session_ended")
-            recv_mux_eof(conn, stream_id=1, expected_final_index=ended_mux.frame.payload.index + 1)
+            recv_mux_eof(conn, stream_id=1)
 
             output += read_until_pipe(log_proc.stdout, b"terminal session ended stream_id=1", timeout=5.0)
             text = output.decode("utf-8", "replace")

@@ -132,7 +132,7 @@ test "session PTY input queue flushes through nonblocking writes" {
         }
     };
     var context = Context{ .session = &session };
-    var task = dispatcher.dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = dispatcher.initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     task.setSourceReadiness(.any);
     try task.requireSinkDrain(session.pty_sink);

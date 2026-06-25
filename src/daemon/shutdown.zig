@@ -21,7 +21,7 @@ pub const Context = struct {
 
 pub fn watchIdle(context: *Context, daemon_dispatcher: *dispatcher.Dispatcher) !void {
     if (!context.idle_task.isInitialized()) {
-        context.idle_task = dispatcher.timerDispatchTask(
+        context.idle_task = dispatcher.initTimerTask(
             Context,
             context.allocator,
             context,

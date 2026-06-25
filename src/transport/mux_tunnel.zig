@@ -1,6 +1,6 @@
 // Shared mux helpers for daemon-to-daemon tunnels. One SSH connection carries
 // many independent client-originated streams, each identified by
-// `MuxStreamFrame.client_stream_id`; daemon/tunnel.zig owns the per-stream
+// `MuxEnvelope.client_stream_id`; daemon/tunnel.zig owns the per-stream
 // handler state.
 const std = @import("std");
 
@@ -32,46 +32,60 @@ pub fn encodeDaemonTunnelPayload(
     return protocol.encodeDaemonTunnelPayload(allocator, payload);
 }
 
-pub fn encodeMuxStreamFrameBytes(
+pub fn encodeMuxEnvelopeFrameBytes(
     allocator: std.mem.Allocator,
-    mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
+    mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
 ) ![]u8 {
-    const payload = try protocol.encodeMuxStreamFramePayload(allocator, mux_frame);
+    const payload = try protocol.encodeMuxEnvelopePayload(allocator, mux_frame);
     defer allocator.free(payload);
     return protocol.encodeFrame(allocator, .daemon_tunnel, payload);
 }
 
-pub fn encodeMuxStreamPayload(
+pub fn encodeMuxEnvelopePayload(
     allocator: std.mem.Allocator,
-    mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
+    mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
 ) ![]u8 {
-    return encodeDaemonTunnelPayload(allocator, .{ .mux_stream = mux_frame });
+    return encodeDaemonTunnelPayload(allocator, .{ .mux_envelope = mux_frame });
 }
 
-// Encodes only the ClientRemoteStreamFrame.Open carried by the mux envelope;
-// the terminal/proxy typed open payload is sent as a separate stream frame.
+pub fn encodeMuxEnvelopeContentFrameBytes(
+    allocator: std.mem.Allocator,
+    stream_id: u64,
+    stream: pb.ClientRemoteStream,
+) ![]u8 {
+    const envelope_payload = try protocol.encodeMuxEnvelopePayload(allocator, protocol.muxEnvelopeContent(stream_id));
+    defer allocator.free(envelope_payload);
+    const attached = try protocol.encodeClientRemoteStreamFramePayload(allocator, stream);
+    defer allocator.free(attached);
+    return protocol.encodeFrameWithAttachedKindAndBytes(allocator, .{
+        .message_type = .daemon_tunnel,
+        .payload = envelope_payload,
+        .attached_bytes = attached,
+    });
+}
+
+// Encodes a mux-layer open carrying the terminal/proxy typed open request.
 pub fn encodeMuxEnvelopeOpenFrameBytes(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    recv_next_index: u64,
+    request: pb.ClientRemoteOpen,
 ) ![]u8 {
-    return encodeMuxStreamFrameBytes(allocator, protocol.muxStreamOpenFrame(stream_id, recv_next_index));
+    return encodeMuxEnvelopeFrameBytes(allocator, protocol.muxEnvelopeOpen(stream_id, request));
 }
 
-pub fn encodeAckPayload(
+pub fn encodeAckFrameBytes(
     allocator: std.mem.Allocator,
     stream_id: u64,
     recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxStreamPayload(allocator, protocol.muxStreamAckFrame(stream_id, recv_next_index));
+    return encodeMuxEnvelopeContentFrameBytes(allocator, stream_id, protocol.clientRemoteStreamAckFrame(recv_next_index));
 }
 
 pub fn encodeOpenOkPayload(
     allocator: std.mem.Allocator,
     stream_id: u64,
-    recv_next_index: u64,
 ) ![]u8 {
-    return encodeMuxStreamPayload(allocator, protocol.muxStreamOpenOkFrame(stream_id, recv_next_index));
+    return encodeMuxEnvelopePayload(allocator, protocol.muxEnvelopeOpenOk(stream_id));
 }
 
 test "stream id allocator starts at one and advances" {

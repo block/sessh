@@ -109,13 +109,13 @@ pub fn sendDaemonTunnelPayloadFrameBlocking(
 pub fn sendMuxStreamFrameBlocking(
     allocator: std.mem.Allocator,
     fd: c.fd_t,
-    message: frame.pb.DaemonTunnelItem.MuxStreamFrame,
+    message: frame.pb.DaemonTunnelItem.MuxEnvelope,
 ) !void {
-    try sendDaemonTunnelPayloadFrameBlocking(allocator, fd, .{ .mux_stream = message });
+    try sendDaemonTunnelPayloadFrameBlocking(allocator, fd, .{ .mux_envelope = message });
 }
 
 pub fn sendMuxStreamResetFrameBlocking(options: MuxStreamResetFrameOptions) !void {
-    try sendMuxStreamFrameBlocking(options.allocator, options.fd, typed_send.muxStreamResetFrame(options.stream_id, options.code, options.message));
+    try sendMuxStreamFrameBlocking(options.allocator, options.fd, typed_send.muxEnvelopeReset(options.stream_id, options.code, options.message));
 }
 
 pub fn sendTerminalEmulatorItemFrameBlocking(
@@ -123,9 +123,18 @@ pub fn sendTerminalEmulatorItemFrameBlocking(
     fd: c.fd_t,
     item: frame.pb.TerminalEmulatorItem,
 ) !void {
-    const encoded = try typed_send.encodeTerminalEmulatorItemPayload(allocator, item);
-    defer allocator.free(encoded);
-    try sendFrameBlocking(fd, .client_remote, encoded);
+    const envelope = try typed_send.encodeClientRemoteEnvelopePayload(allocator, typed_send.clientRemoteEnvelopeContent());
+    defer allocator.free(envelope);
+    const attached = try typed_send.encodeClientRemoteStreamFramePayload(
+        allocator,
+        typed_send.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = item } }),
+    );
+    defer allocator.free(attached);
+    try sendFrameWithAttachedKindAndBytesBlocking(fd, .{
+        .message_type = .client_remote,
+        .payload = envelope,
+        .attached_bytes = attached,
+    });
 }
 
 pub fn sendTerminalEmulatorPayloadFrameBlocking(

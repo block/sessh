@@ -595,7 +595,7 @@ pub const SourceReadiness = enum {
 };
 
 /// Builds a typed task without requiring call sites to hand-write pointer casts.
-pub fn dispatchTask(
+pub fn initTask(
     comptime Context: type,
     allocator: std.mem.Allocator,
     ctx: *Context,
@@ -611,7 +611,7 @@ pub fn dispatchTask(
 }
 
 /// Builds a typed task whose first required Source supplies an `FdEvent`.
-pub fn fdDispatchTask(
+pub fn initFdTask(
     comptime Context: type,
     allocator: std.mem.Allocator,
     ctx: *Context,
@@ -632,7 +632,7 @@ pub fn fdDispatchTask(
 }
 
 /// Builds a typed task that runs after `DispatchTask.setTimerAt/After`.
-pub fn timerDispatchTask(
+pub fn initTimerTask(
     comptime Context: type,
     allocator: std.mem.Allocator,
     ctx: *Context,
@@ -1152,7 +1152,7 @@ test "dispatcher fires timer task" {
     var d = try Dispatcher.init(std.testing.allocator);
     defer d.deinit();
     var context = Context{};
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     task.setTimerAfter(&d, 1);
     try task.schedule(&d);
@@ -1186,7 +1186,7 @@ test "dispatcher runs task when byte source has bytes" {
     var source = try d.byteSource(fds[0], 8);
     defer source.deinit();
     var context = Context{ .source = source };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSource(source);
     try task.schedule(&d);
@@ -1224,7 +1224,7 @@ test "dispatcher dispatches fd source readability" {
     var source = try d.fdSource(fds[0], .{ .readable = true });
     defer source.deinit();
     var context = Context{ .source = source, .fd = fds[0] };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSource(source);
     try task.schedule(&d);
@@ -1261,7 +1261,7 @@ test "dispatcher wakes any-ready task after sink drains" {
     try sink.writeBytes("x");
 
     var context = Context{ .sink = sink };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     task.setSourceReadiness(.any);
     try task.requireSinkDrain(sink);
@@ -1298,7 +1298,7 @@ test "sink-only all-ready task runs when sink is drained" {
     defer sink.deinit();
 
     var context = Context{ .sink = sink };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSinkDrain(sink);
     try task.schedule(&d);
@@ -1331,7 +1331,7 @@ test "sink-only all-ready task waits while sink has pending output" {
     try sink.writeBytes("y");
 
     var context = Context{ .sink = sink };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSinkDrain(sink);
     try task.schedule(&d);
@@ -1374,7 +1374,7 @@ test "sink write error wakes owner without granting capacity" {
     try std.testing.expect(!sink.belowWatermark());
 
     var context = Context{ .sink = sink };
-    var task = dispatchTask(Context, std.testing.allocator, &context, Context.run);
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSinkCapacity(sink);
     try task.schedule(&d);
@@ -1429,9 +1429,9 @@ test "dispatcher rotates ready task order" {
     defer context.seen.deinit(std.testing.allocator);
 
     var tasks = [_]DispatchTask{
-        dispatchTask(Context, std.testing.allocator, &context, Context.run0),
-        dispatchTask(Context, std.testing.allocator, &context, Context.run1),
-        dispatchTask(Context, std.testing.allocator, &context, Context.run2),
+        initTask(Context, std.testing.allocator, &context, Context.run0),
+        initTask(Context, std.testing.allocator, &context, Context.run1),
+        initTask(Context, std.testing.allocator, &context, Context.run2),
     };
     defer for (&tasks) |*task| task.deinit();
     for (&tasks, sources) |*task, source| {

@@ -76,7 +76,7 @@ def run_live_draw_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -129,7 +129,7 @@ def run_synchronized_output_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -172,7 +172,7 @@ def run_input_ack_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -213,7 +213,7 @@ def run_session_ended_payload_protocol_test(base_env):
             conn.settimeout(5.0)
             conn.connect(str(socket_path(env)))
             send_hello(conn)
-            send_resize(conn)
+            set_terminal_size()
             create_and_open_session(conn, shell)
             message_kind, payload = recv_frame(conn)
             if message_kind != SESSION_READY:
@@ -261,7 +261,7 @@ def run_mux_terminal_session_end_uses_eof_not_reset_test(base_env):
             conn.connect(str(socket_path(env)))
             send_hello(conn)
             send_mux_te_open(conn, shell, stream_id=1, session_id=test_session_guid(83))
-            while recv_mux_frame(conn).frame.WhichOneof("message") != "open_ok":
+            while recv_mux_frame(conn).WhichOneof("message") != "open_ok":
                 pass
             recv_mux_session_ended_then_eof_without_reset(conn, stream_id=1)
         finally:
@@ -301,7 +301,7 @@ def run_plain_scroll_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, rows=10, cols=80)
+                set_terminal_size(rows=10, cols=80)
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -352,7 +352,7 @@ def run_plain_screen_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, rows=24, cols=80)
+                set_terminal_size(rows=24, cols=80)
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -399,7 +399,7 @@ def run_split_escape_tail_is_not_replayed_as_text_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, rows=24, cols=80)
+                set_terminal_size(rows=24, cols=80)
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -444,7 +444,7 @@ def run_active_screen_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -491,7 +491,7 @@ def run_active_screen_barrier_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -538,7 +538,7 @@ def run_terminal_modes_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -598,7 +598,7 @@ def run_cursor_shape_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -726,7 +726,7 @@ def run_complete_display_clear_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -768,7 +768,7 @@ def run_title_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -813,7 +813,7 @@ def run_default_colors_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -869,7 +869,7 @@ def run_seeded_default_color_query_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell, fg=0x010A0B0C, bg=0x010D0E0F)
 
                 message_type, payload = recv_frame(conn)
@@ -936,7 +936,7 @@ def run_complex_ui_query_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn)
+                set_terminal_size()
                 create_and_open_session(conn, shell)
 
                 message_type, payload = recv_frame(conn)
@@ -982,7 +982,7 @@ def run_scrollback_open_draw_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, 3, 40)
+                set_terminal_size(3, 40)
                 create_and_open_session(conn, shell, scrollback=20)
 
                 message_type, payload = recv_frame(conn)
@@ -1057,7 +1057,7 @@ def run_scrollback_clear_protocol_test(base_env):
             try:
                 conn.connect(str(socket_path(env)))
                 send_hello(conn)
-                send_resize(conn, 3, 40)
+                set_terminal_size(3, 40)
                 create_and_open_session(conn, shell, scrollback=20)
 
                 message_type, payload = recv_frame(conn)
@@ -1078,7 +1078,7 @@ def run_scrollback_clear_protocol_test(base_env):
             try:
                 reopened.connect(str(socket_path(env)))
                 send_hello(reopened)
-                send_resize(reopened, 3, 40)
+                set_terminal_size(3, 40)
                 send_frame(
                     reopened,
                     SESSION_OPEN,
@@ -1100,4 +1100,3 @@ def run_scrollback_clear_protocol_test(base_env):
                 reopened.close()
         finally:
             cleanup_runtime(env)
-

@@ -463,6 +463,7 @@ finally:
     if proc.poll() is None:
         proc.kill()
 PY
+  exit $?
 fi
 exec sh -c "$1"
 """

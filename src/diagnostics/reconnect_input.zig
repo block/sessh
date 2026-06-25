@@ -132,14 +132,14 @@ const PollWait = struct {
         );
         if (timeout_ms == 0) return self.pollImmediate();
 
-        self.io_task = dispatcher.dispatchTask(PollWait, d.allocator, self, runIo);
+        self.io_task = dispatcher.initTask(PollWait, d.allocator, self, runIo);
         self.io_task.setSourceReadiness(.any);
         try self.io_task.requireSource(self.input_source);
         if (self.diagnostic_source.isInitialized()) try self.io_task.requireSource(self.diagnostic_source);
         try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
-            self.timer_task = dispatcher.timerDispatchTask(PollWait, d.allocator, self, runTimer);
+            self.timer_task = dispatcher.initTimerTask(PollWait, d.allocator, self, runTimer);
             self.timer_task.setTimerAfter(d, @intCast(timeout_ms));
             try self.timer_task.schedule(d);
         }

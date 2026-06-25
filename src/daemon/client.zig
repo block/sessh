@@ -178,7 +178,7 @@ const DaemonLogSubscriber = struct {
 
     fn run(self: *DaemonLogSubscriber) !void {
         if (!self.task.isInitialized()) {
-            self.task = dispatcher.dispatchTask(
+            self.task = dispatcher.initTask(
                 DaemonLogSubscriber,
                 self.allocator,
                 self,

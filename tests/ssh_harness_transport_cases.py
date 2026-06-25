@@ -383,13 +383,7 @@ def test_ssh_transports_pool_terminal_tcp_connection(tmp):
     env["SESSH_FAKE_SSH_G_PORT"] = "2222"
 
     def send_ssh_transport_acquire(conn):
-        request = sessh_pb().ClientDaemonItem.SshTransportAcquire(host="test-host", bootstrap=True)
-        request.local_pid = os.getpid()
-        request.local_start_time = f"test-harness-{os.getpid()}"
-        frame = sessh_pb().Frame()
-        frame.client_daemon.ssh_transport_acquire.CopyFrom(request)
-        body = frame.SerializeToString()
-        conn.sendall(struct.pack(">I", len(body)) + body)
+        set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host="test-host", bootstrap=True))
 
     def open_terminal_stream(marker, session_index):
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -481,14 +475,9 @@ def test_ssh_transport_pool_key_ignores_agent_socket_identity(tmp):
     symlink_role(proxy_bin)
 
     def send_ssh_transport_acquire(conn, ssh_auth_sock):
-        request = sessh_pb().ClientDaemonItem.SshTransportAcquire(host="test-host", bootstrap=True)
-        request.local_pid = os.getpid()
-        request.local_start_time = f"test-harness-{os.getpid()}"
+        request = make_ssh_transport_acquire(host="test-host", bootstrap=True)
         request.ssh_auth_sock = ssh_auth_sock
-        frame = sessh_pb().Frame()
-        frame.client_daemon.ssh_transport_acquire.CopyFrom(request)
-        body = frame.SerializeToString()
-        conn.sendall(struct.pack(">I", len(body)) + body)
+        set_pending_client_remote_transport(conn, request)
 
     def open_terminal_stream(marker, session_index, ssh_auth_sock):
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -557,14 +546,9 @@ def test_ssh_transport_pool_key_includes_ipqos(tmp):
     seed_remote_artifact_cache(env)
 
     def send_ssh_transport_acquire(conn, ipqos):
-        request = sessh_pb().ClientDaemonItem.SshTransportAcquire(host="test-host", bootstrap=True)
-        request.local_pid = os.getpid()
-        request.local_start_time = f"test-harness-{os.getpid()}"
+        request = make_ssh_transport_acquire(host="test-host", bootstrap=True)
         request.ssh_option.append(f"-oIPQoS={ipqos}")
-        frame = sessh_pb().Frame()
-        frame.client_daemon.ssh_transport_acquire.CopyFrom(request)
-        body = frame.SerializeToString()
-        conn.sendall(struct.pack(">I", len(body)) + body)
+        set_pending_client_remote_transport(conn, request)
 
     def open_terminal_stream(marker, session_index, ipqos):
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -639,19 +623,10 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
     server, server_stop, server_port = start_tcp_echo_server()
 
     def send_ssh_transport_acquire(conn):
-        request = sessh_pb().ClientDaemonItem.SshTransportAcquire(host="test-host", bootstrap=True)
-        request.local_pid = os.getpid()
-        request.local_start_time = f"test-harness-{os.getpid()}"
-        frame = sessh_pb().Frame()
-        frame.client_daemon.ssh_transport_acquire.CopyFrom(request)
-        body = frame.SerializeToString()
-        conn.sendall(struct.pack(">I", len(body)) + body)
+        set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host="test-host", bootstrap=True))
 
     def send_client_remote_frame(conn, stream_frame):
-        frame = sessh_pb().Frame()
-        frame.client_remote.CopyFrom(stream_frame)
-        body = frame.SerializeToString()
-        conn.sendall(struct.pack(">I", len(body)) + body)
+        send_client_remote_stream(conn, stream_frame)
 
     def recv_client_remote_frame(conn, timeout=30.0):
         old_timeout = conn.gettimeout()
@@ -665,24 +640,25 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
                     raise AssertionError(f"protocol error while waiting for proxy stream frame: {error.code}: {error.message}")
                 if message_type != "client_remote":
                     continue
-                stream_frame = sessh_pb().ClientRemoteStreamFrame()
+                stream_frame = sessh_pb().ClientRemoteStream()
                 stream_frame.ParseFromString(payload)
                 return stream_frame
         finally:
             conn.settimeout(old_timeout)
 
     def send_proxy_open(conn, session_index):
-        frame = sessh_pb().ClientRemoteStreamFrame()
-        frame.payload.index = 0
-        frame.payload.item.proxy.open.proxy_guid = proxy_guids[session_index - 1]
-        frame.payload.item.proxy.open.proxy_host = "localhost"
-        frame.payload.item.proxy.open.proxy_port = server_port
-        send_client_remote_frame(conn, frame)
+        request = sessh_pb().ProxyStreamItem.Open(
+            proxy_guid=proxy_guids[session_index - 1],
+            proxy_host="localhost",
+            proxy_port=server_port,
+        )
+        send_proxy_client_remote_open(conn, request)
 
     def send_proxy_data(conn, data):
-        frame = sessh_pb().ClientRemoteStreamFrame()
+        frame = sessh_pb().ClientRemoteStream()
         frame.payload.index = 0
-        frame.payload.item.proxy.data = data
+        frame.payload.item.proxy.data.offset = 0
+        frame.payload.item.proxy.data.chunk = data
         send_client_remote_frame(conn, frame)
 
     def recv_proxy_data_until(conn, needle):
@@ -696,7 +672,7 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
                 continue
             if stream_frame.payload.item.proxy.WhichOneof("payload") != "data":
                 continue
-            chunks.append(stream_frame.payload.item.proxy.data)
+            chunks.append(stream_frame.payload.item.proxy.data.chunk)
             if needle in b"".join(chunks):
                 return
         raise AssertionError(f"did not receive proxy data {needle!r}: {chunks!r}")

@@ -12,6 +12,7 @@ pub const RegisterOptions = struct {
     fd: c.fd_t,
     message_type: protocol.MessageType,
     payload: []const u8,
+    attached_bytes: []const u8 = &.{},
 };
 
 pub fn registerFrameAndClose(options: RegisterOptions) !void {
@@ -26,7 +27,11 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
         .fd = options.fd,
     });
     errdefer sink.deinit();
-    try sink.writeFrame(options.message_type, options.payload);
+    if (options.attached_bytes.len == 0) {
+        try sink.writeFrame(options.message_type, options.payload);
+    } else {
+        try sink.frame().writeFrameWithAttachedBytes(options.message_type, options.payload, options.attached_bytes);
+    }
     context.* = .{
         .allocator = options.allocator,
         .fd = options.fd,
@@ -36,7 +41,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
     sink = dispatcher.Sink.uninitialized();
 
     errdefer context.sink.deinit();
-    context.task = dispatcher.dispatchTask(
+    context.task = dispatcher.initTask(
         OneShotFrameWriter,
         options.allocator,
         context,

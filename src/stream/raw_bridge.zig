@@ -64,7 +64,7 @@ const RawBridge = struct {
     }
 
     fn start(self: *RawBridge, raw_dispatcher: *dispatcher.Dispatcher) !void {
-        self.task = dispatcher.dispatchTask(RawBridge, raw_dispatcher.allocator, self, runRawBridgeTask);
+        self.task = dispatcher.initTask(RawBridge, raw_dispatcher.allocator, self, runRawBridgeTask);
         self.task.setSourceReadiness(.any);
         try self.updateSources(raw_dispatcher);
     }

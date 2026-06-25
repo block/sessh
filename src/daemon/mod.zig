@@ -118,7 +118,7 @@ pub fn run(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, exe: 
     };
     accept_context.listen_source = try daemon_dispatcher.fdSource(listen_fd, .{ .readable = true });
     defer accept_context.listen_source.deinit();
-    accept_context.listen_task = try dispatcher.fdDispatchTask(
+    accept_context.listen_task = try dispatcher.initFdTask(
         daemon_accept.Context,
         allocator,
         &accept_context,

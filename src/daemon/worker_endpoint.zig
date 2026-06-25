@@ -33,6 +33,10 @@ pub const Endpoint = struct {
         return fd;
     }
 
+    pub fn closeRead(self: *Endpoint) void {
+        self.source.deinit();
+    }
+
     pub fn initIo(
         self: *Endpoint,
         daemon_dispatcher: *dispatcher.Dispatcher,
@@ -59,9 +63,14 @@ pub const Endpoint = struct {
         try self.sink.frame().writeFrame(message_type, payload);
     }
 
-    pub fn writeMuxStreamFrame(self: *Endpoint, message: protocol.pb.DaemonTunnelItem.MuxStreamFrame) !void {
+    pub fn writeMuxEnvelope(self: *Endpoint, message: protocol.pb.DaemonTunnelItem.MuxEnvelope) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.frame().writeMuxStreamFrame(message);
+        try self.sink.frame().writeMuxEnvelope(message);
+    }
+
+    pub fn writeClientRemoteStream(self: *Endpoint, stream: protocol.pb.ClientRemoteStream) !void {
+        if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
+        try self.sink.frame().writeClientRemoteStream(stream);
     }
 
     pub fn writeDaemonTunnelPayload(self: *Endpoint, payload: protocol.DaemonTunnelPayload) !void {

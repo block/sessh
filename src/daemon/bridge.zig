@@ -9,12 +9,9 @@ const dispatch_io = @import("../core/dispatch_io.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const user_error = @import("../core/user_error.zig");
 const protocol = @import("../protocol/mod.zig");
-const session_daemon_handler = @import("../session/daemon_handler.zig");
 const daemon_client = @import("client.zig");
 const daemon_executable = @import("executable.zig");
 const socket_namespace = @import("socket_namespace.zig");
-
-const pb = protocol.pb;
 
 pub fn forwardBridgeToDaemon(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, exe: []const u8, args: []const []const u8) !void {
     if (args.len > 1) {
@@ -73,7 +70,6 @@ fn forwardBridgeFramesToDaemon(
         stdio_dispatcher,
         fds.stdin,
         fds.daemon,
-        .add_current_environment,
     );
     defer client_to_daemon.deinit();
     var daemon_to_client = try BridgeFramePipe.init(
@@ -81,7 +77,6 @@ fn forwardBridgeFramesToDaemon(
         stdio_dispatcher,
         fds.daemon,
         fds.stdout,
-        .none,
     );
     defer daemon_to_client.deinit();
 
@@ -110,14 +105,8 @@ const StdioBridge = struct {
     }
 };
 
-const BridgeFrameTransform = enum {
-    none,
-    add_current_environment,
-};
-
 const BridgeFramePipe = struct {
     allocator: std.mem.Allocator,
-    transform: BridgeFrameTransform,
     source: dispatcher.Source,
     sink: dispatcher.Sink,
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
@@ -127,7 +116,6 @@ const BridgeFramePipe = struct {
         stdio_dispatcher: *dispatcher.Dispatcher,
         source_fd: c.fd_t,
         sink_fd: c.fd_t,
-        transform: BridgeFrameTransform,
     ) !BridgeFramePipe {
         var source = try stdio_dispatcher.frameSource(source_fd);
         errdefer source.deinit();
@@ -135,7 +123,6 @@ const BridgeFramePipe = struct {
         errdefer sink.deinit();
         return .{
             .allocator = allocator,
-            .transform = transform,
             .source = source,
             .sink = sink,
         };
@@ -148,7 +135,7 @@ const BridgeFramePipe = struct {
     }
 
     fn schedule(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !void {
-        self.task = dispatcher.dispatchTask(BridgeFramePipe, self.allocator, self, runBridgeFramePipeTask);
+        self.task = dispatcher.initTask(BridgeFramePipe, self.allocator, self, runBridgeFramePipeTask);
         try self.task.requireSource(self.source);
         try self.task.requireSinkCapacity(self.sink);
         try self.task.schedule(stdio_dispatcher);
@@ -181,50 +168,7 @@ const BridgeFramePipe = struct {
     }
 
     fn writeFrame(self: *BridgeFramePipe, owned_frame: *protocol.OwnedFrame) !void {
-        switch (self.transform) {
-            .none => return self.sink.writeOwnedFrame(owned_frame),
-            .add_current_environment => return self.writeClientFrame(owned_frame),
-        }
-    }
-
-    fn writeClientFrame(self: *BridgeFramePipe, owned_frame: *protocol.OwnedFrame) !void {
-        if (owned_frame.message_type != .client_remote) return self.sink.writeOwnedFrame(owned_frame);
-        if (owned_frame.fd != null) return error.FdSendUnsupported;
-
-        var stream_frame = protocol.decodeClientRemoteStreamFrame(self.allocator, owned_frame.payload) catch {
-            return self.sink.writeOwnedFrame(owned_frame);
-        };
-        defer stream_frame.deinit(self.allocator);
-        const stream_payload = switch (stream_frame.message orelse return self.sink.writeOwnedFrame(owned_frame)) {
-            .payload => |payload| payload,
-            else => return self.sink.writeOwnedFrame(owned_frame),
-        };
-        const client_remote = stream_payload.item orelse return self.sink.writeOwnedFrame(owned_frame);
-        const terminal_item = switch (client_remote.payload orelse return self.sink.writeOwnedFrame(owned_frame)) {
-            .terminal_emulator => |terminal| terminal,
-            else => return self.sink.writeOwnedFrame(owned_frame),
-        };
-        const terminal_payload = terminal_item.payload orelse return self.sink.writeOwnedFrame(owned_frame);
-        switch (terminal_payload) {
-            .open => |request| return self.writeEnvironmentOpen(stream_payload.index, request),
-            else => return self.sink.writeOwnedFrame(owned_frame),
-        }
-    }
-
-    fn writeEnvironmentOpen(self: *BridgeFramePipe, payload_index: u64, request: pb.TerminalEmulatorItem.Open) !void {
-        const open_payload = try protocol.encodePayload(self.allocator, request);
-        defer self.allocator.free(open_payload);
-        const payload = try session_daemon_handler.sessionOpenPayloadWithCurrentEnvironment(self.allocator, open_payload);
-        defer self.allocator.free(payload);
-        var open = try protocol.decodePayload(pb.TerminalEmulatorItem.Open, self.allocator, payload);
-        defer open.deinit(self.allocator);
-        const terminal_item = pb.TerminalEmulatorItem{ .payload = .{ .open = open } };
-        const client_remote_payload = try protocol.encodeClientRemoteStreamFramePayload(
-            self.allocator,
-            protocol.clientRemoteStreamPayloadFrame(payload_index, .{ .payload = .{ .terminal_emulator = terminal_item } }),
-        );
-        defer self.allocator.free(client_remote_payload);
-        return self.sink.writeFrame(.client_remote, client_remote_payload);
+        return self.sink.writeOwnedFrame(owned_frame);
     }
 };
 

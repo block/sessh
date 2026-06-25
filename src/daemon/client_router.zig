@@ -9,7 +9,6 @@ const core_blocking = @import("../core/blocking.zig");
 const core_fds = @import("../core/fds.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
-const session_daemon_handler = @import("../session/daemon_handler.zig");
 const daemon_cleanup = @import("cleanup.zig");
 const daemon_handshake = @import("handshake.zig");
 const daemon_identity = @import("identity.zig");
@@ -50,7 +49,7 @@ pub fn registerAcceptedClient(options: RegisterAcceptedClientOptions) !void {
         .fd = options.client_fd,
     };
     try context.initIo(options.daemon_dispatcher);
-    errdefer context.releaseDispatchHandles();
+    errdefer context.deinitDispatcherState();
 
     options.active_local_clients.* += 1;
     errdefer options.active_local_clients.* -= 1;
@@ -91,22 +90,22 @@ const ClientContext = struct {
     }
 
     fn initDispatchTasks(self: *ClientContext) !void {
-        self.read_peer_hello_task = dispatcher.dispatchTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerHello));
+        self.read_peer_hello_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerHello));
         errdefer self.read_peer_hello_task.deinit();
         try self.read_peer_hello_task.requireSource(self.source);
         try self.read_peer_hello_task.requireSinkCapacity(self.sink);
 
-        self.read_peer_reply_task = dispatcher.dispatchTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerReply));
+        self.read_peer_reply_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerReply));
         errdefer self.read_peer_reply_task.deinit();
         try self.read_peer_reply_task.requireSource(self.source);
         try self.read_peer_reply_task.requireSinkCapacity(self.sink);
 
-        self.read_initial_request_task = dispatcher.dispatchTask(ClientContext, self.allocator, self, clientTaskCallback(readInitialRequest));
+        self.read_initial_request_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readInitialRequest));
         errdefer self.read_initial_request_task.deinit();
         try self.read_initial_request_task.requireSource(self.source);
         try self.read_initial_request_task.requireSinkCapacity(self.sink);
 
-        self.close_after_final_write_task = dispatcher.dispatchTask(
+        self.close_after_final_write_task = dispatcher.initTask(
             ClientContext,
             self.allocator,
             self,
@@ -117,7 +116,7 @@ const ClientContext = struct {
     }
 
     fn deinit(self: *ClientContext) void {
-        self.releaseDispatchHandles();
+        self.deinitDispatcherState();
         if (self.fd >= 0) {
             _ = c.close(self.fd);
             self.fd = -1;
@@ -129,13 +128,26 @@ const ClientContext = struct {
         self.allocator.destroy(self);
     }
 
-    fn releaseDispatchHandles(self: *ClientContext) void {
+    fn deinitDispatcherState(self: *ClientContext) void {
         self.read_peer_hello_task.deinit();
         self.read_peer_reply_task.deinit();
         self.read_initial_request_task.deinit();
         self.close_after_final_write_task.deinit();
         self.source.deinit();
         self.sink.deinit();
+    }
+
+    fn prepareFdTransfer(self: *ClientContext) c.fd_t {
+        // Role-specific owners install their own dispatcher source/sink for
+        // this fd. Detach the generic router first, but keep `self.fd` set
+        // until registration succeeds so normal error cleanup still closes it.
+        self.deinitDispatcherState();
+        return self.fd;
+    }
+
+    fn finishFdTransfer(self: *ClientContext) void {
+        self.fd = -1;
+        self.deinit();
     }
 
     fn writer(self: *ClientContext) *dispatch_io.FrameSink {
@@ -273,75 +285,6 @@ fn closeDaemonClientAfterFinalWrite(
     }
 }
 
-// Client-remote frames share one stream envelope for terminal and proxy payloads.
-// Decode that envelope first so malformed or misplaced proxy requests get a
-// protocol error instead of being mistaken for terminal decode failures.
-fn handleInitialClientRemoteRequest(
-    context: *ClientContext,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-    frame: *protocol.OwnedFrame,
-) !dispatch_io.DispatchTaskStatus {
-    const allocator = context.allocator;
-    var stream_frame = try protocol.decodeClientRemoteStreamFrame(allocator, frame.payload);
-    defer stream_frame.deinit(allocator);
-    const stream_payload = switch (stream_frame.message orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty client remote stream frame")) {
-        .payload => |payload| payload,
-        else => return finishInitialProtocolError(context, daemon_dispatcher, "unexpected client remote stream frame"),
-    };
-    const item = stream_payload.item orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty client remote item");
-    switch (item.payload orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty client remote item")) {
-        .terminal_emulator => |terminal| {
-            var terminal_item = terminal;
-            return handleInitialTerminalItem(context, daemon_dispatcher, frame, &terminal_item);
-        },
-        .proxy => |proxy| {
-            var proxy_item = proxy;
-            return handleInitialProxyItem(context, daemon_dispatcher, &proxy_item);
-        },
-    }
-}
-
-// Terminal initial frames either open a terminal owner, are quiet pre-owner
-// resizes, or are malformed first actions.
-fn handleInitialTerminalItem(
-    context: *ClientContext,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-    frame: *protocol.OwnedFrame,
-    item: *pb.TerminalEmulatorItem,
-) !dispatch_io.DispatchTaskStatus {
-    const item_payload = item.payload orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty terminal stream item");
-    switch (item_payload) {
-        .resize => return .pending,
-        .open => {
-            const client_fd = context.fd;
-            context.releaseDispatchHandles();
-            try session_daemon_handler.registerFrameWithTerminalRemoteFromDaemon(.{
-                .allocator = context.allocator,
-                .daemon_dispatcher = daemon_dispatcher,
-                .exe = context.terminal_remote_exe,
-                .frame = frame.*,
-                .client_fd = client_fd,
-            });
-            context.fd = -1;
-            context.deinit();
-            return .done;
-        },
-        else => return finishInitialProtocolError(context, daemon_dispatcher, "unexpected terminal stream item"),
-    }
-}
-
-fn handleInitialProxyItem(
-    context: *ClientContext,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-    item: *pb.ProxyStreamItem,
-) !dispatch_io.DispatchTaskStatus {
-    const item_payload = item.payload orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty proxy stream item");
-    switch (item_payload) {
-        .open => return finishInitialProtocolError(context, daemon_dispatcher, "proxy stream open requires ssh transport acquire first"),
-        else => return finishInitialProtocolError(context, daemon_dispatcher, "unexpected proxy stream item"),
-    }
-}
-
 // Daemon tunnel frames may be short-lived control messages or the first frame
 // of a mux connection. Non-control frames move the fd to the mux owner.
 fn handleInitialDaemonTunnelRequest(
@@ -374,16 +317,53 @@ fn handleInitialDaemonTunnelRequest(
     }
 
     var initial_frames = [_]protocol.OwnedFrame{frame.*};
-    context.releaseDispatchHandles();
+    const fd = context.prepareFdTransfer();
     try daemon_tunnel.registerMuxConnectionFromDaemon(allocator, daemon_dispatcher, .{
         .terminal_remote_exe = context.terminal_remote_exe,
         .proxy_remote_exe = context.proxy_remote_exe,
         .identity = context.identity,
         .initial_frames = initial_frames[0..],
-        .fd = context.fd,
+        .fd = fd,
     });
-    context.fd = -1;
-    context.deinit();
+    context.finishFdTransfer();
+    return .done;
+}
+
+fn handleInitialClientRemoteRequest(
+    context: *ClientContext,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    frame: *protocol.OwnedFrame,
+) !dispatch_io.DispatchTaskStatus {
+    const allocator = context.allocator;
+    if (frame.attached_bytes.len != 0) {
+        return finishInitialProtocolError(context, daemon_dispatcher, "initial client remote frame cannot carry content");
+    }
+    var envelope = try protocol.decodeClientRemoteEnvelope(allocator, frame.payload);
+    defer envelope.deinit(allocator);
+    const open = switch (envelope.message orelse {
+        return finishInitialProtocolError(context, daemon_dispatcher, "initial client remote frame must open a stream");
+    }) {
+        .open => |value| value,
+        else => return finishInitialProtocolError(context, daemon_dispatcher, "initial client remote frame must open a stream"),
+    };
+    const transport = open.transport orelse {
+        return finishInitialProtocolError(context, daemon_dispatcher, "initial client remote open missing transport");
+    };
+    const request = open.request orelse {
+        return finishInitialProtocolError(context, daemon_dispatcher, "initial client remote open missing request");
+    };
+
+    daemon_log.infof(allocator, "ssh transport requested", .{});
+    const client_fd = context.prepareFdTransfer();
+    try transport_ssh.registerPooledSshTransportFromDaemon(.{
+        .blocking = context.blocking,
+        .allocator = allocator,
+        .daemon_dispatcher = daemon_dispatcher,
+        .client_fd = client_fd,
+        .request = transport,
+        .initial_open = request,
+    });
+    context.finishFdTransfer();
     return .done;
 }
 
@@ -399,31 +379,17 @@ fn handleInitialClientDaemonRequest(
     defer item.deinit(allocator);
     const item_payload = item.payload orelse return finishInitialProtocolError(context, daemon_dispatcher, "empty client daemon item");
     switch (item_payload) {
-        .ssh_transport_acquire => |request| {
-            daemon_log.infof(allocator, "ssh transport requested", .{});
-            context.releaseDispatchHandles();
-            try transport_ssh.registerPooledSshTransportFromDaemon(.{
-                .blocking = context.blocking,
-                .allocator = allocator,
-                .daemon_dispatcher = daemon_dispatcher,
-                .client_fd = context.fd,
-                .request = request,
-            });
-            context.fd = -1;
-            context.deinit();
-            return .done;
-        },
+        .ssh_transport_acquire => return finishInitialProtocolError(context, daemon_dispatcher, "ssh transport acquire must be part of client remote open"),
         .proxy_diagnostics_open => |request| {
             daemon_log.infof(allocator, "proxy diagnostics requested guid={s}", .{request.proxy_guid});
-            context.releaseDispatchHandles();
+            const fd = context.prepareFdTransfer();
             try proxy_diagnostics_router.registerOpenFromDaemon(.{
                 .allocator = allocator,
                 .daemon_dispatcher = daemon_dispatcher,
-                .fd = context.fd,
+                .fd = fd,
                 .open = request,
             });
-            context.fd = -1;
-            context.deinit();
+            context.finishFdTransfer();
             return .done;
         },
         .proxy_fd_pass_open => |request| {
@@ -440,26 +406,23 @@ fn handleInitialClientDaemonRequest(
             } else {
                 daemon_log.infof(allocator, "proxy fd-pass requested without proxy details", .{});
             }
-            context.releaseDispatchHandles();
+            const setup_fd = context.prepareFdTransfer();
             try transport_ssh.registerProxyFdPassOpenFromDaemon(.{
                 .blocking = context.blocking,
                 .allocator = allocator,
                 .daemon_dispatcher = daemon_dispatcher,
-                .setup_fd = context.fd,
+                .setup_fd = setup_fd,
                 .raw_fd = passed_fd.take(),
                 .request = request,
             });
-            context.fd = -1;
-            context.deinit();
+            context.finishFdTransfer();
             return .done;
         },
         .log_request => {
-            context.releaseDispatchHandles();
-            const log_fd = context.fd;
+            const log_fd = context.prepareFdTransfer();
             try daemon_log.subscribe(allocator, daemon_dispatcher, log_fd);
-            context.fd = -1;
             daemon_log.infof(allocator, "daemon log subscribed", .{});
-            context.deinit();
+            context.finishFdTransfer();
             return .done;
         },
         else => return finishInitialProtocolError(context, daemon_dispatcher, "unexpected client daemon item"),
@@ -545,7 +508,7 @@ test "peer hello task schedules peer reply task" {
         .fd = socket_pair[0],
     };
     try context.initIo(&d);
-    defer context.releaseDispatchHandles();
+    defer context.deinitDispatcherState();
     try context.read_peer_hello_task.schedule(&d);
 
     const hello = try protocol.encodePayload(allocator, hpb.HelloRequest{
@@ -640,10 +603,65 @@ test "initial client-remote proxy frame returns protocol error" {
     var context_open = true;
     errdefer if (context_open) context.deinit();
 
-    const payload = try protocol.encodeClientRemotePayload(allocator, .{ .proxy = .{ .payload = .{ .open = .{
-        .proxy_guid = "p-550e8400-e29b-41d4-a716-446655440000",
-        .proxy_host = "localhost",
-        .proxy_port = 22,
+    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeOpen(
+        protocol.clientRemoteOpenProxy(.{
+            .proxy_guid = "p-550e8400-e29b-41d4-a716-446655440000",
+            .proxy_host = "localhost",
+            .proxy_port = 22,
+        }),
+    ));
+    defer allocator.free(payload);
+    try protocol_test_helpers.sendFrameBlocking(socket_pair[1], .client_remote, payload);
+
+    try context.read_initial_request_task.schedule(&d);
+    try std.testing.expectEqual(dispatcher.LoopExit.implicit, try d.loopForBlocking());
+    context_open = false;
+
+    var error_frame = try protocol_test_helpers.readFrameForTest(allocator, socket_pair[1]);
+    defer error_frame.deinit(allocator);
+    try std.testing.expectEqual(protocol.MessageType.error_message, error_frame.message_type);
+    var message = try protocol.decodePayload(hpb.Error, allocator, error_frame.payload);
+    defer message.deinit(allocator);
+    try std.testing.expectEqualStrings("PROTOCOL_ERROR", message.code);
+    try std.testing.expectEqualStrings("initial client remote open missing transport", message.message);
+    try std.testing.expectEqual(@as(usize, 0), active_local_clients);
+}
+
+test "initial client-remote terminal frame returns protocol error" {
+    const protocol_test_helpers = @import("../protocol/test_helpers.zig");
+    const allocator = std.testing.allocator;
+
+    var d = try dispatcher.Dispatcher.init(allocator);
+    defer d.deinit();
+
+    var socket_pair = try protocol_test_helpers.socketPairForTest();
+    defer {
+        if (socket_pair[0] >= 0) _ = c.close(socket_pair[0]);
+        if (socket_pair[1] >= 0) _ = c.close(socket_pair[1]);
+    }
+
+    var active_local_clients: usize = 1;
+    const context = try allocator.create(ClientContext);
+    var context_initialized = false;
+    errdefer if (!context_initialized) allocator.destroy(context);
+    context.* = .{
+        .allocator = allocator,
+        .blocking = core_blocking.fromTest(),
+        .terminal_remote_exe = "",
+        .proxy_remote_exe = "",
+        .identity = .{ .pid = 0, .start_time = "", .socket_path = "" },
+        .active_local_clients = &active_local_clients,
+        .fd = socket_pair[0],
+    };
+    try context.initIo(&d);
+    socket_pair[0] = -1;
+    context_initialized = true;
+    var context_open = true;
+    errdefer if (context_open) context.deinit();
+
+    const payload = try protocol.encodeClientRemotePayload(allocator, .{ .terminal_emulator = .{ .payload = .{ .resize = .{
+        .terminal_rows = 24,
+        .terminal_cols = 80,
     } } } });
     defer allocator.free(payload);
     try protocol_test_helpers.sendFrameBlocking(socket_pair[1], .client_remote, payload);
@@ -658,6 +676,6 @@ test "initial client-remote proxy frame returns protocol error" {
     var message = try protocol.decodePayload(hpb.Error, allocator, error_frame.payload);
     defer message.deinit(allocator);
     try std.testing.expectEqualStrings("PROTOCOL_ERROR", message.code);
-    try std.testing.expectEqualStrings("proxy stream open requires ssh transport acquire first", message.message);
+    try std.testing.expectEqualStrings("initial client remote frame must open a stream", message.message);
     try std.testing.expectEqual(@as(usize, 0), active_local_clients);
 }

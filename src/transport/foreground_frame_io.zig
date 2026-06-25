@@ -76,6 +76,27 @@ pub fn writeFrame(options: WriteOptions) !void {
     try options.blocking.writeAll(options.fd, frame);
 }
 
+pub const AttachedWriteOptions = struct {
+    blocking: core_blocking.Blocking,
+    allocator: std.mem.Allocator,
+    fd: c.fd_t,
+    message_type: protocol.MessageType,
+    payload: []const u8,
+    attached_kind: protocol.pb.Frame.Attached.Kind = .RAW,
+    attached_bytes: []const u8,
+};
+
+pub fn writeFrameWithAttachedBytes(options: AttachedWriteOptions) !void {
+    const frame = try protocol.encodeFrameWithAttachedKindAndBytes(options.allocator, .{
+        .message_type = options.message_type,
+        .payload = options.payload,
+        .attached_kind = options.attached_kind,
+        .attached_bytes = options.attached_bytes,
+    });
+    defer options.allocator.free(frame);
+    try options.blocking.writeAll(options.fd, frame);
+}
+
 pub const ScmRightsWriteOptions = struct {
     blocking: core_blocking.Blocking,
     allocator: std.mem.Allocator,

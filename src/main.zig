@@ -298,7 +298,6 @@ test {
     _ = @import("transport/bootstrap_client.zig");
     _ = @import("transport/client_environment.zig");
     _ = @import("transport/foreground_frame_io.zig");
-    _ = @import("transport/frame_forwarder.zig");
     _ = @import("transport/mux_tunnel.zig");
     _ = @import("transport/plain_ssh.zig");
     _ = @import("transport/pooled_client_startup_timing.zig");

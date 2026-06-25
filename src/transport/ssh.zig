@@ -217,6 +217,14 @@ pub fn runRemoteNewSession(
     const new_guid = try guid_ref.generateSessionGuid(allocator);
     defer allocator.free(new_guid);
 
+    var transport_acquire = try terminalDaemonTransportAcquire(.{
+        .allocator = allocator,
+        .target = target,
+        .common = session_config.common,
+    });
+    defer transport_acquire.ssh_option.deinit(allocator);
+    defer ssh_transport_acquire.deinitOwnedFields(allocator, &transport_acquire);
+
     var transport = try openTerminalDaemonTransport(.{
         .allocator = allocator,
         .blocking = options.blocking,
@@ -235,6 +243,7 @@ pub fn runRemoteNewSession(
             .read = transport.readFd(),
             .write = transport.writeFd(),
         },
+        .transport = transport_acquire,
         .scrollback_row_count = session_config.common.scrollback_row_count,
         .session_guid = new_guid,
         .command_argv = options.new.command_argv,
@@ -285,15 +294,35 @@ const TerminalDaemonTransportOpen = struct {
     daemon_dir_name: ?[]const u8,
 };
 
+const TerminalDaemonTransportAcquireOptions = struct {
+    allocator: std.mem.Allocator,
+    target: SshTarget,
+    common: CommonSessionOptions,
+};
+
+fn terminalDaemonTransportAcquire(options: TerminalDaemonTransportAcquireOptions) !pb.ClientDaemonItem.SshTransportAcquire {
+    var request = pb.ClientDaemonItem.SshTransportAcquire{
+        .host = options.target.host,
+        .bootstrap = options.common.bootstrap,
+        .isolation_mode = ssh_transport_acquire.protoIsolationModeForConfig(options.common.isolation_mode),
+    };
+    errdefer {
+        request.ssh_option.deinit(options.allocator);
+        ssh_transport_acquire.deinitOwnedFields(options.allocator, &request);
+    }
+    try request.ssh_option.appendSlice(options.allocator, options.target.options);
+    try ssh_transport_acquire.appendCurrentSshAgent(options.allocator, &request);
+    try ssh_transport_acquire.appendCurrentProcess(options.allocator, &request);
+    try ssh_transport_acquire.appendCurrentEnvironment(options.allocator, &request);
+    return request;
+}
+
 fn openTerminalDaemonTransport(options: TerminalDaemonTransportOpen) !TerminalTransport {
-    // Open a local daemon IPC connection and ask it to acquire a pooled SSH
-    // transport for a terminal-emulator session. The returned fd remains framed
-    // client/remote protocol for the visible client.
+    // Open a local daemon IPC connection. The first client-remote open envelope
+    // carries the transport acquisition metadata for this framed stream.
     const allocator = options.allocator;
     const blocking = options.blocking;
     const exe = options.exe;
-    const target = options.target;
-    const common = options.common;
     const daemon_dir_name = options.daemon_dir_name;
     const fd = if (daemon_dir_name) |dir_name|
         try daemon_client.connectOrStartForDirName(blocking, allocator, exe, dir_name)
@@ -301,20 +330,6 @@ fn openTerminalDaemonTransport(options: TerminalDaemonTransportOpen) !TerminalTr
         try daemon_client.connectOrStart(blocking, allocator, exe);
     var daemon_fd = core_fds.OwnedFd.init(fd);
     defer daemon_fd.deinit();
-
-    var request = pb.ClientDaemonItem.SshTransportAcquire{
-        .host = target.host,
-        .bootstrap = common.bootstrap,
-        .isolation_mode = ssh_transport_acquire.protoIsolationModeForConfig(common.isolation_mode),
-    };
-    defer request.ssh_option.deinit(allocator);
-    defer ssh_transport_acquire.deinitOwnedFields(allocator, &request);
-    try request.ssh_option.appendSlice(allocator, target.options);
-    try ssh_transport_acquire.appendCurrentSshAgent(allocator, &request);
-    try ssh_transport_acquire.appendCurrentProcess(allocator, &request);
-    try ssh_transport_acquire.appendCurrentEnvironment(allocator, &request);
-
-    try sendClientDaemonPayloadForeground(blocking, allocator, daemon_fd.get(), .{ .ssh_transport_acquire = request });
     return .{ .fd = daemon_fd.take() };
 }
 
@@ -461,6 +476,27 @@ fn reconnectRemoteSessionClient(ctx: RemoteClientContext) !void {
             },
         }
 
+        var replacement_acquire = terminalDaemonTransportAcquire(.{
+            .allocator = ctx.allocator,
+            .target = ctx.target,
+            .common = ctx.session_config.common,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                noteReconnectFailure(ctx, .{
+                    .stage = .transport,
+                    .attempt = reconnect_attempt,
+                    .err = err,
+                });
+                reconnect_attempt = nextReconnectAttemptAfterFailure(reconnect_attempt, &reconnect_ui);
+                continue;
+            },
+        };
+        defer {
+            replacement_acquire.ssh_option.deinit(ctx.allocator);
+            ssh_transport_acquire.deinitOwnedFields(ctx.allocator, &replacement_acquire);
+        }
+
         var replacement = openTerminalDaemonTransport(.{
             .allocator = ctx.allocator,
             .blocking = ctx.blocking,
@@ -484,12 +520,13 @@ fn reconnectRemoteSessionClient(ctx: RemoteClientContext) !void {
         defer if (replacement_active) replacement.close();
 
         ctx.session.viewport_offset = reconnect_ui.currentViewportOffset();
-        visible_client.reconnectSessionOnTerminalWorkerCancellable(
+        visible_client.reconnectSessionOnTerminalWorkerCancellableWithTransport(
             ctx.blocking,
             .{
                 .read = replacement.readFd(),
                 .write = replacement.writeFd(),
             },
+            replacement_acquire,
             ctx.session,
             reconnect_ui.cancellationFlag(),
         ) catch |err| switch (err) {
@@ -719,27 +756,14 @@ const DaemonStreamClientStarter = struct {
     daemon_dir_name: ?[]const u8 = null,
 
     pub fn start(self: *DaemonStreamClientStarter) !DaemonStreamClientTransport {
-        // Proxy streams use the same daemon transport acquisition path as
-        // terminal sessions, but the foreground client will speak proxy-stream
-        // protocol over the resulting fd.
+        // Proxy streams speak framed client-remote protocol over this fd. The
+        // proxy open envelope carries the transport acquisition metadata.
         const fd = if (self.daemon_dir_name) |dir_name|
             try daemon_client.connectOrStartForDirName(self.blocking, self.allocator, self.exe, dir_name)
         else
             try daemon_client.connectOrStart(self.blocking, self.allocator, self.exe);
         var daemon_fd = core_fds.OwnedFd.init(fd);
         defer daemon_fd.deinit();
-
-        var request = pb.ClientDaemonItem.SshTransportAcquire{
-            .host = self.target.host,
-            .bootstrap = self.bootstrap,
-        };
-        defer request.ssh_option.deinit(self.allocator);
-        defer ssh_transport_acquire.deinitOwnedFields(self.allocator, &request);
-        try request.ssh_option.appendSlice(self.allocator, self.target.options);
-        try ssh_transport_acquire.appendCurrentSshAgent(self.allocator, &request);
-        try ssh_transport_acquire.appendCurrentProcess(self.allocator, &request);
-
-        try sendClientDaemonPayloadForeground(self.blocking, self.allocator, daemon_fd.get(), .{ .ssh_transport_acquire = request });
         return .{ .fd = daemon_fd.take() };
     }
 
@@ -748,6 +772,27 @@ const DaemonStreamClientStarter = struct {
         return err;
     }
 };
+
+const ProxyDaemonTransportAcquireOptions = struct {
+    allocator: std.mem.Allocator,
+    target: SshTarget,
+    bootstrap: bool,
+};
+
+fn proxyDaemonTransportAcquire(options: ProxyDaemonTransportAcquireOptions) !pb.ClientDaemonItem.SshTransportAcquire {
+    var request = pb.ClientDaemonItem.SshTransportAcquire{
+        .host = options.target.host,
+        .bootstrap = options.bootstrap,
+    };
+    errdefer {
+        request.ssh_option.deinit(options.allocator);
+        ssh_transport_acquire.deinitOwnedFields(options.allocator, &request);
+    }
+    try request.ssh_option.appendSlice(options.allocator, options.target.options);
+    try ssh_transport_acquire.appendCurrentSshAgent(options.allocator, &request);
+    try ssh_transport_acquire.appendCurrentProcess(options.allocator, &request);
+    return request;
+}
 
 const OpenProxyDiagnosticsOptions = struct {
     allocator: std.mem.Allocator,
@@ -950,6 +995,13 @@ pub fn runProxyStream(blocking: core_blocking.Blocking, allocator: std.mem.Alloc
         .bootstrap = invocation.bootstrap,
         .daemon_dir_name = invocation.daemon_dir_name,
     };
+    var transport_acquire = try proxyDaemonTransportAcquire(.{
+        .allocator = allocator,
+        .target = stream_target,
+        .bootstrap = invocation.bootstrap,
+    });
+    defer transport_acquire.ssh_option.deinit(allocator);
+    defer ssh_transport_acquire.deinitOwnedFields(allocator, &transport_acquire);
 
     var diagnostics_handle = diagnostics_file.Handle.open(invocation.diagnostics_file) catch |err| {
         try blocking.stderrPrint(
@@ -972,6 +1024,7 @@ pub fn runProxyStream(blocking: core_blocking.Blocking, allocator: std.mem.Alloc
         .guid = proxy_guid,
         .proxy_host = "localhost",
         .proxy_port = proxy_port,
+        .transport = transport_acquire,
         .stream_fds = .{ .source = posix.STDIN_FILENO, .sink = posix.STDOUT_FILENO },
         .reconnect_input_fd = diagnostics_handle.input_fd,
         .status_mode = status_mode,

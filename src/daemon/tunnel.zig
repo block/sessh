@@ -19,8 +19,8 @@ const worker_endpoint = @import("worker_endpoint.zig");
 const pb = protocol.pb;
 
 // One daemon-to-daemon SSH tunnel. The fd carries sessh frames for multiple
-// logical streams; `remote_streams` owns the pending stream ids and the worker
-// processes that implement terminal/proxy streams on this machine.
+// logical streams; `remote_streams` owns the worker processes that implement
+// terminal/proxy streams on this machine.
 const MuxConnection = struct {
     allocator: std.mem.Allocator,
     terminal_remote_exe: []const u8,
@@ -53,11 +53,6 @@ const MuxConnection = struct {
         self.* = undefined;
         allocator.destroy(self);
     }
-};
-
-const PendingMuxStream = struct {
-    stream_id: u64,
-    envelope_open: ?pb.ClientRemoteStreamFrame.Open = null,
 };
 
 const RemoteStreamRef = union(enum) {
@@ -100,25 +95,21 @@ const RemoteStreamView = struct {
     }
 };
 
-// Streams opened by one mux connection. `MuxStreamFrame` names the
-// client-originated stream; `ClientRemoteStreamFrame` carries lifecycle,
-// ordering, and typed payload. A stream starts in `pending` when the shared open
-// arrives before the first typed payload; that payload chooses the terminal or
-// proxy owner, and later frames are dispatched by client stream id.
+// Streams opened by one mux connection. `MuxEnvelope` owns the client-originated
+// stream id and mux lifecycle; nested `ClientRemoteStream` messages carry
+// ordered typed payloads after the open envelope chooses the terminal or proxy
+// owner.
 const MuxRemoteStreams = struct {
-    pending: std.ArrayList(PendingMuxStream) = .empty,
     terminal: std.ArrayList(session_daemon_handler.TerminalMuxStream) = .empty,
     proxy: std.ArrayList(proxy_worker.ProxyMuxStream) = .empty,
     next_ready_cursor: usize = 0,
 
     fn closeAll(self: *MuxRemoteStreams, allocator: std.mem.Allocator, daemon_dispatcher: ?*dispatcher.Dispatcher) void {
-        self.pending.deinit(allocator);
         session_daemon_handler.closeTerminalMuxStreams(allocator, &self.terminal, daemon_dispatcher);
         proxy_worker.closeProxyMuxStreams(allocator, &self.proxy, daemon_dispatcher);
     }
 
     fn deinitForTest(self: *MuxRemoteStreams, allocator: std.mem.Allocator) void {
-        self.pending.deinit(allocator);
         self.terminal.deinit(allocator);
         self.proxy.deinit(allocator);
     }
@@ -218,34 +209,6 @@ const MuxRemoteStreams = struct {
         view.noteCleanupRecorded();
     }
 
-    fn saveEnvelopeOpen(self: *MuxRemoteStreams, allocator: std.mem.Allocator, stream_id: u64, open: pb.ClientRemoteStreamFrame.Open) !void {
-        if (self.findPendingIndex(stream_id)) |index| {
-            self.pending.items[index].envelope_open = open;
-            return;
-        }
-        try self.pending.append(allocator, .{
-            .stream_id = stream_id,
-            .envelope_open = open,
-        });
-    }
-
-    fn takeEnvelopeOpen(self: *MuxRemoteStreams, stream_id: u64) ?pb.ClientRemoteStreamFrame.Open {
-        const index = self.findPendingIndex(stream_id) orelse return null;
-        const pending = self.pending.swapRemove(index);
-        return pending.envelope_open;
-    }
-
-    fn forgetPending(self: *MuxRemoteStreams, stream_id: u64) void {
-        const index = self.findPendingIndex(stream_id) orelse return;
-        _ = self.pending.swapRemove(index);
-    }
-
-    fn findPendingIndex(self: *const MuxRemoteStreams, stream_id: u64) ?usize {
-        for (self.pending.items, 0..) |stream, index| {
-            if (stream.stream_id == stream_id) return index;
-        }
-        return null;
-    }
 };
 
 const StreamOwner = enum {
@@ -295,7 +258,7 @@ pub fn registerMuxConnectionFromDaemon(
     try core_fds.setNonBlocking(options.fd);
     connection.mux_source = try daemon_dispatcher.frameSource(options.fd);
     connection.mux_sink = try daemon_dispatcher.frameSink(.{ .allocator = allocator, .fd = options.fd });
-    connection.task = dispatcher.dispatchTask(MuxConnection, allocator, connection, runMuxConnectionTask);
+    connection.task = dispatcher.initTask(MuxConnection, allocator, connection, runMuxConnectionTask);
     connection.task.setSourceReadiness(.any);
     for (options.initial_frames) |frame| {
         try handleMuxConnectionFrame(connection, daemon_dispatcher, frame);
@@ -385,10 +348,9 @@ fn refreshMuxConnectionTask(connection: *MuxConnection, daemon_dispatcher: *disp
     try connection.task.schedule(daemon_dispatcher);
 }
 
-// Handle tunnel-level control messages before stream dispatch. Mux stream frames
-// are either delivered to an existing terminal/proxy owner, recorded as a
-// pending envelope open, or used to create the owner named by the first typed
-// payload.
+// Handle tunnel-level control messages before stream dispatch. Mux envelopes
+// are either delivered to an existing terminal/proxy owner or used to create
+// the owner named by the open request.
 fn handleMuxConnectionFrame(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
@@ -424,9 +386,9 @@ fn handleMuxConnectionFrameInner(
             });
             return;
         },
-        .mux_stream => |mux| {
+        .mux_envelope => |mux| {
             item.payload = null;
-            try handleMuxStreamFrame(connection, daemon_dispatcher, mux);
+            try handleMuxEnvelopeFrame(connection, daemon_dispatcher, mux, &frame);
         },
         else => return error.UnexpectedDaemonMuxFrame,
     }
@@ -446,65 +408,46 @@ fn handleMuxTransportControlFrame(
     }
 }
 
-// Route one logical mux-stream frame through the owner chosen during stream
-// startup.
-fn handleMuxStreamFrame(
+// Route one logical mux envelope through the owner chosen by MuxEnvelope.Open.
+fn handleMuxEnvelopeFrame(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
+    mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
+    frame: *const protocol.OwnedFrame,
 ) !void {
     const stream_id = mux_frame.client_stream_id;
 
     if (connection.remote_streams.findByStreamId(stream_id)) |stream_ref| {
         switch (stream_ref) {
             .terminal => {
-                if (payloadOwner(mux_frame) == .proxy) return changedMuxStreamOwner(connection, stream_id, mux_frame);
-                try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame);
+                if (openOwner(mux_frame) == .proxy) return changedMuxStreamOwner(connection, stream_id, mux_frame);
+                try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame);
             },
             .proxy => {
-                if (payloadOwner(mux_frame) == .terminal) return changedMuxStreamOwner(connection, stream_id, mux_frame);
-                try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame);
+                if (openOwner(mux_frame) == .terminal) return changedMuxStreamOwner(connection, stream_id, mux_frame);
+                try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame);
             },
         }
         return;
     }
 
-    const stream_frame = mux_frame.frame orelse {
-        var owned = mux_frame;
-        owned.deinit(connection.allocator);
-        return error.UnexpectedDaemonMuxFrame;
-    };
-    const message = stream_frame.message orelse {
+    const message = mux_frame.message orelse {
         var owned = mux_frame;
         owned.deinit(connection.allocator);
         return error.UnexpectedDaemonMuxFrame;
     };
     switch (message) {
-        .open => |open| {
-            try connection.remote_streams.saveEnvelopeOpen(connection.allocator, stream_id, open);
-            var owned = mux_frame;
-            owned.deinit(connection.allocator);
-        },
-        .payload => |payload| {
-            const owner = ownerFromPayload(payload) orelse {
+        .open => {
+            switch (openOwner(mux_frame) orelse {
                 var owned = mux_frame;
                 owned.deinit(connection.allocator);
                 return error.UnexpectedDaemonMuxFrame;
-            };
-            const envelope_open = connection.remote_streams.takeEnvelopeOpen(stream_id) orelse pb.ClientRemoteStreamFrame.Open{};
-            switch (owner) {
-                .terminal => {
-                    try session_daemon_handler.handleTerminalMuxOpen(terminalMuxContext(connection, daemon_dispatcher), stream_id);
-                    try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame);
-                },
-                .proxy => {
-                    try proxy_worker.handleProxyMuxOpen(proxyMuxContext(connection, daemon_dispatcher), stream_id, envelope_open);
-                    try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame);
-                },
+            }) {
+                .terminal => try dispatchTerminalMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame),
+                .proxy => try dispatchProxyMuxStreamFrame(connection, daemon_dispatcher, mux_frame, frame),
             }
         },
-        .ack, .open_ok, .eof, .reset => {
-            connection.remote_streams.forgetPending(stream_id);
+        .content, .open_ok, .window_update, .eof, .reset => {
             var owned = mux_frame;
             owned.deinit(connection.allocator);
             return error.UnexpectedDaemonMuxFrame;
@@ -512,10 +455,10 @@ fn handleMuxStreamFrame(
     }
 }
 
-fn changedMuxStreamOwner(connection: *MuxConnection, stream_id: u64, mux_frame: pb.DaemonTunnelItem.MuxStreamFrame) !void {
+fn changedMuxStreamOwner(connection: *MuxConnection, stream_id: u64, mux_frame: pb.DaemonTunnelItem.MuxEnvelope) !void {
     var owned = mux_frame;
     defer owned.deinit(connection.allocator);
-    try muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamResetFrame(
+    try muxWriter(connection).writeMuxEnvelope(protocol.muxEnvelopeReset(
         stream_id,
         "PROTOCOL_ERROR",
         "mux stream changed payload type",
@@ -523,18 +466,15 @@ fn changedMuxStreamOwner(connection: *MuxConnection, stream_id: u64, mux_frame: 
     return error.UnexpectedDaemonMuxFrame;
 }
 
-fn ownerFromPayload(payload: pb.ClientRemoteStreamFrame.Payload) ?StreamOwner {
-    const item = payload.item orelse return null;
-    return switch (item.payload orelse return null) {
-        .terminal_emulator => .terminal,
-        .proxy => .proxy,
-    };
-}
-
-fn payloadOwner(mux_frame: pb.DaemonTunnelItem.MuxStreamFrame) ?StreamOwner {
-    const stream_frame = mux_frame.frame orelse return null;
-    return switch (stream_frame.message orelse return null) {
-        .payload => |payload| ownerFromPayload(payload),
+fn openOwner(mux_frame: pb.DaemonTunnelItem.MuxEnvelope) ?StreamOwner {
+    return switch (mux_frame.message orelse return null) {
+        .open => |open| blk: {
+            const request = open.request orelse break :blk null;
+            break :blk switch (request.payload orelse return null) {
+                .terminal_emulator => .terminal,
+                .proxy => .proxy,
+            };
+        },
         else => null,
     };
 }
@@ -568,22 +508,26 @@ fn muxWriter(connection: *MuxConnection) *dispatch_io.FrameSink {
 fn dispatchTerminalMuxStreamFrame(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
+    mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
+    frame: *const protocol.OwnedFrame,
 ) !void {
     try session_daemon_handler.handleTerminalMuxStreamFrame(
         terminalMuxContext(connection, daemon_dispatcher),
         mux_frame,
+        frame,
     );
 }
 
 fn dispatchProxyMuxStreamFrame(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    mux_frame: pb.DaemonTunnelItem.MuxStreamFrame,
+    mux_frame: pb.DaemonTunnelItem.MuxEnvelope,
+    frame: *const protocol.OwnedFrame,
 ) !void {
     try proxy_worker.handleProxyMuxStreamFrame(
         proxyMuxContext(connection, daemon_dispatcher),
         mux_frame,
+        frame,
     );
 }
 
@@ -609,22 +553,6 @@ test "active mux connection count follows connection lifetime" {
     try std.testing.expectEqual(before, activeMuxConnectionCount());
 }
 
-test "pending mux stream stores envelope open until first typed payload chooses owner" {
-    const allocator = std.testing.allocator;
-    var streams = MuxRemoteStreams{};
-    defer streams.deinitForTest(allocator);
-
-    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_index = 42 });
-    try std.testing.expectEqual(@as(usize, 1), streams.pending.items.len);
-    try streams.saveEnvelopeOpen(allocator, 9, .{ .recv_next_index = 43 });
-    try std.testing.expectEqual(@as(usize, 1), streams.pending.items.len);
-
-    const open = streams.takeEnvelopeOpen(9) orelse return error.ExpectedEnvelopeOpen;
-    try std.testing.expectEqual(@as(u64, 43), open.recv_next_index);
-    try std.testing.expect(streams.takeEnvelopeOpen(9) == null);
-    try std.testing.expectEqual(@as(usize, 0), streams.pending.items.len);
-}
-
 test "remote process recorded marks resolved stream owner cleanup recorded" {
     const allocator = std.testing.allocator;
     var connection = MuxConnection{
@@ -639,7 +567,7 @@ test "remote process recorded marks resolved stream owner cleanup recorded" {
 
     try connection.remote_streams.terminal.append(allocator, .{ .stream_id = 1 });
     try connection.remote_streams.terminal.append(allocator, .{ .stream_id = 2 });
-    try connection.remote_streams.proxy.append(allocator, .{ .stream_id = 3, .open = .{} });
+    try connection.remote_streams.proxy.append(allocator, .{ .stream_id = 3 });
 
     markCleanupRecorded(&connection, 1);
     markCleanupRecorded(&connection, 3);
@@ -663,7 +591,7 @@ test "remote process recorded before stream open is ignored until stream exists"
 
     markCleanupRecorded(&connection, 7);
     try connection.remote_streams.terminal.append(allocator, .{ .stream_id = 7 });
-    try connection.remote_streams.proxy.append(allocator, .{ .stream_id = 7, .open = .{} });
+    try connection.remote_streams.proxy.append(allocator, .{ .stream_id = 7 });
 
     try std.testing.expect(!connection.remote_streams.terminal.items[0].cleanup_recorded);
     try std.testing.expect(!connection.remote_streams.proxy.items[0].cleanup_recorded);
@@ -701,7 +629,6 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     try streams.proxy.append(allocator, .{
         .stream_id = 3,
         .endpoint = .{ .source = third_source },
-        .open = .{},
     });
 
     for (pipes) |pipe| {
@@ -808,7 +735,7 @@ fn closeTerminalRemoteAfterProcessClose(
     session_daemon_handler.closeTerminalMuxStream(.{
         .allocator = connection.allocator,
         .stream = stream,
-        .send_hangup = false,
+        .mode = .detach,
         .daemon_dispatcher = daemon_dispatcher,
     });
     return .alive;
@@ -869,10 +796,11 @@ fn closeProxyRemoteAfterProcessClose(
     stream_index: usize,
 ) void {
     const stream = connection.remote_streams.proxy.swapRemove(stream_index);
-    if (stream.cleanup_recorded) {
-        muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamEofFrame(stream.stream_id, stream.outbound_next_index)) catch {};
-    } else {
-        muxWriter(connection).writeMuxStreamFrame(protocol.muxStreamResetFrame(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+    switch (stream.worker_output) {
+        .open => {
+            muxWriter(connection).writeMuxEnvelope(protocol.muxEnvelopeReset(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+        },
+        .eof_sent, .reset_sent => {},
     }
     proxy_worker.closeProxyMuxStream(.{
         .allocator = connection.allocator,

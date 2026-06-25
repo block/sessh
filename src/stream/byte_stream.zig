@@ -71,6 +71,12 @@ pub const StreamState = struct {
         try self.outbound.outbound.appendSlice(self.allocator, bytes);
     }
 
+    pub fn beginTransport(self: *StreamState) void {
+        self.peer_ready = false;
+        self.outbound.outbound_sent_next = self.outbound.peer_recv;
+        self.outbound.outbound_eof_sent = false;
+    }
+
     pub fn dropOutboundThrough(self: *StreamState, offset: u64) !void {
         if (offset < self.outbound.outbound_base) return;
         if (offset > self.outbound.outboundNext()) return error.StreamAckOutOfRange;

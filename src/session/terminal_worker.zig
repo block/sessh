@@ -274,7 +274,7 @@ const DispatcherTerminalWorker = struct {
 
     fn refreshFdTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
         if (!self.fd_task.isInitialized()) {
-            self.fd_task = dispatcher.dispatchTask(
+            self.fd_task = dispatcher.initTask(
                 DispatcherTerminalWorker,
                 self.allocator,
                 self,
@@ -322,7 +322,7 @@ const DispatcherTerminalWorker = struct {
         clock: terminal_worker_lifecycle.PollClock,
     ) !void {
         if (!self.timer_task.isInitialized()) {
-            self.timer_task = dispatcher.timerDispatchTask(
+            self.timer_task = dispatcher.initTimerTask(
                 DispatcherTerminalWorker,
                 self.allocator,
                 self,
@@ -510,14 +510,22 @@ fn queueTerminalWorkerHangupAndClose(
     daemon_dispatcher: *dispatcher.Dispatcher,
     fd: c.fd_t,
 ) !void {
-    const payload = try protocol.encodeTerminalEmulatorItemPayload(allocator, .{ .payload = .{ .session_hangup_request = .{} } });
+    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
     defer allocator.free(payload);
+    const attached = try protocol.encodeClientRemoteStreamFramePayload(
+        allocator,
+        protocol.clientRemoteStreamPayloadFrame(0, .{
+            .payload = .{ .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } } },
+        }),
+    );
+    defer allocator.free(attached);
     try one_shot_frame_writer.registerFrameAndClose(.{
         .allocator = allocator,
         .daemon_dispatcher = daemon_dispatcher,
         .fd = fd,
         .message_type = .client_remote,
         .payload = payload,
+        .attached_bytes = attached,
     });
 }
 
@@ -537,7 +545,7 @@ test "terminal worker cleanup sends hangup through foreground frame writer" {
     var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fds[1]);
     defer frame.deinit(std.testing.allocator);
     try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
-    var item = try protocol.decodeClientRemoteTerminalEmulatorItem(std.testing.allocator, frame.payload);
+    var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(std.testing.allocator, &frame);
     defer item.deinit(std.testing.allocator);
     try std.testing.expectEqual(protocol.TerminalEmulatorPayload{ .session_hangup_request = .{} }, item.payload.?);
 }
@@ -847,14 +855,13 @@ fn handlePendingWorkerClientFrame(
             try handlePendingWorkerTransportControl(pending_client, control);
             return .continue_reading;
         },
+        .terminal_open => |open| return try handlePendingWorkerOpen(terminal_worker, pending_client, open),
         .terminal_item => |*item| {
-            const item_payload = item.payload orelse {
+            _ = item.payload orelse {
                 try sendProtocolError(pending_client, "unexpected empty terminal stream item");
                 return .close;
             };
             switch (terminal_worker_protocol.classifyFirstTerminalItem(item)) {
-                .resize => return .continue_reading,
-                .open => return try handlePendingWorkerOpen(terminal_worker, pending_client, item_payload.open),
                 .session_hangup_request => {
                     handleSessionHangupRequest(terminal_worker);
                     return .close;
@@ -1311,7 +1318,7 @@ fn drainVisibleClientInput(terminal_worker: *TerminalWorker) void {
 
     switch (frame.message_type) {
         .client_remote => {
-            var item = protocol.decodeClientRemoteTerminalEmulatorItem(app_allocator.allocator(), frame.payload) catch {
+            var item = protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame) catch {
                 disconnectVisibleClient(terminal_worker);
                 return;
             };

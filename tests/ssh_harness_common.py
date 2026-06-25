@@ -28,13 +28,19 @@ from socket_harness import (
     DRAW,
     SESSION_READY,
     TERMINAL_STREAM_OPEN,
+    make_ssh_transport_acquire,
     pack_session_create,
     recv_draw_until,
     recv_frame,
     recv_until_message,
     send_frame,
+    send_client_remote_stream,
+    send_proxy_client_remote_open,
     send_hello,
+    set_pending_client_remote_transport,
+    set_terminal_transport_mode,
     sessh_pb,
+    TERMINAL_TRANSPORT_CLIENT_REMOTE,
 )
 from fake_ssh import write_fake_ssh
 from test_env import isolated_env
@@ -334,13 +340,7 @@ def run_sessh_until_stdout(args, env, needle, timeout=10.0):
 
 
 def send_ssh_transport_acquire(conn, host="test-host", bootstrap=True):
-    request = sessh_pb().ClientDaemonItem.SshTransportAcquire(host=host, bootstrap=bootstrap)
-    request.local_pid = os.getpid()
-    request.local_start_time = f"test-harness-{os.getpid()}"
-    frame = sessh_pb().Frame()
-    frame.client_daemon.ssh_transport_acquire.CopyFrom(request)
-    body = frame.SerializeToString()
-    conn.sendall(struct.pack(">I", len(body)) + body)
+    set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host=host, bootstrap=bootstrap))
 
 
 def recv_client_daemon_ssh_stderr(conn, timeout=30.0):

@@ -63,9 +63,23 @@ pub const VisibleClient = struct {
     }
 
     pub fn queueTerminalEmulatorFrame(self: *VisibleClient, payload: protocol.TerminalEmulatorPayload) !void {
-        const encoded = try protocol.encodeTerminalEmulatorItemPayload(app_allocator.allocator(), .{ .payload = payload });
-        defer app_allocator.allocator().free(encoded);
-        try self.writeFrame(.client_remote, encoded);
+        const envelope = try protocol.encodeClientRemoteEnvelopePayload(app_allocator.allocator(), protocol.clientRemoteEnvelopeContent());
+        defer app_allocator.allocator().free(envelope);
+        const attached = try protocol.encodeClientRemoteStreamFramePayload(
+            app_allocator.allocator(),
+            protocol.clientRemoteStreamPayloadFrame(0, .{ .payload = .{ .terminal_emulator = .{ .payload = payload } } }),
+        );
+        defer app_allocator.allocator().free(attached);
+        if (!self.sink.isInitialized()) return error.VisibleClientWriterMissing;
+        self.sink.frame().writeFrameWithAttachedBytesBounded(.{
+            .message_type = .client_remote,
+            .payload = envelope,
+            .attached_bytes = attached,
+            .max_pending_bytes = max_output_pending_bytes,
+        }) catch |err| switch (err) {
+            error.FrameSinkFull => return error.VisibleClientOutputQueueFull,
+            else => return err,
+        };
     }
 
     pub fn writeDaemonTunnelPayload(self: *VisibleClient, payload: protocol.DaemonTunnelPayload) !void {
@@ -165,9 +179,8 @@ pub const PendingWorkerClient = struct {
     }
 
     pub fn queueTerminalEmulatorFrame(self: *PendingWorkerClient, payload: protocol.TerminalEmulatorPayload) !void {
-        const encoded = try protocol.encodeTerminalEmulatorItemPayload(app_allocator.allocator(), .{ .payload = payload });
-        defer app_allocator.allocator().free(encoded);
-        try self.writeFrame(.client_remote, encoded);
+        if (!self.sink.isInitialized()) return error.PendingWorkerClientWriterMissing;
+        try self.sink.frame().writeTerminalEmulatorPayload(payload);
     }
 
     pub fn writeDaemonTunnelPayload(self: *PendingWorkerClient, payload: protocol.DaemonTunnelPayload) !void {

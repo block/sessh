@@ -52,11 +52,12 @@ pub const FrameWriteKind = union(enum) {
     hello_ok,
     hello_error,
     pong,
-    client_mux_envelope_open: struct {
-        client: *Client,
-        typed_open_bytes: []u8,
-    },
+    client_mux_envelope_open: *Client,
     client_to_daemon: *Client,
+    client_to_daemon_finish: struct {
+        client: *Client,
+        send_hangup: bool,
+    },
     proxy_ack,
     remote_process_recorded,
     cleanup_request,
@@ -67,14 +68,10 @@ pub const RemoteWriteKind = union(enum) {
     frame: FrameWriteKind,
 
     pub fn deinit(self: *RemoteWriteKind, allocator: std.mem.Allocator) void {
+        _ = allocator;
         switch (self.*) {
             .raw => {},
-            .frame => |*frame| switch (frame.*) {
-                .client_mux_envelope_open => |*open| {
-                    if (open.typed_open_bytes.len != 0) allocator.free(open.typed_open_bytes);
-                },
-                else => {},
-            },
+            .frame => {},
         }
         self.* = undefined;
     }
@@ -96,10 +93,12 @@ pub const ClientFrameWrites = struct {
     pub const Entry = struct {
         message_type: protocol.MessageType,
         payload: []u8,
+        attached_bytes: []u8 = &.{},
         kind: ClientWriteKind,
 
         pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
             allocator.free(self.payload);
+            if (self.attached_bytes.len != 0) allocator.free(self.attached_bytes);
             self.* = undefined;
         }
     };
@@ -126,27 +125,32 @@ pub const ClientFrameWrites = struct {
         self: *ClientFrameWrites,
         message_type: protocol.MessageType,
         payload: []const u8,
+        attached_bytes: []const u8,
         kind: ClientWriteKind,
     ) !void {
-        if (payload.len > max_client_pending_frame_payload_bytes or
-            self.pending_payload_bytes > max_client_pending_frame_payload_bytes - payload.len)
+        const queued_len = payload.len + attached_bytes.len;
+        if (queued_len > max_client_pending_frame_payload_bytes or
+            self.pending_payload_bytes > max_client_pending_frame_payload_bytes - queued_len)
         {
             return error.FrameSinkFull;
         }
         const owned_payload = try self.allocator.dupe(u8, payload);
         errdefer self.allocator.free(owned_payload);
+        const owned_attached = try self.allocator.dupe(u8, attached_bytes);
+        errdefer self.allocator.free(owned_attached);
         try self.pending.append(self.allocator, .{
             .message_type = message_type,
             .payload = owned_payload,
+            .attached_bytes = owned_attached,
             .kind = kind,
         });
-        self.pending_payload_bytes += payload.len;
+        self.pending_payload_bytes += queued_len;
     }
 
     pub fn popFirst(self: *ClientFrameWrites) ?Entry {
         if (self.pending.items.len == 0) return null;
         const entry = self.pending.orderedRemove(0);
-        self.pending_payload_bytes -= entry.payload.len;
+        self.pending_payload_bytes -= entry.payload.len + entry.attached_bytes.len;
         return entry;
     }
 };
@@ -159,9 +163,9 @@ test "pooled client frame queue enforces bounded pending payload bytes" {
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
 
-    try queue.appendFrame(.client_daemon, payload, .forwarded_from_daemon);
+    try queue.appendFrame(.client_daemon, payload, &.{}, .forwarded_from_daemon);
     try std.testing.expectEqual(max_client_pending_frame_payload_bytes, queue.pendingBytes());
-    try std.testing.expectError(error.FrameSinkFull, queue.appendFrame(.client_daemon, "x", .forwarded_from_daemon));
+    try std.testing.expectError(error.FrameSinkFull, queue.appendFrame(.client_daemon, "x", &.{}, .forwarded_from_daemon));
 
     var entry = queue.popFirst() orelse return error.ExpectedQueuedFrame;
     defer entry.deinit(std.testing.allocator);
@@ -196,6 +200,7 @@ pub const Client = struct {
     isolation_mode: pb.IsolationMode = .ISOLATION_MODE_PROCESS,
     remote_cleanup: ?RemoteCleanupIdentity = null,
     proxy_guid: guid_ref.FixedProxyGuid = .{},
+    initial_open: ?pb.ClientRemoteOpen = null,
 
     pub fn initReader(self: *Client, allocator: std.mem.Allocator) void {
         self.pending_frame_writes = ClientFrameWrites.init(allocator);
@@ -210,6 +215,7 @@ pub const Client = struct {
         string_list.freeOwned(allocator, self.send_env);
         client_env.deinit(allocator, &self.client_environment);
         if (self.remote_cleanup) |*remote| remote.deinit(allocator);
+        if (self.initial_open) |*initial_open| initial_open.deinit(allocator);
         self.* = undefined;
     }
 };

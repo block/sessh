@@ -44,8 +44,9 @@ message Frame {
     // Local client <-> local daemon API traffic. These frames are never
     // forwarded to the remote daemon.
     ClientDaemonItem client_daemon = 40;
-    // Logical visible-client <-> remote endpoint stream traffic.
-    ClientRemoteStreamFrame client_remote = 41;
+    // Logical visible-client <-> remote endpoint traffic forwarded by the
+    // local daemon.
+    ClientRemoteEnvelope client_remote = 41;
     // Local daemon <-> remote daemon tunnel traffic.
     DaemonTunnelItem daemon_tunnel = 42;
   }
@@ -215,34 +216,71 @@ message ClientDaemonItem {
 
 message ClientRemoteItem {
   oneof payload {
+    // Terminal-emulator payload for a stream that is already owned by a daemon
+    // tunnel or acquired local transport.
     TerminalEmulatorItem terminal_emulator = 1;
+    // Proxy-stream payload for a stream that is already owned by a daemon
+    // tunnel or acquired local transport.
     ProxyStreamItem proxy = 2;
   }
 }
 
-// Ordered logical client stream frame. On local client/daemon IPC this is
-// carried directly by Frame.client_remote. Across daemon-to-daemon tunnels it
-// is wrapped by MuxStreamFrame, which adds only the cross-machine stream ID.
-message ClientRemoteStreamFrame {
-  // Opens or resumes a client-originated stream. The terminal/proxy-specific
-  // open is a typed payload sent in Payload.item, so this shared open only
-  // reports the peer's durable receive index.
+message ClientRemoteOpen {
+  oneof payload {
+    TerminalEmulatorItem.Open terminal_emulator = 1;
+    ProxyStreamItem.Open proxy = 2;
+  }
+}
+
+// Local client/worker <-> local daemon forwarding envelope for one logical
+// client-remote stream. The local daemon translates open/content/eof/reset into
+// the daemon-tunnel mux layer when the peer is remote.
+message ClientRemoteEnvelope {
   message Open {
-    // First payload index this side still needs from the peer.
-    uint64 recv_next_index = 1;
+    ClientDaemonItem.SshTransportAcquire transport = 1;
+    ClientRemoteOpen request = 2;
   }
 
-  // Accepts a stream open and reports the acceptor's receive state. This is not
-  // a required round-trip barrier; peers may pipeline payload after open when
-  // they already know the peer's receive index.
   message OpenOk {
+  }
+
+  // The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+  message Content {
+  }
+
+  message Eof {
+  }
+
+  message Reset {
+    string code = 1;
+    string message = 2;
+    optional string hint = 3;
+  }
+
+  oneof message {
+    Open open = 1;
+    OpenOk open_ok = 2;
+    Content content = 3;
+    Eof eof = 4;
+    Reset reset = 5;
+  }
+}
+
+// Ordered resumable stream of client-remote items. Envelopes own open,
+// lifecycle, and backpressure controls; this message only owns item ordering,
+// replay, and acknowledgements.
+message ClientRemoteStream {
+  message Resume {
     uint64 recv_next_index = 1;
   }
 
-  // Ordered durable payload. `index` is a payload item index within this
-  // logical stream, not a byte offset. The first typed payload after Open uses
-  // index 0, and each subsequent Payload increments by 1 regardless of item
-  // size.
+  message ResumeOk {
+    uint64 recv_next_index = 1;
+  }
+
+  // Ordered durable payload. `index` is a payload item index, not a byte offset.
+  // The first typed payload uses index 0, and each subsequent Payload
+  // increments by 1 regardless of item size.
   message Payload {
     uint64 index = 1;
     ClientRemoteItem item = 2;
@@ -253,29 +291,11 @@ message ClientRemoteStreamFrame {
     uint64 recv_next_index = 1;
   }
 
-  // Graceful end of this peer's outbound direction for the stream. The final
-  // index is the first payload index after the last payload item, so EOF can be
-  // acknowledged and replayed idempotently after reconnect.
-  message Eof {
-    uint64 final_index = 1;
-  }
-
-  // Abrupt stream termination, analogous to TCP RST or HTTP/2 RST_STREAM.
-  // Graceful terminal session exit is sent as terminal-emulator payload before
-  // Eof.
-  message Reset {
-    string code = 1;
-    string message = 2;
-    optional string hint = 3;
-  }
-
   oneof message {
-    Open open = 1;
-    OpenOk open_ok = 2;
+    Resume resume = 1;
+    ResumeOk resume_ok = 2;
     Payload payload = 3;
     Ack ack = 4;
-    Eof eof = 5;
-    Reset reset = 6;
   }
 }
 
@@ -289,13 +309,46 @@ message DaemonTunnelItem {
   message Pong {
   }
 
-  // One logical stream frame inside the daemon-to-daemon SSH tunnel. This is
-  // only the mux envelope: it names the client-originated logical stream on the
-  // shared tunnel. ClientRemoteStreamFrame carries the stream lifecycle,
-  // sequencing, EOF, reset, and typed terminal/proxy payload.
-  message MuxStreamFrame {
+  // One logical stream envelope inside the daemon-to-daemon SSH tunnel. The shared SSH
+  // connection cannot expose per-stream fd EOF/reset/backpressure, so stream
+  // lifecycle and mux credit live here. Opening a stream grants both sides the
+  // implementation default initial credit; WindowUpdate extends that credit.
+  message MuxEnvelope {
+    message Open {
+      ClientRemoteOpen request = 1;
+    }
+
+    message OpenOk {
+    }
+
+    message WindowUpdate {
+      uint64 credit_bytes = 1;
+    }
+
+    // The encoded ClientRemoteStream is carried as Frame.attached RAW bytes.
+    message Content {
+    }
+
+    // Graceful end of this peer's outbound direction for the mux envelope.
+    message Eof {
+    }
+
+    // Abrupt mux envelope termination, analogous to TCP RST or HTTP/2 RST_STREAM.
+    message Reset {
+      string code = 1;
+      string message = 2;
+      optional string hint = 3;
+    }
+
     uint64 client_stream_id = 1;
-    ClientRemoteStreamFrame frame = 2;
+    oneof message {
+      Open open = 2;
+      OpenOk open_ok = 3;
+      Content content = 4;
+      WindowUpdate window_update = 5;
+      Eof eof = 6;
+      Reset reset = 7;
+    }
   }
 
   // Opaque identity for a remote process or resource owner that the remote
@@ -348,7 +401,7 @@ message DaemonTunnelItem {
   oneof payload {
     Ping ping = 1;
     Pong pong = 2;
-    MuxStreamFrame mux_stream = 10;
+    MuxEnvelope mux_envelope = 10;
     RemoteProcessStarted remote_process_started = 20;
     RemoteProcessRecorded remote_process_recorded = 21;
     RemoteProcessCleanupRequest remote_process_cleanup_request = 22;
@@ -357,9 +410,10 @@ message DaemonTunnelItem {
 }
 
 // Ordered terminal-emulator protocol item. It is the typed payload inside
-// ClientRemoteStreamFrame.Payload.item.
+// ClientRemoteStream.Payload.item.
 message TerminalEmulatorItem {
-  // Terminal-emulator open details for a client/daemon connection or mux stream.
+  // Terminal-emulator open details carried by ClientRemoteEnvelope.Open or
+  // MuxEnvelope.Open.
   message Open {
     // Durable session GUID.
     string session_guid = 1;
@@ -460,7 +514,9 @@ message TerminalEmulatorItem {
     uint64 input_seq = 1;
   }
 
-  // Current terminal size for this visible client connection.
+  // Current terminal size for this visible client connection. Standalone
+  // Resize items are valid only after Open has established the stream; the
+  // initial size is carried by Open.resize.
   message Resize {
     // Rows visible in the local terminal. The terminal worker bounds
     // this to u16.
@@ -584,7 +640,6 @@ message TerminalEmulatorItem {
   }
 
   oneof payload {
-    Open open = 1;
     Input input = 2;
     InputAck input_ack = 3;
     Resize resize = 4;
@@ -599,19 +654,33 @@ message TerminalEmulatorItem {
 }
 
 // Ordered proxy byte-stream item. It is the typed payload inside
-// ClientRemoteStreamFrame.Payload.item. Data is index-free here; payload indexes
-// live in ClientRemoteStreamFrame.Payload.
+// ClientRemoteStream.Payload.item. ClientRemoteStream indexes order
+// proxy items; proxy data and ACKs carry byte cursors for stream resumption.
 message ProxyStreamItem {
-  // Proxy byte-stream open details. When muxed, this is sent as the first
-  // typed proxy payload after ClientRemoteStreamFrame.Open at payload index 0.
+  // Proxy byte-stream open details carried by ClientRemoteEnvelope.Open or
+  // MuxEnvelope.Open.
   message Open {
     string proxy_guid = 1;
     string proxy_host = 2;
     uint32 proxy_port = 3;
   }
 
+  // One byte range in the proxy stream. Retransmitted data is idempotent:
+  // receivers trim bytes before recv_next_byte and require the rest to continue
+  // exactly at that cursor.
+  message Data {
+    uint64 offset = 1;
+    bytes chunk = 2;
+  }
+
+  // First byte not yet delivered to the local sink. This is intentionally a
+  // byte cursor, not a ClientRemoteStream payload index.
+  message Ack {
+    uint64 recv_next_byte = 1;
+  }
+
   oneof payload {
-    Open open = 1;
-    bytes data = 2;
+    Data data = 2;
+    Ack ack = 3;
   }
 }

@@ -93,6 +93,7 @@ pub fn registerFromDaemon(options: Registration) !void {
         .daemon_dispatcher = daemon_dispatcher,
         .client_fd = pooled_fd.take(),
         .request = transport_request,
+        .initial_open = protocol.clientRemoteOpenProxy(proxy_open),
     });
     try Adapter.register(.{
         .allocator = allocator,
@@ -172,6 +173,9 @@ const Adapter = struct {
     frame_write_closed: bool = false,
     frame_write_shutdown_requested: bool = false,
     raw_shutdown_requested: bool = false,
+    outbound_next_byte: u64 = 0,
+    inbound_next_byte: u64 = 0,
+    pending_raw_delivery_len: usize = 0,
 
     fn register(options: AdapterRegistration) !void {
         const adapter = try options.allocator.create(Adapter);
@@ -195,8 +199,7 @@ const Adapter = struct {
             .allocator = options.allocator,
             .fd = options.framed_fd,
         });
-        try adapter.queueProxyItem(protocol.proxyStreamItem(.{ .open = options.proxy_open }));
-        adapter.task = dispatcher.dispatchTask(Adapter, options.allocator, adapter, run);
+        adapter.task = dispatcher.initTask(Adapter, options.allocator, adapter, run);
         adapter.task.setSourceReadiness(.any);
         try adapter.configure(options.daemon_dispatcher);
         owns_adapter = false;
@@ -261,6 +264,11 @@ const Adapter = struct {
     fn drainSinks(self: *Adapter) !void {
         if (self.raw_sink.hasPendingWrite()) _ = try self.raw_sink.byte().writeReady();
         if (self.frame_sink.hasPendingWrite()) _ = try self.frame_sink.frame().writeReady();
+        if (self.pending_raw_delivery_len != 0 and !self.raw_sink.hasPendingWrite()) {
+            self.inbound_next_byte +|= @as(u64, @intCast(self.pending_raw_delivery_len));
+            self.pending_raw_delivery_len = 0;
+            try self.queueProxyItem(protocol.proxyStreamAckItem(self.inbound_next_byte));
+        }
         self.closeRawWriteIfReady();
         self.closeFrameWriteIfReady();
     }
@@ -270,7 +278,8 @@ const Adapter = struct {
         const read = self.raw_source.readBytes() orelse return;
         switch (read) {
             .bytes => |bytes| {
-                try self.queueProxyItem(protocol.proxyStreamItem(.{ .data = bytes }));
+                try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
+                self.outbound_next_byte +|= @as(u64, @intCast(bytes.len));
             },
             .eof => {
                 self.raw_read_closed = true;
@@ -309,25 +318,37 @@ const Adapter = struct {
                 return;
             },
         }
-        var item = try protocol.decodeClientRemoteProxyStreamItem(self.allocator, owned_frame.payload);
+        var item = try protocol.decodeClientRemoteProxyStreamItemFrame(self.allocator, &owned_frame);
         defer item.deinit(self.allocator);
         const payload = item.payload orelse {
             self.closeBothDirections();
             return;
         };
         switch (payload) {
-            .data => |bytes| {
-                try self.raw_sink.byte().writeBytes(bytes);
+            .data => |data| {
+                if (data.offset > self.inbound_next_byte) {
+                    self.closeBothDirections();
+                    return;
+                }
+                var chunk = data.chunk;
+                if (data.offset < self.inbound_next_byte) {
+                    const already_delivered: usize = @intCast(self.inbound_next_byte - data.offset);
+                    if (already_delivered >= chunk.len) {
+                        try self.queueProxyItem(protocol.proxyStreamAckItem(self.inbound_next_byte));
+                        return;
+                    }
+                    chunk = chunk[already_delivered..];
+                }
+                try self.raw_sink.byte().writeBytes(chunk);
+                self.pending_raw_delivery_len = chunk.len;
             },
-            .open => self.closeBothDirections(),
+            .ack => {},
         }
     }
 
     fn queueProxyItem(self: *Adapter, item: pb.ProxyStreamItem) !void {
         if (item.payload == null) return error.StreamUnexpectedFrame;
-        const payload = try protocol.encodeProxyStreamItemPayload(self.allocator, item);
-        defer self.allocator.free(payload);
-        try self.frame_sink.frame().writeFrame(.client_remote, payload);
+        try self.frame_sink.frame().writeClientRemotePayload(.{ .proxy = item });
     }
 
     fn closeRawWriteIfReady(self: *Adapter) void {
