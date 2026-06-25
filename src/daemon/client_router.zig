@@ -177,23 +177,27 @@ fn readPeerHello(
     var frame = (try readReadyClientFrame(context)) orelse return .done;
     defer frame.deinit(allocator);
     if (frame.message_type != .hello_request) {
-        try writeHelloError(context, .{
+        const err = helloError(.{
             .code = "PROTOCOL_ERROR",
             .message = "expected HELLO_REQUEST",
         });
+        try context.sink.writeEncoded(protocol.helloMessageType(err), err);
         return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
     }
     var peer_hello = try protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload);
     defer peer_hello.deinit(allocator);
     if (!daemon_handshake.helloRequestIsCompatible(peer_hello)) {
-        try writeHelloError(context, .{
+        const err = helloError(.{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
         });
+        try context.sink.writeEncoded(protocol.helloMessageType(err), err);
         return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
     }
-    try writeHelloOk(context);
-    try writeHelloRequest(context);
+    const ok = hpb.HelloOk{};
+    try context.sink.writeEncoded(protocol.helloMessageType(ok), ok);
+    const request = helloRequest();
+    try context.sink.writeEncoded(protocol.helloMessageType(request), request);
     try context.read_peer_reply_task.schedule(daemon_dispatcher);
     return .done;
 }
@@ -444,30 +448,20 @@ fn finishInitialProtocolError(
     return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
 }
 
-fn writeHelloRequest(context: *ClientContext) !void {
-    const payload = try protocol.encodePayload(context.allocator, hpb.HelloRequest{
+fn helloRequest() hpb.HelloRequest {
+    return .{
         .protocol_major = core_config.protocol_major,
         .protocol_minor = core_config.protocol_minor,
         .version = core_config.version,
-    });
-    defer context.allocator.free(payload);
-    try context.sink.writeFrame(.hello_request, payload);
+    };
 }
 
-fn writeHelloOk(context: *ClientContext) !void {
-    const payload = try protocol.encodePayload(context.allocator, hpb.HelloOk{});
-    defer context.allocator.free(payload);
-    try context.sink.writeFrame(.hello_ok, payload);
-}
-
-fn writeHelloError(context: *ClientContext, info: protocol.ErrorInfo) !void {
-    const payload = try protocol.encodePayload(context.allocator, hpb.HelloError{
+fn helloError(info: protocol.ErrorInfo) hpb.HelloError {
+    return .{
         .code = info.code,
         .message = info.message,
         .hint = info.hint,
-    });
-    defer context.allocator.free(payload);
-    try context.sink.writeFrame(.hello_error, payload);
+    };
 }
 
 fn writeError(context: *ClientContext, info: protocol.ErrorInfo) !void {
@@ -510,11 +504,7 @@ test "peer hello task schedules peer reply task" {
     defer context.deinitDispatcherState();
     try context.read_peer_hello_task.schedule(&d);
 
-    const hello = try protocol.encodePayload(allocator, hpb.HelloRequest{
-        .protocol_major = core_config.protocol_major,
-        .protocol_minor = core_config.protocol_minor,
-        .version = core_config.version,
-    });
+    const hello = try protocol.encodePayload(allocator, helloRequest());
     defer allocator.free(hello);
     try protocol_test_helpers.sendFrameBlocking(socket_pair[1], .hello_request, hello);
 

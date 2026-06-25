@@ -16,6 +16,7 @@ pub const decodePayload = frame.decodePayload;
 pub const encodeFrame = frame.encodeFrame;
 pub const encodeFrameWithAttachedKindAndBytes = frame.encodeFrameWithAttachedKindAndBytes;
 pub const frameCanCarryScmRightsFd = frame.frameCanCarryScmRightsFd;
+pub const helloMessageType = frame.helloMessageType;
 pub const messageLenFromHeader = frame.messageLenFromHeader;
 pub const decodeMessageEnvelopeAlloc = frame.decodeMessageEnvelopeAlloc;
 

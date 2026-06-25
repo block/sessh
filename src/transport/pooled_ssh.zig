@@ -627,13 +627,33 @@ fn startPooledSshTransportHandshake(
         .frame,
     );
     sendPooledSshTransportConnectionEvent(daemon_dispatcher, transport, .{ .daemon_connecting = .{} });
-    const payload = try protocol.encodePayload(transport.allocator, protocol.hpb.HelloRequest{
+    const request = helloRequest();
+    try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(request), request, pooledHelloWriteKind(request));
+}
+
+fn helloRequest() protocol.hpb.HelloRequest {
+    return .{
         .protocol_major = config.protocol_major,
         .protocol_minor = config.protocol_minor,
         .version = config.version,
-    });
-    defer transport.allocator.free(payload);
-    try startPooledSshTransportRemoteFrameWrite(transport, daemon_dispatcher, .{ .message_type = .hello_request, .payload = payload, .kind = .hello_request });
+    };
+}
+
+fn helloError(info: protocol.ErrorInfo) protocol.hpb.HelloError {
+    return .{
+        .code = info.code,
+        .message = info.message,
+        .hint = info.hint,
+    };
+}
+
+fn pooledHelloWriteKind(message: anytype) PooledSshTransportFrameWriteKind {
+    return switch (@TypeOf(message)) {
+        protocol.hpb.HelloRequest => .hello_request,
+        protocol.hpb.HelloOk => .hello_ok,
+        protocol.hpb.HelloError => .hello_error,
+        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.HelloError"),
+    };
 }
 
 fn readPooledSshTransportHandshake(
@@ -693,15 +713,15 @@ fn handlePooledSshTransportHandshakeFrame(
                 var peer_hello = try protocol.decodePayload(protocol.hpb.HelloRequest, transport.allocator, frame.payload);
                 defer peer_hello.deinit(transport.allocator);
                 if (!protocol.helloRequestIsCompatible(peer_hello, config.min_protocol_major, config.min_protocol_minor)) {
-                    try startPooledSshTransportRemoteHelloError(transport, daemon_dispatcher, .{
+                    const err = helloError(.{
                         .code = "VERSION_MISMATCH",
                         .message = "sesshd is incompatible with this client",
                     });
+                    try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(err), err, pooledHelloWriteKind(err));
                     return;
                 }
-                const payload = try protocol.encodePayload(transport.allocator, protocol.hpb.HelloOk{});
-                defer transport.allocator.free(payload);
-                try startPooledSshTransportRemoteFrameWrite(transport, daemon_dispatcher, .{ .message_type = .hello_ok, .payload = payload, .kind = .hello_ok });
+                const ok = protocol.hpb.HelloOk{};
+                try startPooledSshTransportRemoteEncoded(transport, daemon_dispatcher, protocol.helloMessageType(ok), ok, pooledHelloWriteKind(ok));
             },
             .daemon_tunnel => {
                 _ = try handlePooledTransportControlFrame(daemon_dispatcher, transport, frame);
@@ -1103,18 +1123,20 @@ fn startPooledSshTransportRemoteFrameWrite(
     try queuePooledSshTransportRemoteBytes(transport, daemon_dispatcher, frame_bytes, .{ .frame = request.kind });
 }
 
-fn startPooledSshTransportRemoteHelloError(
+fn startPooledSshTransportRemoteEncoded(
     transport: *PooledSshTransport,
     daemon_dispatcher: *dispatcher.Dispatcher,
-    info: protocol.ErrorInfo,
+    message_type: protocol.MessageType,
+    message: anytype,
+    kind: PooledSshTransportFrameWriteKind,
 ) !void {
-    const payload = try protocol.encodePayload(transport.allocator, protocol.hpb.HelloError{
-        .code = info.code,
-        .message = info.message,
-        .hint = info.hint,
-    });
+    const payload = try protocol.encodePayload(transport.allocator, message);
     defer transport.allocator.free(payload);
-    try startPooledSshTransportRemoteFrameWrite(transport, daemon_dispatcher, .{ .message_type = .hello_error, .payload = payload, .kind = .hello_error });
+    try startPooledSshTransportRemoteFrameWrite(transport, daemon_dispatcher, .{
+        .message_type = message_type,
+        .payload = payload,
+        .kind = kind,
+    });
 }
 
 const PooledRemoteFrameBytesRequest = struct {

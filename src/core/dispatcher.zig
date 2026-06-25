@@ -384,6 +384,10 @@ pub const Sink = struct {
         try self.frame().writeFrame(message_type, payload);
     }
 
+    pub fn writeEncoded(self: Sink, message_type: protocol.MessageType, message: anytype) !void {
+        try self.frame().writeEncoded(message_type, message);
+    }
+
     pub fn writeOwnedFrame(self: Sink, owned_frame: *protocol.OwnedFrame) !void {
         try self.frame().writeOwnedFrame(owned_frame);
     }

@@ -11,48 +11,20 @@ const foreground_frame_io = @import("../transport/foreground_frame_io.zig");
 
 const hpb = protocol.hpb;
 
-fn sendHelloRequestForeground(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !void {
-    const payload = try protocol.encodePayload(allocator, hpb.HelloRequest{
+fn helloRequest() hpb.HelloRequest {
+    return .{
         .protocol_major = config.protocol_major,
         .protocol_minor = config.protocol_minor,
         .version = config.version,
-    });
-    defer allocator.free(payload);
-    try foreground_frame_io.writeFrame(.{
-        .blocking = blocking,
-        .allocator = allocator,
-        .fd = fd,
-        .message_type = .hello_request,
-        .payload = payload,
-    });
+    };
 }
 
-fn sendHelloOkForeground(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !void {
-    const payload = try protocol.encodePayload(allocator, hpb.HelloOk{});
-    defer allocator.free(payload);
-    try foreground_frame_io.writeFrame(.{
-        .blocking = blocking,
-        .allocator = allocator,
-        .fd = fd,
-        .message_type = .hello_ok,
-        .payload = payload,
-    });
-}
-
-fn sendHelloErrorForeground(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t, info: protocol.ErrorInfo) !void {
-    const payload = try protocol.encodePayload(allocator, hpb.HelloError{
+fn helloError(info: protocol.ErrorInfo) hpb.HelloError {
+    return .{
         .code = info.code,
         .message = info.message,
         .hint = info.hint,
-    });
-    defer allocator.free(payload);
-    try foreground_frame_io.writeFrame(.{
-        .blocking = blocking,
-        .allocator = allocator,
-        .fd = fd,
-        .message_type = .hello_error,
-        .payload = payload,
-    });
+    };
 }
 
 pub fn helloRequestIsCompatible(hello: hpb.HelloRequest) bool {
@@ -64,7 +36,8 @@ pub fn helloRequestIsCompatible(hello: hpb.HelloRequest) bool {
 // shape, but route all frame IO through the shared foreground helpers so this
 // setup-only poll loop stays explicit and auditable.
 pub fn initiateForegroundClientHandshake(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !void {
-    try sendHelloRequestForeground(blocking, allocator, fd);
+    const request = helloRequest();
+    try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(request), request);
     var hello_error = try readHelloReply(blocking, allocator, fd);
     defer if (hello_error) |*err| err.deinit(allocator);
     if (hello_error) |err| {
@@ -74,13 +47,15 @@ pub fn initiateForegroundClientHandshake(blocking: core_blocking.Blocking, alloc
     var peer_hello = try readHelloRequest(blocking, allocator, fd);
     defer peer_hello.deinit(allocator);
     if (!helloRequestIsCompatible(peer_hello)) {
-        try sendHelloErrorForeground(blocking, allocator, fd, .{
+        const err = helloError(.{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
         });
+        try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(err), err);
         return error.VersionMismatch;
     }
-    try sendHelloOkForeground(blocking, allocator, fd);
+    const ok = hpb.HelloOk{};
+    try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(ok), ok);
 }
 
 fn readHelloRequest(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !hpb.HelloRequest {
@@ -90,10 +65,11 @@ fn readHelloRequest(blocking: core_blocking.Blocking, allocator: std.mem.Allocat
         switch (frame.message_type) {
             .hello_request => return protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload),
             else => {
-                try sendHelloErrorForeground(blocking, allocator, fd, .{
+                const err = helloError(.{
                     .code = "PROTOCOL_ERROR",
                     .message = "expected HELLO_REQUEST",
                 });
+                try foreground_frame_io.writeEncoded(blocking, allocator, fd, protocol.helloMessageType(err), err);
                 return error.UnexpectedFrame;
             },
         }
@@ -151,8 +127,10 @@ test "foreground client handshake uses hello exchange" {
             defer client_hello.deinit(std.testing.allocator);
             if (client_hello.message_type != .hello_request) return error.UnexpectedFrame;
 
-            try sendHelloOkForeground(peer.blocking, std.testing.allocator, peer.fd);
-            try sendHelloRequestForeground(peer.blocking, std.testing.allocator, peer.fd);
+            const ok = hpb.HelloOk{};
+            try foreground_frame_io.writeEncoded(peer.blocking, std.testing.allocator, peer.fd, protocol.helloMessageType(ok), ok);
+            const request = helloRequest();
+            try foreground_frame_io.writeEncoded(peer.blocking, std.testing.allocator, peer.fd, protocol.helloMessageType(request), request);
 
             var client_ok = try protocol_test_helpers.readFrameForTest(std.testing.allocator, peer.fd);
             defer client_ok.deinit(std.testing.allocator);

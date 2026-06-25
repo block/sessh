@@ -76,6 +76,24 @@ pub fn writeFrame(options: WriteOptions) !void {
     try options.blocking.writeAll(options.fd, frame);
 }
 
+pub fn writeEncoded(
+    blocking: core_blocking.Blocking,
+    allocator: std.mem.Allocator,
+    fd: c.fd_t,
+    message_type: protocol.MessageType,
+    message: anytype,
+) !void {
+    const payload = try protocol.encodePayload(allocator, message);
+    defer allocator.free(payload);
+    try writeFrame(.{
+        .blocking = blocking,
+        .allocator = allocator,
+        .fd = fd,
+        .message_type = message_type,
+        .payload = payload,
+    });
+}
+
 pub const AttachedWriteOptions = struct {
     blocking: core_blocking.Blocking,
     allocator: std.mem.Allocator,

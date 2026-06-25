@@ -558,6 +558,16 @@ pub const FrameSink = struct {
         try self.appendEntry(entry, null);
     }
 
+    pub fn writeEncoded(
+        self: *FrameSink,
+        message_type: protocol.MessageType,
+        message: anytype,
+    ) !void {
+        const payload = try protocol.encodePayload(self.allocator, message);
+        defer self.allocator.free(payload);
+        try self.writeFrame(message_type, payload);
+    }
+
     pub fn writeFrameBounded(self: *FrameSink, request: BoundedFrameWrite) !void {
         var entry = try FrameSinkEntry.initFrame(self.allocator, request.message_type, request.payload);
         errdefer entry.deinit();

@@ -28,6 +28,15 @@ pub const MessageType = enum {
     daemon_tunnel,
 };
 
+pub fn helloMessageType(message: anytype) MessageType {
+    return switch (@TypeOf(message)) {
+        hpb.HelloRequest => .hello_request,
+        hpb.HelloOk => .hello_ok,
+        hpb.HelloError => .hello_error,
+        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.HelloError"),
+    };
+}
+
 pub const frame_header_len = 4;
 
 pub const OwnedFrame = struct {
