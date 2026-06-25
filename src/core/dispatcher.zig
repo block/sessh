@@ -316,12 +316,6 @@ const SinkKind = enum {
 
 const SinkSlots = slot_holder.SlotHolder(SinkStorage);
 
-pub const FinalWriteStatus = union(enum) {
-    pending,
-    drained,
-    failed: anyerror,
-};
-
 /// Stable handle to one Dispatcher-owned output object.
 ///
 /// As with Source, callers get sinks from the Dispatcher rather than building
@@ -370,18 +364,6 @@ pub const Sink = struct {
     pub fn takeWriteError(self: Sink) ?anyerror {
         const storage = sinkStorage(self) orelse return null;
         return storage.takeWriteError();
-    }
-
-    /// Status helper for tasks that have queued their last write.
-    ///
-    /// Pair this with `DispatchTask.requireSinkDrain()`: `.pending` means keep
-    /// waiting, `.drained` means it is safe to close normally, and `.failed`
-    /// means the sink can no longer make progress and should be closed or
-    /// escalated.
-    pub fn finalWriteStatus(self: Sink) FinalWriteStatus {
-        if (self.takeWriteError()) |err| return .{ .failed = err };
-        if (self.hasPendingWrite()) return .pending;
-        return .drained;
     }
 
     pub fn descriptor(self: Sink) ?c.fd_t {
@@ -459,10 +441,6 @@ pub const ByteSink = struct {
 
     pub fn takeWriteError(self: ByteSink) ?anyerror {
         return self.ptr().takeWriteError();
-    }
-
-    pub fn finalWriteStatus(self: ByteSink) FinalWriteStatus {
-        return self.sink.finalWriteStatus();
     }
 
     pub fn descriptor(self: ByteSink) ?c.fd_t {
@@ -616,10 +594,6 @@ pub const FrameSink = struct {
 
     pub fn takeWriteError(self: FrameSink) ?anyerror {
         return self.ptr().takeWriteError();
-    }
-
-    pub fn finalWriteStatus(self: FrameSink) FinalWriteStatus {
-        return self.sink.finalWriteStatus();
     }
 
     pub fn descriptor(self: FrameSink) ?c.fd_t {

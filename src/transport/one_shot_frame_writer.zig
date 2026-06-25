@@ -81,15 +81,8 @@ const OneShotFrameWriter = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        // Keep ownership of the fd until the encoded frame is completely
-        // flushed or the sink can no longer make progress.
-        switch (self.sink.finalWriteStatus()) {
-            .pending => return .pending,
-            .drained, .failed => {
-                self.close();
-                return .done;
-            },
-        }
+        self.close();
+        return .done;
     }
 };
 

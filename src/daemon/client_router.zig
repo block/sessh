@@ -178,7 +178,7 @@ fn readPeerHello(
             .message = "expected HELLO_REQUEST",
         };
         try context.sink.writeEncoded(protocol.helloMessageType(err), err);
-        return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
+        return scheduleDaemonClientCloseAfterFinalWrite(context, daemon_dispatcher);
     }
     var peer_hello = try protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload);
     defer peer_hello.deinit(allocator);
@@ -188,7 +188,7 @@ fn readPeerHello(
             .message = "sesshd is incompatible with this client",
         };
         try context.sink.writeEncoded(protocol.helloMessageType(err), err);
-        return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
+        return scheduleDaemonClientCloseAfterFinalWrite(context, daemon_dispatcher);
     }
     const ok = hpb.HelloOk{};
     try context.sink.writeEncoded(protocol.helloMessageType(ok), ok);
@@ -217,7 +217,7 @@ fn readPeerReply(
             try context.read_initial_request_task.schedule(daemon_dispatcher);
             return .done;
         },
-        .hello_error => return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher),
+        .hello_error => return scheduleDaemonClientCloseAfterFinalWrite(context, daemon_dispatcher),
         else => return error.UnexpectedFrame,
     }
 }
@@ -258,21 +258,12 @@ fn finishFailedDaemonClientTask(context: *ClientContext, err: anyerror) dispatch
     return .done;
 }
 
-fn finishDaemonClientAfterFinalWrite(
+fn scheduleDaemonClientCloseAfterFinalWrite(
     context: *ClientContext,
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !dispatch_io.DispatchTaskStatus {
-    switch (context.sink.finalWriteStatus()) {
-        .pending => {
-            try context.close_after_final_write_task.schedule(daemon_dispatcher);
-            return .done;
-        },
-        .drained => {
-            closeDaemonClient(context, .silent);
-            return .done;
-        },
-        .failed => |err| return err,
-    }
+    try context.close_after_final_write_task.schedule(daemon_dispatcher);
+    return .done;
 }
 
 fn closeDaemonClientAfterFinalWrite(
@@ -280,13 +271,8 @@ fn closeDaemonClientAfterFinalWrite(
     _: *dispatcher.Dispatcher,
     _: *dispatcher.DispatchTask,
 ) !dispatch_io.DispatchTaskStatus {
-    switch (context.sink.finalWriteStatus()) {
-        .pending => return .pending,
-        .drained, .failed => {
-            closeDaemonClient(context, .silent);
-            return .done;
-        },
-    }
+    closeDaemonClient(context, .silent);
+    return .done;
 }
 
 // Daemon tunnel frames may be short-lived control messages or the first frame
@@ -445,7 +431,7 @@ fn finishInitialProtocolError(
     message: []const u8,
 ) !dispatch_io.DispatchTaskStatus {
     try context.sink.writeProtocolError(message);
-    return finishDaemonClientAfterFinalWrite(context, daemon_dispatcher);
+    return scheduleDaemonClientCloseAfterFinalWrite(context, daemon_dispatcher);
 }
 
 test "peer hello task schedules peer reply task" {
@@ -519,7 +505,7 @@ test "daemon client final write task flushes final error and closes" {
     errdefer if (context_open) context.deinit();
 
     try context.sink.writeProtocolError("bad request");
-    try std.testing.expectEqual(dispatch_io.DispatchTaskStatus.done, try finishDaemonClientAfterFinalWrite(context, &d));
+    try std.testing.expectEqual(dispatch_io.DispatchTaskStatus.done, try scheduleDaemonClientCloseAfterFinalWrite(context, &d));
     try std.testing.expect(context.close_after_final_write_task.isScheduled());
 
     try std.testing.expectEqual(dispatcher.LoopExit.implicit, try d.loopForBlocking());
