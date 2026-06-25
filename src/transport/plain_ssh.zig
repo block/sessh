@@ -102,7 +102,7 @@ const ProxyClientControl = struct {
                 self.closeControl();
                 return;
             }) {
-                .blocked, .progress => return,
+                .not_ready, .progress => return,
                 .eof, .truncated_frame => {
                     self.closeControl();
                     return;

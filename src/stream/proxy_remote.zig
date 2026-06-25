@@ -218,6 +218,11 @@ pub fn activeCount() usize {
     return processes.items.len;
 }
 
+pub fn registeredProcessAlive(guid: []const u8) bool {
+    pruneExited();
+    return lookup(guid) != null;
+}
+
 fn connectProcess(control: *const Process) !c.fd_t {
     return connectProcessPath(control.endpoint.socket_path);
 }

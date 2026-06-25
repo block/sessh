@@ -136,6 +136,7 @@ const BridgeFramePipe = struct {
 
     fn schedule(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !void {
         self.task = dispatcher.initTask(BridgeFramePipe, self.allocator, self, runBridgeFramePipeTask);
+        self.task.setSourceReadiness(.any);
         try self.task.requireSource(self.source);
         try self.task.requireSinkCapacity(self.sink);
         try self.task.schedule(stdio_dispatcher);
@@ -146,25 +147,14 @@ const BridgeFramePipe = struct {
             stdio_dispatcher.stop();
             return .done;
         }
-        switch (self.source.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                stdio_dispatcher.stop();
-                return .done;
-            },
-            else => return err,
-        }) {
-            .blocked => return .pending,
-            .eof => {
-                stdio_dispatcher.stop();
-                return .done;
-            },
-            .frame => |frame_value| {
-                var owned_frame = frame_value;
-                defer owned_frame.deinit(self.allocator);
-                try self.writeFrame(&owned_frame);
-                return .pending;
-            },
+        if (self.source.eof()) {
+            stdio_dispatcher.stop();
+            return .done;
         }
+        var owned_frame = try self.source.readFrame();
+        defer owned_frame.deinit(self.allocator);
+        try self.writeFrame(&owned_frame);
+        return .pending;
     }
 
     fn writeFrame(self: *BridgeFramePipe, owned_frame: *protocol.OwnedFrame) !void {

@@ -184,6 +184,7 @@ const DaemonLogSubscriber = struct {
                 self,
                 handleDaemonLogEvent,
             );
+            self.task.setSourceReadiness(.any);
             try self.task.requireSource(self.source);
             try self.task.requireSinkCapacity(self.sink);
         }
@@ -225,23 +226,17 @@ fn handleDaemonLogEvent(
         subscriber.stop(err);
         return .done;
     }
-    while (true) {
-        switch (try subscriber.source.readFrame()) {
-            .blocked => return .pending,
-            .frame => |frame| {
-                var owned_frame = frame;
-                defer owned_frame.deinit(subscriber.allocator);
-                subscriber.handleFrame(&owned_frame) catch |err| {
-                    subscriber.stop(err);
-                    return .done;
-                };
-            },
-            .eof => {
-                subscriber.stop(null);
-                return .done;
-            },
-        }
+    if (subscriber.source.eof()) {
+        subscriber.stop(null);
+        return .done;
     }
+    var owned_frame = try subscriber.source.readFrame();
+    defer owned_frame.deinit(subscriber.allocator);
+    subscriber.handleFrame(&owned_frame) catch |err| {
+        subscriber.stop(err);
+        return .done;
+    };
+    return .pending;
 }
 
 fn daemonLogLine(allocator: std.mem.Allocator, unix_ms: i64, message: []const u8) ![]u8 {

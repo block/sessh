@@ -129,21 +129,88 @@ pub const TerminalWorkerHandle = struct {
 };
 
 // Dispatcher-owned terminal worker for process-mode/shared-daemon placement.
-// Its fd task covers the PTY, visible client, pending handoff client, and
-// optional listener socket; its timer task handles delayed maintenance such as
-// synchronized-output flush and PTY EOF grace.
+// Each task watches one edge of the worker: PTY output, PTY input drain, accept,
+// visible-client input/output, pending-client input/output, and timed
+// maintenance. Keeping those dependencies separate avoids broad callbacks that
+// have to rediscover which fd happened to be ready.
 const DispatcherTerminalWorker = struct {
     allocator: std.mem.Allocator,
     control: ?*TerminalWorkerHandle = null,
     terminal_worker: TerminalWorker,
     listen_source: WorkerAcceptSource = .{},
     session_watch: PtyOutputWatch = .{},
-    fd_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    pty_output_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    pty_drain_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    accept_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    visible_input_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    visible_output_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    pending_input_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+    pending_output_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     timer_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
+
+    fn initTasks(self: *DispatcherTerminalWorker) void {
+        self.pty_output_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerPtyOutput,
+        );
+        self.pty_output_task.setSourceReadiness(.any);
+        self.pty_drain_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerPtyDrain,
+        );
+        self.accept_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerAccept,
+        );
+        self.visible_input_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerVisibleInput,
+        );
+        self.visible_input_task.setSourceReadiness(.any);
+        self.visible_output_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerVisibleOutput,
+        );
+        self.pending_input_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerPendingInput,
+        );
+        self.pending_input_task.setSourceReadiness(.any);
+        self.pending_output_task = dispatcher.initTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerPendingOutput,
+        );
+        self.timer_task = dispatcher.initTimerTask(
+            DispatcherTerminalWorker,
+            self.allocator,
+            self,
+            handleDispatcherTerminalWorkerTimer,
+        );
+    }
 
     fn deinit(self: *DispatcherTerminalWorker, daemon_dispatcher: ?*dispatcher.Dispatcher) void {
         if (daemon_dispatcher) |d| {
-            self.fd_task.deinit();
+            self.pty_output_task.deinit();
+            self.pty_drain_task.deinit();
+            self.accept_task.deinit();
+            self.visible_input_task.deinit();
+            self.visible_output_task.deinit();
+            self.pending_input_task.deinit();
+            self.pending_output_task.deinit();
             self.timer_task.deinit();
             self.listen_source.cancel(d);
             self.session_watch.cancel(d);
@@ -206,7 +273,11 @@ const DispatcherTerminalWorker = struct {
             self.session_watch.cancel(daemon_dispatcher);
         }
 
-        try self.refreshFdTask(daemon_dispatcher);
+        try self.refreshPtyOutputTask(daemon_dispatcher);
+        try self.refreshPtyDrainTask(daemon_dispatcher);
+        try self.refreshAcceptTask(daemon_dispatcher);
+        try self.refreshVisibleClientTasks(daemon_dispatcher);
+        try self.refreshPendingClientTasks(daemon_dispatcher);
         try self.updateTimer(daemon_dispatcher, clock);
     }
 
@@ -259,47 +330,99 @@ const DispatcherTerminalWorker = struct {
         }
     }
 
-    fn refreshFdTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
-        if (!self.fd_task.isInitialized()) {
-            self.fd_task = dispatcher.initTask(
-                DispatcherTerminalWorker,
-                self.allocator,
-                self,
-                handleDispatcherTerminalWorkerFd,
-            );
-            self.fd_task.setSourceReadiness(.any);
-        }
-        self.fd_task.clearSources();
-        self.fd_task.clearSinks();
-        const session = &self.terminal_worker.session;
-        if (self.session_watch.active()) try self.fd_task.requireSource(self.session_watch.source);
-        if (session.alive and session.hasPendingPtyInput()) {
-            try self.fd_task.requireSinkCapacity(session.pty_sink);
-            try self.fd_task.requireSinkDrain(session.pty_sink);
-        }
-        if (self.listen_source.active()) try self.fd_task.requireSource(self.listen_source.accept_source);
-        const visible_client = &self.terminal_worker.visible_client;
-        if (visible_client.active) {
-            if (!visible_client.close_after_flush) try self.fd_task.requireSource(visible_client.source);
-            if (visible_client.close_after_flush) {
-                try self.fd_task.requireSinkDrain(visible_client.sink);
-            } else {
-                try self.fd_task.requireSinkCapacity(visible_client.sink);
-            }
-        }
-        const pending_client = &self.terminal_worker.pending_client;
-        if (pending_client.active) {
-            if (!pending_client.close_after_flush) try self.fd_task.requireSource(pending_client.source);
-            if (pending_client.close_after_flush) {
-                try self.fd_task.requireSinkDrain(pending_client.sink);
-            } else {
-                try self.fd_task.requireSinkCapacity(pending_client.sink);
-            }
-        }
-        if (!self.fd_task.hasSources() and self.fd_task.sinks.items.len == 0) {
-            self.fd_task.cancel();
+    fn refreshPtyOutputTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.pty_output_task.clearSources();
+        self.pty_output_task.clearSinks();
+        if (self.session_watch.active()) {
+            const session = &self.terminal_worker.session;
+            if (session.pty_sink.isInitialized()) try self.pty_output_task.requireSinkCapacity(session.pty_sink);
+            try self.pty_output_task.requireSource(self.session_watch.source);
+            try self.pty_output_task.schedule(daemon_dispatcher);
         } else {
-            try self.fd_task.schedule(daemon_dispatcher);
+            self.pty_output_task.cancel();
+        }
+    }
+
+    fn refreshPtyDrainTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.pty_drain_task.clearSources();
+        self.pty_drain_task.clearSinks();
+        const session = &self.terminal_worker.session;
+        if (session.alive and session.hasPendingPtyInput()) {
+            try self.pty_drain_task.requireSinkDrain(session.pty_sink);
+            try self.pty_drain_task.schedule(daemon_dispatcher);
+        } else {
+            self.pty_drain_task.cancel();
+        }
+    }
+
+    fn refreshAcceptTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.accept_task.clearSources();
+        self.accept_task.clearSinks();
+        if (self.listen_source.active()) {
+            try self.accept_task.requireSource(self.listen_source.accept_source);
+            try self.accept_task.schedule(daemon_dispatcher);
+        } else {
+            self.accept_task.cancel();
+        }
+    }
+
+    fn refreshVisibleClientTasks(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        try self.refreshVisibleInputTask(daemon_dispatcher);
+        try self.refreshVisibleOutputTask(daemon_dispatcher);
+    }
+
+    fn refreshVisibleInputTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.visible_input_task.clearSources();
+        self.visible_input_task.clearSinks();
+        const visible_client = &self.terminal_worker.visible_client;
+        if (visible_client.active and !visible_client.close_after_flush) {
+            try self.visible_input_task.requireSinkCapacity(visible_client.sink);
+            try self.visible_input_task.requireSource(visible_client.source);
+            try self.visible_input_task.schedule(daemon_dispatcher);
+        } else {
+            self.visible_input_task.cancel();
+        }
+    }
+
+    fn refreshVisibleOutputTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.visible_output_task.clearSources();
+        self.visible_output_task.clearSinks();
+        const visible_client = &self.terminal_worker.visible_client;
+        if (visible_client.active and (visible_client.close_after_flush or visible_client.hasPendingWrite())) {
+            try self.visible_output_task.requireSinkDrain(visible_client.sink);
+            try self.visible_output_task.schedule(daemon_dispatcher);
+        } else {
+            self.visible_output_task.cancel();
+        }
+    }
+
+    fn refreshPendingClientTasks(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        try self.refreshPendingInputTask(daemon_dispatcher);
+        try self.refreshPendingOutputTask(daemon_dispatcher);
+    }
+
+    fn refreshPendingInputTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.pending_input_task.clearSources();
+        self.pending_input_task.clearSinks();
+        const pending_client = &self.terminal_worker.pending_client;
+        if (pending_client.active and !pending_client.close_after_flush) {
+            try self.pending_input_task.requireSinkCapacity(pending_client.sink);
+            try self.pending_input_task.requireSource(pending_client.source);
+            try self.pending_input_task.schedule(daemon_dispatcher);
+        } else {
+            self.pending_input_task.cancel();
+        }
+    }
+
+    fn refreshPendingOutputTask(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher) !void {
+        self.pending_output_task.clearSources();
+        self.pending_output_task.clearSinks();
+        const pending_client = &self.terminal_worker.pending_client;
+        if (pending_client.active and (pending_client.close_after_flush or pending_client.hasPendingWrite())) {
+            try self.pending_output_task.requireSinkDrain(pending_client.sink);
+            try self.pending_output_task.schedule(daemon_dispatcher);
+        } else {
+            self.pending_output_task.cancel();
         }
     }
 
@@ -308,14 +431,6 @@ const DispatcherTerminalWorker = struct {
         daemon_dispatcher: *dispatcher.Dispatcher,
         clock: terminal_worker_lifecycle.PollClock,
     ) !void {
-        if (!self.timer_task.isInitialized()) {
-            self.timer_task = dispatcher.initTimerTask(
-                DispatcherTerminalWorker,
-                self.allocator,
-                self,
-                handleDispatcherTerminalWorkerTimer,
-            );
-        }
         const timeout_ms = terminalWorkerPollTimeoutMs(&self.terminal_worker, clock);
         if (timeout_ms < 0) {
             self.timer_task.cancel();
@@ -388,6 +503,7 @@ pub fn startTerminalWorkerInDaemon(
         .control = control,
         .terminal_worker = .{ .fixed_session_id = guid },
     };
+    worker.initTasks();
 
     try registerTerminalWorker(control);
     return control;
@@ -400,6 +516,7 @@ pub fn runTerminalWorkerLoop(blocking: core_blocking.Blocking, session_guid: []c
             .fixed_session_id = session_guid,
         },
     };
+    worker.initTasks();
     // process-isolated terminal worker. When isolation mode
     // puts the terminal worker outside sesshd, the process Dispatcher owns the
     // worker listen socket, PTY, and visible-client connection.
@@ -628,34 +745,312 @@ const PtyOutputWatch = struct {
     }
 };
 
-// Single dispatcher entry point for terminal-worker events. Each callback first
-// runs maintenance to reap completed PTYs or expired timers, dispatches the
-// actual fd/timer event, then recomputes watches because almost every branch can
-// transfer ownership, close a client, or queue output.
-fn handleDispatcherTerminalWorkerFd(
+// Terminal-worker callbacks all have the same shape: run maintenance, handle one
+// specific readiness edge, then recompute watches because the edge may transfer
+// ownership, close a client, or queue output.
+fn beginDispatcherTerminalWorkerEvent(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+) bool {
+    worker.runMaintenance();
+    if (!worker.terminal_worker.running) {
+        worker.finish(daemon_dispatcher);
+        return false;
+    }
+    return true;
+}
+
+fn finishDispatcherTerminalWorkerEvent(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+) !dispatch_io.DispatchTaskStatus {
+    worker.runMaintenance();
+    if (!worker.terminal_worker.running) {
+        worker.finish(daemon_dispatcher);
+        return .done;
+    }
+    try worker.updateWatches(daemon_dispatcher);
+    return .pending;
+}
+
+fn handleDispatcherTerminalWorkerPtyOutput(
     worker: *DispatcherTerminalWorker,
     daemon_dispatcher: *dispatcher.Dispatcher,
     task: *dispatcher.DispatchTask,
 ) !dispatch_io.DispatchTaskStatus {
     _ = task;
-    worker.runMaintenance();
-    handleSessionPtyWriteError(&worker.terminal_worker);
-    if (!worker.terminal_worker.running) {
-        worker.finish(daemon_dispatcher);
-        return .done;
-    }
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
 
-    if (worker.session_watch.source.hasReadyUnit()) {
-        drainSessionOutput(&worker.terminal_worker, worker.session_watch.source);
+    const terminal_worker = &worker.terminal_worker;
+    const session = &terminal_worker.session;
+    const source = worker.session_watch.source;
+    if (session.alive) {
+        if (source.eof()) {
+            endSessionFromPtyEof(terminal_worker);
+            return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+        }
+        var saw_bytes = false;
+        while (source.available()) {
+            const bytes = source.readBytes();
+            if (bytes.len == 0) continue;
+            feedSessionPtyBytes(terminal_worker, bytes) catch {
+                endSessionFromPtyClose(terminal_worker);
+                return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+            };
+            saw_bytes = true;
+            if (!session.alive) return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+        }
+        if (saw_bytes) {
+            const now_ms = terminalWorkerMonotonicMs(terminal_worker);
+            if (!shouldDeferSynchronizedOutput(terminal_worker, now_ms)) {
+                broadcastSessionPatch(terminal_worker);
+                if (session.alive) {
+                    session.clearPendingPlainOutput();
+                    if (session.synchronized_output_since_ms != 0) {
+                        session.synchronized_output_since_ms = now_ms;
+                    }
+                }
+            }
+        }
     }
-    handleVisibleClientReady(&worker.terminal_worker);
-    handlePendingWorkerClientReady(&worker.terminal_worker);
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
+
+fn handleDispatcherTerminalWorkerPtyDrain(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    const session = &worker.terminal_worker.session;
+    if (session.alive and session.pty_sink.isInitialized() and session.pty_sink.takeWriteError() != null) {
+        endSessionFromPtyClose(&worker.terminal_worker);
+    }
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
+
+fn handleDispatcherTerminalWorkerAccept(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
     if (try worker.listen_source.accept()) |client_fd| {
-        handleWorkerHandoffClient(&worker.terminal_worker, daemon_dispatcher, client_fd);
+        var owned_client_fd = core_fds.OwnedFd.init(client_fd);
+        defer owned_client_fd.deinit();
+        socket_transport.setCloseOnExec(owned_client_fd.get()) catch return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+        core_fds.setNonBlocking(owned_client_fd.get()) catch return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+        if (!worker.terminal_worker.pending_client.active) {
+            worker.terminal_worker.pending_client.start(daemon_dispatcher, owned_client_fd.get()) catch return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+            _ = owned_client_fd.take();
+        }
     }
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
 
-    try finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
-    return .pending;
+fn handleDispatcherTerminalWorkerVisibleInput(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    const terminal_worker = &worker.terminal_worker;
+    const visible_client = &terminal_worker.visible_client;
+    if (visible_client.active) {
+        const session = &terminal_worker.session;
+        if (!session.alive or visible_client.eof()) {
+            disconnectVisibleClient(terminal_worker);
+        } else {
+            var frame = (visible_client.readFrame() catch {
+                disconnectVisibleClient(terminal_worker);
+                return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+            });
+            defer frame.deinit(app_allocator.allocator());
+
+            switch (frame.message_type) {
+                .client_remote => {
+                    var item = protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame) catch {
+                        disconnectVisibleClient(terminal_worker);
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    defer item.deinit(app_allocator.allocator());
+                    const item_payload = item.payload orelse {
+                        disconnectVisibleClient(terminal_worker);
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    switch (item_payload) {
+                        .input => |input| handleInputFrame(terminal_worker, input),
+                        .resize => |resize| handleResizeFrame(terminal_worker, resize),
+                        .repaint_request => |repaint| handleRepaintFrame(terminal_worker, repaint),
+                        .session_hangup_request => requestSessionPtyHangup(terminal_worker),
+                        else => {
+                            queueVisibleClientProtocolError(visible_client, "unexpected visible-client terminal item") catch {
+                                disconnectVisibleClient(terminal_worker);
+                                return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                            };
+                            closeVisibleClientAfterFlush(terminal_worker);
+                        },
+                    }
+                },
+                .daemon_tunnel => {
+                    const control = protocol.decodeTransportControlFrame(app_allocator.allocator(), frame.message_type, frame.payload) catch {
+                        disconnectVisibleClient(terminal_worker);
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    if (control) |transport_control| {
+                        handleVisibleClientTransportControl(visible_client, transport_control) catch {
+                            disconnectVisibleClient(terminal_worker);
+                            return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                        };
+                    }
+                },
+                else => {
+                    queueVisibleClientProtocolError(visible_client, "unexpected session-ready message") catch {
+                        disconnectVisibleClient(terminal_worker);
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    closeVisibleClientAfterFlush(terminal_worker);
+                },
+            }
+        }
+    }
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
+
+fn handleDispatcherTerminalWorkerVisibleOutput(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    flushVisibleClientOutput(&worker.terminal_worker);
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
+
+fn handleDispatcherTerminalWorkerPendingInput(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    const terminal_worker = &worker.terminal_worker;
+    const pending_client = &terminal_worker.pending_client;
+    if (pending_client.active and !pending_client.close_after_flush) {
+        if (pending_client.eof()) {
+            pending_client.close();
+        } else {
+            var frame = (pending_client.readFrame() catch |err| {
+                logPendingWorkerClientError(err);
+                pending_client.close();
+                return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+            });
+            defer frame.deinit(app_allocator.allocator());
+
+            var decoded = terminal_worker_protocol.decodePendingClientFrame(app_allocator.allocator(), &frame) catch |err| {
+                logPendingWorkerClientError(err);
+                pending_client.close();
+                return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+            };
+            defer decoded.deinit(app_allocator.allocator());
+
+            var frame_result: PendingWorkerFrameResult = .continue_reading;
+            switch (decoded) {
+                .continue_reading => {},
+                .transport_control => |control| switch (control) {
+                    .ping => pending_client.writeDaemonTunnelPayload(.{ .pong = .{} }) catch |err| {
+                        logPendingWorkerClientError(err);
+                        pending_client.close();
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    },
+                    .pong => {},
+                },
+                .terminal_open => |open| {
+                    frame_result = openPendingWorkerClient(terminal_worker, pending_client, open) catch |err| {
+                        logPendingWorkerClientError(err);
+                        pending_client.close();
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                },
+                .terminal_item => |*item| {
+                    if (item.payload == null) {
+                        sendProtocolError(pending_client, "unexpected empty terminal stream item") catch |err| {
+                            logPendingWorkerClientError(err);
+                            pending_client.close();
+                            return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                        };
+                        frame_result = .close;
+                    } else {
+                        switch (terminal_worker_protocol.classifyFirstTerminalItem(item)) {
+                            .session_hangup_request => {
+                                requestSessionPtyHangup(terminal_worker);
+                                frame_result = .close;
+                            },
+                            .unexpected => {
+                                sendProtocolError(pending_client, "unexpected first terminal stream item") catch |err| {
+                                    logPendingWorkerClientError(err);
+                                    pending_client.close();
+                                    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                                };
+                                frame_result = .close;
+                            },
+                        }
+                    }
+                },
+                .unexpected_empty_terminal_item => {
+                    sendProtocolError(pending_client, "unexpected empty terminal stream item") catch |err| {
+                        logPendingWorkerClientError(err);
+                        pending_client.close();
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    frame_result = .close;
+                },
+                .unexpected_first_terminal_item => {
+                    sendProtocolError(pending_client, "unexpected first terminal stream item") catch |err| {
+                        logPendingWorkerClientError(err);
+                        pending_client.close();
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    frame_result = .close;
+                },
+                .unexpected_first_action => {
+                    sendProtocolError(pending_client, "unexpected first action") catch |err| {
+                        logPendingWorkerClientError(err);
+                        pending_client.close();
+                        return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+                    };
+                    frame_result = .close;
+                },
+            }
+            switch (frame_result) {
+                .continue_reading, .transferred_to_visible_client => {},
+                .close => if (!pending_client.hasPendingWrite()) pending_client.close(),
+            }
+        }
+    }
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+}
+
+fn handleDispatcherTerminalWorkerPendingOutput(
+    worker: *DispatcherTerminalWorker,
+    daemon_dispatcher: *dispatcher.Dispatcher,
+    task: *dispatcher.DispatchTask,
+) !dispatch_io.DispatchTaskStatus {
+    _ = task;
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    const pending_client = &worker.terminal_worker.pending_client;
+    if (pending_client.active) {
+        if (pending_client.sink.takeWriteError() != null) {
+            pending_client.close();
+        } else if (!pending_client.hasPendingWrite() and pending_client.close_after_flush) {
+            pending_client.close();
+        }
+    }
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
 }
 
 fn handleDispatcherTerminalWorkerTimer(
@@ -665,25 +1060,8 @@ fn handleDispatcherTerminalWorkerTimer(
     _: dispatcher.TimerEvent,
 ) !dispatch_io.DispatchTaskStatus {
     _ = task;
-    worker.runMaintenance();
-    if (!worker.terminal_worker.running) {
-        worker.finish(daemon_dispatcher);
-        return .done;
-    }
-    try finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
-    return .pending;
-}
-
-fn finishDispatcherTerminalWorkerEvent(
-    worker: *DispatcherTerminalWorker,
-    daemon_dispatcher: *dispatcher.Dispatcher,
-) !void {
-    worker.runMaintenance();
-    if (!worker.terminal_worker.running) {
-        worker.finish(daemon_dispatcher);
-        return;
-    }
-    try worker.updateWatches(daemon_dispatcher);
+    if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
+    return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
 }
 
 fn runTerminalWorkerMaintenance(terminal_worker: *TerminalWorker) void {
@@ -741,86 +1119,6 @@ fn flushExpiredSynchronizedOutputSessions(terminal_worker: *TerminalWorker, now_
     }
 }
 
-fn handleVisibleClientReady(terminal_worker: *TerminalWorker) void {
-    flushVisibleClientOutput(terminal_worker);
-    if (!terminal_worker.visible_client.active) return;
-    if (terminal_worker.visible_client.close_after_flush) return;
-    if (terminal_worker.visible_client.source.asSource().hasReadyUnit()) {
-        drainVisibleClientInput(terminal_worker);
-    }
-}
-
-fn handleWorkerHandoffClient(terminal_worker: *TerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher, client_fd: c.fd_t) void {
-    var owned_client_fd = core_fds.OwnedFd.init(client_fd);
-    defer owned_client_fd.deinit();
-    socket_transport.setCloseOnExec(owned_client_fd.get()) catch return;
-    core_fds.setNonBlocking(owned_client_fd.get()) catch return;
-    if (terminal_worker.pending_client.active) {
-        return;
-    }
-    terminal_worker.pending_client.start(daemon_dispatcher, owned_client_fd.get()) catch return;
-    _ = owned_client_fd.take();
-    drainPendingWorkerClient(terminal_worker);
-}
-
-fn handlePendingWorkerClientReady(terminal_worker: *TerminalWorker) void {
-    if (!terminal_worker.pending_client.active) return;
-    flushPendingWorkerClientOutput(terminal_worker);
-    if (!terminal_worker.pending_client.active) return;
-    if (terminal_worker.pending_client.close_after_flush) return;
-    if (terminal_worker.pending_client.source.asSource().hasReadyUnit()) drainPendingWorkerClient(terminal_worker);
-}
-
-fn flushPendingWorkerClientOutput(terminal_worker: *TerminalWorker) void {
-    const pending_client = &terminal_worker.pending_client;
-    if (!pending_client.active) return;
-    if (pending_client.sink.takeWriteError() != null) {
-        pending_client.close();
-        return;
-    }
-    if (!pending_client.hasPendingWrite() and pending_client.close_after_flush) {
-        pending_client.close();
-    }
-}
-
-// Read the handshake/open frames from a newly connected client that has not yet
-// become the visible client. The pending fd is either rejected, closed after a
-// queued error, or transferred into visible_client once the open request matches
-// an existing/new session.
-fn drainPendingWorkerClient(terminal_worker: *TerminalWorker) void {
-    const pending_client = &terminal_worker.pending_client;
-    if (!pending_client.active) return;
-    if (pending_client.close_after_flush) return;
-    while (true) {
-        var frame = switch (pending_client.readFrame() catch |err| {
-            logPendingWorkerClientError(err);
-            pending_client.close();
-            return;
-        }) {
-            .blocked => return,
-            .eof => {
-                pending_client.close();
-                return;
-            },
-            .frame => |frame| frame,
-        };
-        defer frame.deinit(app_allocator.allocator());
-        switch (handlePendingWorkerClientFrame(terminal_worker, pending_client, &frame) catch |err| {
-            logPendingWorkerClientError(err);
-            pending_client.close();
-            return;
-        }) {
-            .continue_reading => continue,
-            .close => {
-                if (pending_client.hasPendingWrite()) return;
-                pending_client.close();
-                return;
-            },
-            .transferred_to_visible_client => return,
-        }
-    }
-}
-
 fn logPendingWorkerClientError(err: anyerror) void {
     daemon_log.infof(app_allocator.allocator(), "terminal worker client error: {t}", .{err});
 }
@@ -831,64 +1129,9 @@ const PendingWorkerFrameResult = enum {
     transferred_to_visible_client,
 };
 
-// Interpret the first terminal-emulator item on a pending client connection.
-// Only open/hangup control is valid here; ordinary input/draw traffic is
-// accepted only after connectPendingWorkerClient installs the visible client.
-fn handlePendingWorkerClientFrame(
-    terminal_worker: *TerminalWorker,
-    pending_client: *PendingWorkerClient,
-    frame: *protocol.OwnedFrame,
-) !PendingWorkerFrameResult {
-    var decoded = try terminal_worker_protocol.decodePendingClientFrame(app_allocator.allocator(), frame);
-    defer decoded.deinit(app_allocator.allocator());
-    switch (decoded) {
-        .continue_reading => return .continue_reading,
-        .transport_control => |control| {
-            try handlePendingWorkerTransportControl(pending_client, control);
-            return .continue_reading;
-        },
-        .terminal_open => |open| return try handlePendingWorkerOpen(terminal_worker, pending_client, open),
-        .terminal_item => |*item| {
-            _ = item.payload orelse {
-                try sendProtocolError(pending_client, "unexpected empty terminal stream item");
-                return .close;
-            };
-            switch (terminal_worker_protocol.classifyFirstTerminalItem(item)) {
-                .session_hangup_request => {
-                    handleSessionHangupRequest(terminal_worker);
-                    return .close;
-                },
-                .unexpected => {
-                    try sendProtocolError(pending_client, "unexpected first terminal stream item");
-                    return .close;
-                },
-            }
-        },
-        .unexpected_empty_terminal_item => {
-            try sendProtocolError(pending_client, "unexpected empty terminal stream item");
-            return .close;
-        },
-        .unexpected_first_terminal_item => {
-            try sendProtocolError(pending_client, "unexpected first terminal stream item");
-            return .close;
-        },
-        .unexpected_first_action => {
-            try sendProtocolError(pending_client, "unexpected first action");
-            return .close;
-        },
-    }
-}
-
-fn handlePendingWorkerTransportControl(pending_client: *PendingWorkerClient, control: protocol.TransportControl) !void {
-    switch (control) {
-        .ping => try pending_client.writeDaemonTunnelPayload(.{ .pong = .{} }),
-        .pong => {},
-    }
-}
-
 // Resolve an open request into either an attach to the worker's existing session
 // or creation of the single PTY session this worker will own for its lifetime.
-fn handlePendingWorkerOpen(
+fn openPendingWorkerClient(
     terminal_worker: *TerminalWorker,
     pending_client: *PendingWorkerClient,
     open: pb.TerminalEmulatorItem.Open,
@@ -987,12 +1230,6 @@ fn flushVisibleClientOutput(terminal_worker: *TerminalWorker) void {
     if (!visible_client.hasPendingWrite() and visible_client.close_after_flush) {
         disconnectVisibleClient(terminal_worker);
     }
-}
-
-fn handleSessionPtyWriteError(terminal_worker: *TerminalWorker) void {
-    const session = &terminal_worker.session;
-    if (!session.alive or !session.pty_sink.isInitialized()) return;
-    if (session.pty_sink.takeWriteError() != null) endSessionFromPtyClose(terminal_worker);
 }
 
 fn queueTtyTranscriptChunkForSession(
@@ -1168,46 +1405,6 @@ fn shouldDeferSynchronizedOutput(terminal_worker: *TerminalWorker, now_ms: i64) 
     return now_ms - session.synchronized_output_since_ms < synchronized_output_max_hold_ms;
 }
 
-// Consume dispatcher-buffered PTY output, feed it through the VT model, and then
-// broadcast a patch unless synchronized-output mode asks us to hold updates
-// briefly for an atomic redraw. PTY EOF also arrives through this source; Linux
-// reports that as EIO, and the dispatcher source maps that PTY-specific case to
-// EOF before this function runs.
-fn drainSessionOutput(terminal_worker: *TerminalWorker, source: dispatcher.ByteSource) void {
-    const session = &terminal_worker.session;
-    if (!session.alive) return;
-
-    var saw_bytes = false;
-    while (source.read()) |read| {
-        switch (read) {
-            .bytes => |bytes| {
-                if (bytes.len == 0) continue;
-                feedSessionPtyBytes(terminal_worker, bytes) catch {
-                    endSessionFromPtyClose(terminal_worker);
-                    return;
-                };
-                saw_bytes = true;
-                if (!session.alive) return;
-            },
-            .eof => {
-                endSessionFromPtyEof(terminal_worker);
-                return;
-            },
-        }
-    }
-    if (!saw_bytes) return;
-
-    const now_ms = terminalWorkerMonotonicMs(terminal_worker);
-    if (shouldDeferSynchronizedOutput(terminal_worker, now_ms)) return;
-    broadcastSessionPatch(terminal_worker);
-    if (session.alive) {
-        session.clearPendingPlainOutput();
-        if (session.synchronized_output_since_ms != 0) {
-            session.synchronized_output_since_ms = now_ms;
-        }
-    }
-}
-
 fn feedSessionPtyBytes(terminal_worker: *TerminalWorker, bytes: []const u8) !void {
     if (!terminal_worker.session.alive) return error.SessionEndedDuringPtyDrain;
 
@@ -1283,78 +1480,6 @@ fn feedSessionOutputBytes(terminal_worker: *TerminalWorker, bytes: []const u8) !
     }
 }
 
-// Consume one visible-client frame and apply it to the session. Client input is
-// translated through the current terminal modes before it reaches the PTY; resize
-// and repaint requests update presentation state instead.
-fn drainVisibleClientInput(terminal_worker: *TerminalWorker) void {
-    const visible_client = &terminal_worker.visible_client;
-    if (!visible_client.active) return;
-    const session = &terminal_worker.session;
-    if (!session.alive) {
-        disconnectVisibleClient(terminal_worker);
-        return;
-    }
-
-    var frame = switch (visible_client.readFrame() catch {
-        disconnectVisibleClient(terminal_worker);
-        return;
-    }) {
-        .blocked => return,
-        .eof => {
-            disconnectVisibleClient(terminal_worker);
-            return;
-        },
-        .frame => |frame| frame,
-    };
-    defer frame.deinit(app_allocator.allocator());
-
-    switch (frame.message_type) {
-        .client_remote => {
-            var item = protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame) catch {
-                disconnectVisibleClient(terminal_worker);
-                return;
-            };
-            defer item.deinit(app_allocator.allocator());
-            const item_payload = item.payload orelse {
-                disconnectVisibleClient(terminal_worker);
-                return;
-            };
-            switch (item_payload) {
-                .input => |input| handleInputFrame(terminal_worker, input),
-                .resize => |resize| handleResizeFrame(terminal_worker, resize),
-                .repaint_request => |repaint| handleRepaintFrame(terminal_worker, repaint),
-                .session_hangup_request => handleSessionHangupRequest(terminal_worker),
-                else => {
-                    queueVisibleClientProtocolError(visible_client, "unexpected visible-client terminal item") catch {
-                        disconnectVisibleClient(terminal_worker);
-                        return;
-                    };
-                    closeVisibleClientAfterFlush(terminal_worker);
-                },
-            }
-        },
-        .daemon_tunnel => {
-            const control = protocol.decodeTransportControlFrame(app_allocator.allocator(), frame.message_type, frame.payload) catch {
-                disconnectVisibleClient(terminal_worker);
-                return;
-            };
-            if (control) |transport_control| {
-                handleVisibleClientTransportControl(visible_client, transport_control) catch {
-                    disconnectVisibleClient(terminal_worker);
-                    return;
-                };
-            }
-        },
-        else => {
-            queueVisibleClientProtocolError(visible_client, "unexpected session-ready message") catch {
-                disconnectVisibleClient(terminal_worker);
-                return;
-            };
-            closeVisibleClientAfterFlush(terminal_worker);
-        },
-    }
-}
-
 fn queueVisibleClientProtocolError(visible_client: *VisibleClient, message: []const u8) !void {
     try visible_client.queueProtocolError(message);
 }
@@ -1364,10 +1489,6 @@ fn handleVisibleClientTransportControl(visible_client: *VisibleClient, control: 
         .ping => try visible_client.writeDaemonTunnelPayload(.{ .pong = .{} }),
         .pong => {},
     }
-}
-
-fn handleSessionHangupRequest(terminal_worker: *TerminalWorker) void {
-    requestSessionPtyHangup(terminal_worker);
 }
 
 fn requestSessionPtyHangup(terminal_worker: *TerminalWorker) void {

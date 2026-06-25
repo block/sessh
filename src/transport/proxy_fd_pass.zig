@@ -242,8 +242,12 @@ const Adapter = struct {
     fn configure(self: *Adapter, d: *dispatcher.Dispatcher) !void {
         self.task.clearSources();
         self.task.clearSinks();
-        if (!self.raw.read_closed and !self.framed.sink.hasPendingWrite()) try self.task.requireSource(self.raw.source);
-        if (!self.framed.read_closed and !self.raw.sink.hasPendingWrite()) try self.task.requireSource(self.framed.source);
+        if (!self.raw.read_closed and !self.framed.sink.hasPendingWrite()) {
+            try self.task.requireSource(self.raw.source);
+        }
+        if (!self.framed.read_closed and !self.raw.sink.hasPendingWrite()) {
+            try self.task.requireSource(self.framed.source);
+        }
         if (self.raw.sink.hasPendingWrite()) try self.task.requireSinkDrain(self.raw.sink);
         if (self.framed.sink.hasPendingWrite()) try self.task.requireSinkDrain(self.framed.sink);
         try self.task.schedule(d);
@@ -252,13 +256,14 @@ const Adapter = struct {
     fn run(
         self: *Adapter,
         d: *dispatcher.Dispatcher,
-        _: *dispatcher.DispatchTask,
+        task: *dispatcher.DispatchTask,
     ) !dispatch_io.DispatchTaskStatus {
         if (self.raw.sink.takeWriteError() != null or self.framed.sink.takeWriteError() != null) {
             self.close();
             return .done;
         }
         try self.drainSinks();
+        _ = task;
         try self.readRaw();
         try self.readFrame();
         try self.drainSinks();
@@ -284,36 +289,25 @@ const Adapter = struct {
 
     fn readRaw(self: *Adapter) !void {
         if (self.raw.read_closed or self.framed.sink.hasPendingWrite()) return;
-        const read = self.raw.source.read() orelse return;
-        switch (read) {
-            .bytes => |bytes| {
-                try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
-                self.outbound_next_byte +|= @as(u64, @intCast(bytes.len));
-            },
-            .eof => {
-                self.raw.read_closed = true;
-                self.framed.write_shutdown_requested = true;
-            },
+        if (self.raw.source.eof()) {
+            self.raw.read_closed = true;
+            self.framed.write_shutdown_requested = true;
+            return;
         }
+        if (!self.raw.source.available()) return;
+        const bytes = self.raw.source.readBytes();
+        try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
+        self.outbound_next_byte +|= @as(u64, @intCast(bytes.len));
     }
 
     fn readFrame(self: *Adapter) !void {
         if (self.framed.read_closed or self.raw.sink.hasPendingWrite()) return;
-        const frame = switch (self.framed.source.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                self.framed.read_closed = true;
-                return;
-            },
-            else => return err,
-        }) {
-            .blocked => return,
-            .eof => {
-                self.framed.read_closed = true;
-                return;
-            },
-            .frame => |frame| frame,
-        };
-        var owned_frame = frame;
+        if (self.framed.source.eof()) {
+            self.framed.read_closed = true;
+            return;
+        }
+        if (!self.framed.source.available()) return;
+        var owned_frame = try self.framed.source.readFrame();
         defer owned_frame.deinit(self.allocator);
         switch (owned_frame.message_type) {
             .client_daemon => return,

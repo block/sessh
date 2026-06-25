@@ -52,7 +52,7 @@ const AcceptSourceState = struct {
         return .blocked;
     }
 
-    fn hasReadyUnit(self: *const AcceptSourceState) bool {
+    fn available(self: *const AcceptSourceState) bool {
         return self.ready != null;
     }
 
@@ -196,11 +196,22 @@ pub const Source = union(enum) {
         };
     }
 
-    fn pollEvents(self: Source) ?i16 {
+    pub fn available(self: Source) bool {
         return switch (self) {
-            .none => null,
-            .byte, .frame, .accept => posix.POLL.IN,
+            .none => false,
+            .byte => |source| source.available(),
+            .frame => |source| source.available(),
+            .accept => |source| source.available(),
         };
+    }
+
+    pub fn descriptor(self: Source) ?c.fd_t {
+        return self.fd();
+    }
+
+    fn pollEvents(self: Source) i16 {
+        _ = self;
+        return posix.POLL.IN;
     }
 
     fn readReady(self: Source, revents: i16) !dispatch_io.SourceReadStatus {
@@ -210,19 +221,6 @@ pub const Source = union(enum) {
             .frame => |source| source.readReady(),
             .accept => |source| source.readReady(revents),
         };
-    }
-
-    pub fn hasReadyUnit(self: Source) bool {
-        return switch (self) {
-            .none => false,
-            .byte => |source| source.hasReadyUnit(),
-            .frame => |source| source.hasReadyUnit(),
-            .accept => |source| source.hasReadyUnit(),
-        };
-    }
-
-    pub fn descriptor(self: Source) ?c.fd_t {
-        return self.fd();
     }
 };
 
@@ -256,8 +254,8 @@ pub const ByteSource = struct {
         self.* = ByteSource.uninitialized();
     }
 
-    pub fn read(self: ByteSource) ?dispatch_io.ByteSourceState.Read {
-        return self.ptr().read();
+    pub fn readBytes(self: ByteSource) []const u8 {
+        return self.ptr().readBytes();
     }
 
     pub fn readReady(self: ByteSource) !dispatch_io.SourceReadStatus {
@@ -265,9 +263,14 @@ pub const ByteSource = struct {
         return source.readReady();
     }
 
-    pub fn hasReadyUnit(self: ByteSource) bool {
+    pub fn available(self: ByteSource) bool {
         const source = self.ptrOrNull() orelse return false;
-        return source.hasReadyUnit();
+        return source.available();
+    }
+
+    pub fn eof(self: ByteSource) bool {
+        const source = self.ptrOrNull() orelse return false;
+        return source.hasEof();
     }
 
     pub fn descriptor(self: ByteSource) ?c.fd_t {
@@ -315,18 +318,23 @@ pub const FrameSource = struct {
         self.* = FrameSource.uninitialized();
     }
 
-    pub fn readFrame(self: FrameSource) !dispatch_io.FrameSourceState.Read {
+    pub fn readFrame(self: FrameSource) !protocol.OwnedFrame {
         return self.ptr().readFrame();
     }
 
-    fn readReady(self: FrameSource) !dispatch_io.SourceReadStatus {
+    pub fn readReady(self: FrameSource) !dispatch_io.SourceReadStatus {
         const source = self.ptrOrNull() orelse return .blocked;
         return source.readReady();
     }
 
-    pub fn hasReadyUnit(self: FrameSource) bool {
+    pub fn available(self: FrameSource) bool {
         const source = self.ptrOrNull() orelse return false;
-        return source.hasReadyUnit();
+        return source.available();
+    }
+
+    pub fn eof(self: FrameSource) bool {
+        const source = self.ptrOrNull() orelse return false;
+        return source.hasEof();
     }
 
     pub fn descriptor(self: FrameSource) ?c.fd_t {
@@ -385,9 +393,9 @@ pub const AcceptSource = struct {
         return source.readReady(revents);
     }
 
-    pub fn hasReadyUnit(self: AcceptSource) bool {
+    pub fn available(self: AcceptSource) bool {
         const source = self.ptrOrNull() orelse return false;
-        return source.hasReadyUnit();
+        return source.available();
     }
 
     pub fn descriptor(self: AcceptSource) ?c.fd_t {
@@ -993,6 +1001,19 @@ pub fn initTimerTask(
 const TaskPollRef = union(enum) {
     source: Source,
     sink: Sink,
+
+    fn eql(self: TaskPollRef, other: TaskPollRef) bool {
+        return switch (self) {
+            .source => |source| switch (other) {
+                .source => |other_source| source.eql(other_source),
+                else => false,
+            },
+            .sink => |sink| switch (other) {
+                .sink => |other_sink| sink.eql(other_sink),
+                else => false,
+            },
+        };
+    }
 };
 
 // One Dispatcher per process. Role code calls `dispatcher.get()` instead of
@@ -1278,27 +1299,30 @@ pub const Dispatcher = struct {
                 if (sink.hasWriteError()) continue;
                 if (!sink.hasPendingWrite()) continue;
                 const fd = sink.fd() orelse continue;
-                try self.task_poll_refs.append(self.allocator, .{ .sink = sink });
-                try self.poll_scratch.append(self.allocator, .{
-                    .fd = fd,
-                    .events = posix.POLL.OUT,
-                    .revents = 0,
-                });
+                try self.appendPollRef(.{ .sink = sink }, fd, posix.POLL.OUT);
             }
 
             if (!taskReadyForSourcePoll(task, now_ms)) continue;
             for (task.sources.items) |source| {
-                if (source.hasReadyUnit()) continue;
-                const fd = source.fd() orelse continue;
-                const events = source.pollEvents() orelse continue;
-                try self.task_poll_refs.append(self.allocator, .{ .source = source });
-                try self.poll_scratch.append(self.allocator, .{
-                    .fd = fd,
-                    .events = events,
-                    .revents = 0,
-                });
+                if (source.available()) continue;
+                const fd = source.descriptor() orelse continue;
+                try self.appendPollRef(.{ .source = source }, fd, source.pollEvents());
             }
         }
+    }
+
+    fn appendPollRef(self: *Dispatcher, ref: TaskPollRef, fd: c.fd_t, events: i16) !void {
+        for (self.task_poll_refs.items, 0..) |existing, index| {
+            if (!existing.eql(ref)) continue;
+            self.poll_scratch.items[index].events |= events;
+            return;
+        }
+        try self.task_poll_refs.append(self.allocator, ref);
+        try self.poll_scratch.append(self.allocator, .{
+            .fd = fd,
+            .events = events,
+            .revents = 0,
+        });
     }
 
     fn dispatchReadyTaskIo(self: *Dispatcher) !void {
@@ -1418,7 +1442,7 @@ fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
     switch (task.source_readiness) {
         .all => {
             for (task.sources.items) |source| {
-                if (!source.hasReadyUnit()) return false;
+                if (!source.available()) return false;
             }
             if (!task.hasSources()) {
                 if (taskHasDrainDependency(task)) return taskHasReadySinkDrain(task);
@@ -1428,7 +1452,7 @@ fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
         },
         .any => {
             for (task.sources.items) |source| {
-                if (source.hasReadyUnit()) return true;
+                if (source.available()) return true;
             }
             if (taskHasReadySinkDrain(task)) return true;
             if (!task.hasSources() and task.sinks.items.len == 0) return true;
@@ -1482,10 +1506,7 @@ test "dispatcher runs task when byte source has bytes" {
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = d;
             _ = task;
-            switch (self.source.read() orelse return error.ExpectedSourceRead) {
-                .bytes => |bytes| self.value = bytes,
-                .eof => return error.UnexpectedEof,
-            }
+            self.value = self.source.readBytes();
             return .done;
         }
     };
@@ -1508,6 +1529,41 @@ test "dispatcher runs task when byte source has bytes" {
     try std.testing.expectEqual(@as(usize, 1), try posix.write(fds[1], "x"));
     try std.testing.expectEqual(LoopExit.implicit, try d.loopForBlocking());
     try std.testing.expectEqualStrings("x", context.value);
+}
+
+test "dispatcher exposes byte eof through byte source" {
+    const Context = struct {
+        source: ByteSource,
+        saw_eof: bool = false,
+
+        fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = task;
+            try std.testing.expect(self.source.available());
+            try std.testing.expect(self.source.eof());
+            self.saw_eof = true;
+            d.stop();
+            return .done;
+        }
+    };
+
+    const fds = try posix.pipe();
+    defer posix.close(fds[0]);
+    posix.close(fds[1]);
+
+    var d = try Dispatcher.init(std.testing.allocator);
+    defer d.deinit();
+
+    var source = try d.byteSource(fds[0], 8);
+    defer source.deinit();
+    var context = Context{ .source = source };
+    var task = initTask(Context, std.testing.allocator, &context, Context.run);
+    defer task.deinit();
+    task.setSourceReadiness(.any);
+    try task.requireSource(source);
+    try task.schedule(&d);
+
+    try std.testing.expectEqual(LoopExit.explicit, try d.loopForBlocking());
+    try std.testing.expect(context.saw_eof);
 }
 
 test "dispatcher dispatches accept source listener readability" {

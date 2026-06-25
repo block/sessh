@@ -33,6 +33,16 @@ pub fn writeClientRemoteItem(
     try sink.writeFrameWithAttachedBytes(.client_remote, envelope, attached);
 }
 
+pub fn writeClientRemoteEnvelope(
+    sink: dispatcher.FrameSink,
+    message: protocol.pb.ClientRemoteEnvelope,
+) !void {
+    const allocator = sink.allocator();
+    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, message);
+    defer allocator.free(payload);
+    try sink.writeFrame(.client_remote, payload);
+}
+
 pub fn writeTerminalEmulatorPayload(
     sink: dispatcher.FrameSink,
     payload: protocol.TerminalEmulatorPayload,

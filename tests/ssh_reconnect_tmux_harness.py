@@ -35,6 +35,10 @@ config_query=0
 batch_mode=0
 host=
 
+if [ -z "${SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE:-}" ] && [ -n "${SESSH_TEST_ROOT:-}" ]; then
+  SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE=$SESSH_TEST_ROOT/kill-fake-ssh-once
+fi
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o)
@@ -107,6 +111,38 @@ if [ -n "${SESSH_FAKE_SSH_REMOTE_XDG_RUNTIME_DIR:-}" ]; then
   export XDG_RUNTIME_DIR
 fi
 export SESSH_TEST_HOST=$host
+if [ -n "${SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE:-}" ]; then
+  exec 3<&0
+  python3 - "$1" "$SESSH_FAKE_SSH_KILL_BATCH_ONCE_FILE" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+command = sys.argv[1]
+kill_file = sys.argv[2]
+stdin_file = os.fdopen(os.dup(3), "rb", closefd=True)
+proc = subprocess.Popen(["sh", "-c", command], stdin=stdin_file, start_new_session=True)
+try:
+    while proc.poll() is None:
+        if os.path.exists(kill_file):
+            try:
+                os.unlink(kill_file)
+            except FileNotFoundError:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            sys.exit(255)
+        time.sleep(0.01)
+finally:
+    stdin_file.close()
+sys.exit(proc.wait())
+PY
+fi
 exec sh -c "$1"
 """
 
@@ -293,6 +329,7 @@ def main():
             f"export XDG_CONFIG_HOME={shlex.quote(env['XDG_CONFIG_HOME'])}\n"
             f"export XDG_DATA_HOME={shlex.quote(env['XDG_DATA_HOME'])}\n"
             f"export XDG_STATE_HOME={shlex.quote(env['XDG_STATE_HOME'])}\n"
+            f"export SESSH_TEST_ROOT={shlex.quote(env['SESSH_TEST_ROOT'])}\n"
             f"export PATH={shlex.quote(child_env['PATH'])}\n"
             f"export SHELL={shlex.quote(str(remote_shell))}\n"
             "export SESSH_FAKE_SSH_DELAY_ON_BATCH=1\n"

@@ -63,7 +63,7 @@ pub const DispatchTaskStatus = enum {
 ///
 /// The dispatcher calls `readReady()` when `poll(2)` says the fd is readable.
 /// Any positive read is enough to wake the owning task; callers then use
-/// `read()` to take that byte slice. The internal buffer is deliberately not
+/// `readBytes()` to take that byte slice. The internal buffer is deliberately not
 /// exposed as a queue because task code should reason in terms of "bytes became
 /// available", not "how much storage is currently filled".
 pub const ByteSourceState = struct {
@@ -73,11 +73,6 @@ pub const ByteSourceState = struct {
     read_options: io.ReadSomeOptions = .{},
     filled: usize = 0,
     eof: bool = false,
-
-    pub const Read = union(enum) {
-        bytes: []const u8,
-        eof,
-    };
 
     pub fn init(allocator: std.mem.Allocator, fd: c.fd_t, capacity: usize) !ByteSourceState {
         return initWithOptions(.{
@@ -101,22 +96,16 @@ pub const ByteSourceState = struct {
         self.* = undefined;
     }
 
-    /// Takes the currently available bytes or EOF marker.
+    /// Takes the currently available bytes.
     ///
     /// Returning bytes transfers that slice to the caller until the next
     /// `readReady()` call. The source has a single consumer, so clearing
     /// `filled` here is the transfer; no explicit discard API should exist.
-    pub fn read(self: *ByteSourceState) ?Read {
-        if (self.filled != 0) {
-            const bytes = self.buffer[0..self.filled];
-            self.filled = 0;
-            return .{ .bytes = bytes };
-        }
-        if (self.eof) {
-            self.eof = false;
-            return .eof;
-        }
-        return null;
+    pub fn readBytes(self: *ByteSourceState) []const u8 {
+        if (self.filled == 0) @panic("readBytes called without ready bytes");
+        const bytes = self.buffer[0..self.filled];
+        self.filled = 0;
+        return bytes;
     }
 
     /// Pull at most one readiness unit from the fd.
@@ -125,7 +114,8 @@ pub const ByteSourceState = struct {
     /// non-blocking fd the next read may block, and fairness is better if the
     /// dispatcher gets a chance to run other ready tasks first.
     pub fn readReady(self: *ByteSourceState) !SourceReadStatus {
-        if (self.filled != 0 or self.eof) return .ready;
+        if (self.filled != 0) return .ready;
+        if (self.eof) return .eof;
         switch (try io.readSomeNonBlockingWithOptions(self.fd, self.buffer[self.filled..], self.read_options)) {
             .would_block => return .blocked,
             .eof => {
@@ -139,8 +129,13 @@ pub const ByteSourceState = struct {
             },
         }
     }
-    pub fn hasReadyUnit(self: *const ByteSourceState) bool {
+
+    pub fn available(self: *const ByteSourceState) bool {
         return self.filled != 0 or self.eof;
+    }
+
+    pub fn hasEof(self: *const ByteSourceState) bool {
+        return self.eof;
     }
 };
 
@@ -277,17 +272,6 @@ pub const FrameSourceState = struct {
     scm_rights_progress: fd_passing.RecvFdByteProgress = .{},
     eof: bool = false,
 
-    pub const Read = union(enum) {
-        blocked,
-        eof,
-        frame: protocol.OwnedFrame,
-    };
-
-    pub const ReadyRead = union(enum) {
-        eof,
-        frame: protocol.OwnedFrame,
-    };
-
     pub fn init(allocator: std.mem.Allocator, fd: c.fd_t) FrameSourceState {
         return .{
             .allocator = allocator,
@@ -310,29 +294,10 @@ pub const FrameSourceState = struct {
         return frame;
     }
 
-    pub fn takeReadyRead(self: *FrameSourceState) ?ReadyRead {
-        if (self.popFrame()) |frame| return .{ .frame = frame };
-        if (self.eof) {
-            self.eof = false;
-            return .eof;
-        }
-        return null;
-    }
-
-    pub fn readFrame(self: *FrameSourceState) !Read {
-        if (self.takeReadyRead()) |read| return switch (read) {
-            .frame => |frame| .{ .frame = frame },
-            .eof => .eof,
-        };
-        const status = try self.readReady();
-        return switch (status) {
-            .blocked, .progress => .blocked,
-            .ready => .{ .frame = self.popFrame() orelse return error.ExpectedFrame },
-            .eof => blk: {
-                self.eof = false;
-                break :blk .eof;
-            },
-        };
+    pub fn readFrame(self: *FrameSourceState) !protocol.OwnedFrame {
+        if (self.popFrame()) |frame| return frame;
+        if (self.eof) return error.SourceEof;
+        @panic("readFrame called without a ready frame");
     }
 
     pub fn readReady(self: *FrameSourceState) !SourceReadStatus {
@@ -480,8 +445,12 @@ pub const FrameSourceState = struct {
         return .ready;
     }
 
-    pub fn hasReadyUnit(self: *const FrameSourceState) bool {
+    pub fn available(self: *const FrameSourceState) bool {
         return self.ready_frame != null or self.eof;
+    }
+
+    pub fn hasEof(self: *const FrameSourceState) bool {
+        return self.eof;
     }
 
     fn resetPartial(self: *FrameSourceState) void {
@@ -826,10 +795,7 @@ test "byte source is ready after any bytes are read" {
 
     try core_blocking.fromTest().writeAll(pipe[1], "x");
     try std.testing.expectEqual(SourceReadStatus.ready, try source.readReady());
-    switch (source.read() orelse return error.ExpectedRead) {
-        .bytes => |bytes| try std.testing.expectEqualStrings("x", bytes),
-        .eof => return error.UnexpectedEof,
-    }
+    try std.testing.expectEqualStrings("x", source.readBytes());
 }
 
 test "sink defaults are finite" {
@@ -914,6 +880,22 @@ test "frame source and sink preserve frame order" {
         .log_entry => |entry| try std.testing.expectEqualStrings("ordered", entry.message),
         else => return error.UnexpectedClientDaemonPayload,
     }
+}
+
+test "frame source readFrame returns SourceEof after eof readiness" {
+    const posix = std.posix;
+    const pipe = try posix.pipe();
+    defer _ = c.close(pipe[0]);
+    _ = c.close(pipe[1]);
+
+    var source = FrameSourceState.init(std.testing.allocator, pipe[0]);
+    defer source.deinit();
+
+    try std.testing.expectEqual(SourceReadStatus.eof, try source.readReady());
+    try std.testing.expect(source.available());
+    try std.testing.expect(source.hasEof());
+    try std.testing.expectError(error.SourceEof, source.readFrame());
+    try std.testing.expect(source.hasEof());
 }
 
 test "frame sink rejects writes above its pending limit" {
@@ -1021,5 +1003,5 @@ test "frame source rejects SCM_RIGHTS on non fd-pass frames" {
     var source = FrameSourceState.init(std.testing.allocator, control[1]);
     defer source.deinit();
     try std.testing.expectError(error.InvalidFileDescriptorCarrierFrame, source.readReady());
-    try std.testing.expect(!source.hasReadyUnit());
+    try std.testing.expect(!source.available());
 }

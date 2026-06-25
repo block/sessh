@@ -74,6 +74,7 @@ pub fn registerOpenFromDaemon(options: RegisterOpenFromDaemonOptions) !void {
         readVisibleConnection,
     );
     errdefer context.task.deinit();
+    context.task.setSourceReadiness(.any);
     try context.task.requireSource(context.source);
     try context.task.requireSinkCapacity(context.sink);
     try context.task.schedule(options.daemon_dispatcher);
@@ -127,21 +128,14 @@ fn readVisibleConnectionInner(
         connection.deinit(daemon_dispatcher);
         return;
     }
-    while (true) {
-        switch (try connection.source.readFrame()) {
-            .blocked => return,
-            .eof => {
-                connection.deinit(daemon_dispatcher);
-                return;
-            },
-            .frame => |frame_value| {
-                var frame = frame_value;
-                defer frame.deinit(connection.allocator);
-                if (!try visibleFrameIsAllowed(connection.allocator, frame)) return error.UnexpectedProxyDiagnosticsFrame;
-                try forwardToStream(daemon_dispatcher, connection.guid, frame);
-            },
-        }
+    if (connection.source.eof()) {
+        connection.deinit(daemon_dispatcher);
+        return;
     }
+    var frame = try connection.source.readFrame();
+    defer frame.deinit(connection.allocator);
+    if (!try visibleFrameIsAllowed(connection.allocator, frame)) return error.UnexpectedProxyDiagnosticsFrame;
+    try forwardToStream(daemon_dispatcher, connection.guid, frame);
 }
 
 fn registerVisible(allocator: std.mem.Allocator, guid: []const u8, connection: *VisibleConnection) !void {

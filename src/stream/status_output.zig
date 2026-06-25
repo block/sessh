@@ -657,7 +657,7 @@ test "stream reconnect status emits client control messages" {
     defer reader.deinit();
     while (true) {
         var message = switch (try reader.readReady(std.testing.allocator, fds[0])) {
-            .blocked, .progress => continue,
+            .not_ready, .progress => continue,
             .eof => break,
             .truncated_frame => return error.TruncatedFrame,
             .message => |message| message,

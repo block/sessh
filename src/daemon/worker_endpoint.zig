@@ -51,9 +51,13 @@ pub const Endpoint = struct {
         return self.sink.writeReady();
     }
 
-    pub fn readFrame(self: *Endpoint) !dispatch_io.FrameSourceState.Read {
+    pub fn readFrame(self: *Endpoint) !protocol.OwnedFrame {
         if (!self.source.isInitialized()) return error.WorkerEndpointReaderMissing;
         return self.source.readFrame();
+    }
+
+    pub fn eof(self: *Endpoint) bool {
+        return self.source.eof();
     }
 
     pub fn writeFrame(self: *Endpoint, message_type: protocol.MessageType, payload: []const u8) !void {
@@ -69,6 +73,11 @@ pub const Endpoint = struct {
     pub fn writeClientRemoteItem(self: *Endpoint, stream: protocol.pb.ClientRemoteItem) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
         try frame_sink_writer.writeClientRemoteItem(self.sink, stream);
+    }
+
+    pub fn writeClientRemoteEnvelope(self: *Endpoint, message: protocol.pb.ClientRemoteEnvelope) !void {
+        if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
+        try frame_sink_writer.writeClientRemoteEnvelope(self.sink, message);
     }
 
     pub fn writeDaemonTunnelPayload(self: *Endpoint, payload: protocol.DaemonTunnelPayload) !void {

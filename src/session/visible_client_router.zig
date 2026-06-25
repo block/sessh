@@ -5,10 +5,10 @@ const std = @import("std");
 const c = std.c;
 
 const app_allocator = @import("../core/app_allocator.zig");
+const dispatch_io = @import("../core/dispatch_io.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
 const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
-const dispatch_io = @import("../core/dispatch_io.zig");
 const terminal = @import("../tty/terminal.zig");
 const input_translation = @import("input_translation.zig");
 const visible_client_presentation = @import("visible_client_presentation.zig");
@@ -101,9 +101,13 @@ pub const VisibleClient = struct {
         };
     }
 
-    pub fn readFrame(self: *VisibleClient) !dispatch_io.FrameSourceState.Read {
+    pub fn readFrame(self: *VisibleClient) !protocol.OwnedFrame {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
         return self.source.readFrame();
+    }
+
+    pub fn eof(self: *VisibleClient) bool {
+        return self.source.eof();
     }
 };
 
@@ -179,9 +183,13 @@ pub const PendingWorkerClient = struct {
         try frame_sink_writer.writeDaemonTunnelPayload(self.sink, payload);
     }
 
-    pub fn readFrame(self: *PendingWorkerClient) !dispatch_io.FrameSourceState.Read {
+    pub fn readFrame(self: *PendingWorkerClient) !protocol.OwnedFrame {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
         return self.source.readFrame();
+    }
+
+    pub fn eof(self: *PendingWorkerClient) bool {
+        return self.source.eof();
     }
 
     fn writeFrame(self: *PendingWorkerClient, message_type: protocol.MessageType, payload: []const u8) !void {

@@ -156,7 +156,6 @@ const StreamActiveClient = struct {
     pending_sink_delivery_len: usize = 0,
     outbound_item_next: u64 = 0,
     transport_write_shutdown_requested: bool = false,
-    transport_disconnected_event_seen: bool = false,
 
     fn init(
         state: *StreamState,
@@ -261,12 +260,12 @@ const StreamActiveClient = struct {
     }
 
     fn queueEof(self: *StreamActiveClient) !void {
+        try frame_sink_writer.writeClientRemoteEnvelope(self.transport_writer, protocol.clientRemoteEnvelopeEof());
         self.transport_write_shutdown_requested = true;
     }
 
     fn queueReset(self: *StreamActiveClient, code: []const u8, message: []const u8) !void {
-        _ = code;
-        _ = message;
+        try frame_sink_writer.writeClientRemoteEnvelope(self.transport_writer, protocol.clientRemoteEnvelopeReset(code, message));
         self.transport_write_shutdown_requested = true;
     }
 
@@ -440,7 +439,9 @@ const StreamActiveClient = struct {
         try self.ensureInterruptSource(d);
         task.clearSources();
         task.clearSinks();
-        if (self.canReadTransport()) try task.requireSource(self.transport_source);
+        if (self.canReadTransport()) {
+            try task.requireSource(self.transport_source);
+        }
         if (self.hasPendingTransportWrite()) {
             try task.requireSinkCapacity(self.transport_writer);
             try task.requireSinkDrain(self.transport_writer);
@@ -458,14 +459,19 @@ const StreamActiveClient = struct {
         }
         if (self.replacement_source.isInitialized()) try task.requireSource(self.replacement_source);
         if (self.options.control_fd >= 0 and self.options.control_input != null) {
-            try task.requireSource(try self.control_reader.source(self.options.control_fd));
+            const control_source = try self.control_reader.source(self.options.control_fd);
+            try task.requireSource(control_source);
         }
         if (self.reconnect_input_source.isInitialized() and self.options.control_input != null) {
             if (self.options.control_input) |control| {
-                if (reconnectInputPollEnabled(control)) try task.requireSource(self.reconnect_input_source);
+                if (reconnectInputPollEnabled(control)) {
+                    try task.requireSource(self.reconnect_input_source);
+                }
             }
         }
-        if (self.interrupt_source.isInitialized()) try task.requireSource(self.interrupt_source);
+        if (self.interrupt_source.isInitialized()) {
+            try task.requireSource(self.interrupt_source);
+        }
     }
 
     fn handleStepReady(self: *StreamActiveClient) !StreamStepOutcome {
@@ -474,8 +480,12 @@ const StreamActiveClient = struct {
 
         var made_progress = false;
         if (try self.drainReadyWrites(&made_progress)) |outcome| return outcome;
-        if (self.transport_source.asSource().hasReadyUnit()) return try self.handleReadyTransportSource();
-        if (!self.hasPendingTransportWrite() and self.local_source.isInitialized() and self.local_source.hasReadyUnit()) {
+        if (self.transport_source.available()) {
+            return try self.handleReadyTransportSource();
+        }
+        if (!self.hasPendingTransportWrite() and self.local_source.isInitialized() and
+            (self.local_source.available()))
+        {
             return try self.handleReadyLocalSource();
         }
         return if (made_progress) .progress else .idle;
@@ -488,27 +498,33 @@ const StreamActiveClient = struct {
     }
 
     fn handleReadyControlSources(self: *StreamActiveClient) !?StreamStepOutcome {
-        if (self.replacement_source.isInitialized()) {
+        if (self.replacement_source.isInitialized() and self.replacement_source.available()) {
             if (try self.replacement_source.accept()) |fd| {
                 if (prepareAcceptedWorkerClient(fd)) |client_fd| {
                     return .{ .replacement = client_fd };
                 }
             }
         }
-        if (self.interrupt_source.isInitialized() and self.interrupt_source.hasReadyUnit()) {
+        if (self.interrupt_source.isInitialized() and self.interrupt_source.eof()) {
+            self.interrupt_source.deinit();
+        } else if (self.interrupt_source.isInitialized() and self.interrupt_source.available()) {
             discardReadyBytes(self.interrupt_source);
             return .interrupted;
         }
         if (self.options.control_fd >= 0 and self.options.control_input != null) {
             const control_source = try self.control_reader.source(self.options.control_fd);
-            if (control_source.asSource().hasReadyUnit()) {
+            if (control_source.available()) {
                 if (self.options.control_input) |control| {
-                    if (!readControlInput(self.options.control_fd, control, &self.control_reader)) self.options.control_fd = -1;
+                    if (!readBufferedControlInput(self.options.control_fd, control, &self.control_reader)) self.options.control_fd = -1;
                 }
             }
         }
         if (self.reconnect_input_source.isInitialized() and self.options.control_input != null and
-            !self.reconnect_input_source.eql(self.local_source) and self.reconnect_input_source.hasReadyUnit())
+            !self.reconnect_input_source.eql(self.local_source) and self.reconnect_input_source.eof())
+        {
+            self.reconnect_input_source.deinit();
+        } else if (self.reconnect_input_source.isInitialized() and self.options.control_input != null and
+            !self.reconnect_input_source.eql(self.local_source) and self.reconnect_input_source.available())
         {
             if (self.options.control_input) |control| {
                 readReconnectControlSource(self.reconnect_input_source, control);
@@ -537,11 +553,11 @@ const StreamActiveClient = struct {
     }
 
     fn handleReadyTransportSource(self: *StreamActiveClient) !StreamStepOutcome {
-        const frame = switch (self.transport_source.readFrame() catch return .transport_closed) {
-            .blocked => return .idle,
-            .eof => return try handleTransportEof(self),
-            .frame => |frame_value| frame_value,
-        };
+        if (self.transport_source.eof()) {
+            return try handleTransportEof(self);
+        }
+        if (!self.transport_source.available()) return .idle;
+        const frame = try self.transport_source.readFrame();
         self.liveness.noteIncoming(nowMillis());
         self.handleFrame(frame) catch |err| switch (err) {
             error.StreamReset => return .complete,
@@ -552,7 +568,6 @@ const StreamActiveClient = struct {
             else => return err,
         };
         _ = self.drainTransportWrites() catch return .transport_closed;
-        _ = try self.readReadyLocalSource();
         return try self.queueReadyTransportWritesAfterRead();
     }
 
@@ -584,23 +599,15 @@ const StreamActiveClient = struct {
 
     fn readLocalSource(self: *StreamActiveClient) !bool {
         if (!self.local_source.isInitialized()) return false;
-        const read = self.local_source.read() orelse return false;
-        switch (read) {
-            .bytes => |bytes| try appendStreamSourceBytes(self.state, self.options.source, bytes),
-            .eof => {
-                self.state.source_eof = true;
-                self.state.outbound.outbound_eof = true;
-            },
+        if (self.local_source.eof()) {
+            self.state.source_eof = true;
+            self.state.outbound.outbound_eof = true;
+            return true;
         }
+        if (!self.local_source.available()) return false;
+        const bytes = self.local_source.readBytes();
+        try appendStreamSourceBytes(self.state, self.options.source, bytes);
         return true;
-    }
-
-    fn readReadyLocalSource(self: *StreamActiveClient) !bool {
-        if (!self.local_source.isInitialized()) return false;
-        if (self.state.outbound.outbound_eof) return false;
-        if (self.state.bufferedBytes() >= max_buffered_bytes) return false;
-        if (!self.local_source.hasReadyUnit()) return false;
-        return try self.readLocalSource();
     }
 };
 
@@ -664,21 +671,20 @@ fn readStreamSourceFromDispatcher(
     source: dispatcher.ByteSource,
 ) !bool {
     if (state.outbound.outbound_eof) return false;
-    switch (source.read() orelse return false) {
-        .bytes => |bytes| try appendStreamSourceBytes(state, stream_source, bytes),
-        .eof => {
-            state.source_eof = true;
-            state.outbound.outbound_eof = true;
-        },
+    if (source.eof()) {
+        state.source_eof = true;
+        state.outbound.outbound_eof = true;
+        return true;
     }
+    if (!source.available()) return false;
+    try appendStreamSourceBytes(state, stream_source, source.readBytes());
     return true;
 }
 
 fn discardReadyBytes(source: dispatcher.ByteSource) void {
-    switch (source.read() orelse return) {
-        .bytes => {},
-        .eof => {},
-    }
+    if (source.eof()) return;
+    if (!source.available()) return;
+    _ = source.readBytes();
 }
 
 fn drainStreamSourceFromDispatcher(
@@ -687,11 +693,10 @@ fn drainStreamSourceFromDispatcher(
     source: dispatcher.ByteSource,
 ) !void {
     while (!state.outbound.outbound_eof and state.bufferedBytes() < max_buffered_bytes) {
-        if (!source.hasReadyUnit()) {
-            switch (try source.readReady()) {
-                .blocked, .progress => break,
-                .ready, .eof => {},
-            }
+        if (try readStreamSourceFromDispatcher(state, stream_source, source)) continue;
+        switch (try source.readReady()) {
+            .blocked, .progress => break,
+            .ready, .eof => {},
         }
         if (!try readStreamSourceFromDispatcher(state, stream_source, source)) break;
     }
@@ -775,12 +780,11 @@ pub fn runRemoteWorker(options: RemoteWorkerOptions) !void {
             transport_fd = core_fds.OwnedFd.init(try waitForReplacementWhileDisconnected(&state, replacement_listen_fd, &disconnected_options));
         }
 
-        const connected_fd = transport_fd.get();
         const outcome = try runConnectedStream(
             &state,
             .{
-                .read = connected_fd,
-                .write = connected_fd,
+                .read = transport_fd.get(),
+                .write = transport_fd.get(),
             },
             endpoint.activeClientOptions(options.blocking, replacement_listen_fd),
         );
@@ -879,13 +883,15 @@ const DisconnectedReplacementWait = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (try self.replacement_source.accept()) |fd| {
-            if (prepareAcceptedWorkerClient(fd)) |client_fd| {
-                self.replacement_fd = client_fd;
-                return .done;
+        if (self.replacement_source.available()) {
+            if (try self.replacement_source.accept()) |fd| {
+                if (prepareAcceptedWorkerClient(fd)) |client_fd| {
+                    self.replacement_fd = client_fd;
+                    return .done;
+                }
             }
         }
-        if (self.source.isInitialized() and self.source.hasReadyUnit()) {
+        if (self.source.isInitialized() and (self.source.available())) {
             _ = try readStreamSourceFromDispatcher(self.state, self.options.source, self.source);
         }
         return .done;
@@ -1137,6 +1143,7 @@ fn runConnectedStream(
         transport_fds,
         options,
     ) catch return .transport_closed;
+    defer active_client.deinit();
 
     while (true) {
         switch (try active_client.step(-1)) {
@@ -1165,21 +1172,34 @@ fn handleTransportFrame(
 
     switch (mutable.message_type) {
         .client_remote => {
-            var stream_frame = try protocol.decodeClientRemoteContentItem(active_client.state.allocator, &mutable);
-            defer stream_frame.deinit(active_client.state.allocator);
-            switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
-                .payload => |payload| {
-                    const proxy = switch (payload.item orelse return error.StreamUnexpectedFrame) {
-                        .proxy => |proxy_item| proxy_item,
-                        else => return error.StreamUnexpectedFrame,
-                    };
-                    try handleProxyStreamPayload(.{
-                        .active_client = active_client,
-                        .options = options,
-                        .item = proxy,
-                    });
+            var envelope = try protocol.decodeClientRemoteEnvelope(active_client.state.allocator, mutable.payload);
+            defer envelope.deinit(active_client.state.allocator);
+            switch (envelope.message orelse return error.StreamUnexpectedFrame) {
+                .content => {
+                    var stream_frame = try protocol.decodeClientRemoteItem(active_client.state.allocator, mutable.attached_bytes);
+                    defer stream_frame.deinit(active_client.state.allocator);
+                    switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
+                        .payload => |payload| {
+                            const proxy = switch (payload.item orelse return error.StreamUnexpectedFrame) {
+                                .proxy => |proxy_item| proxy_item,
+                                else => return error.StreamUnexpectedFrame,
+                            };
+                            try handleProxyStreamPayload(.{
+                                .active_client = active_client,
+                                .options = options,
+                                .item = proxy,
+                            });
+                        },
+                        .@"resume", .resume_ok, .ack => {},
+                    }
                 },
-                .@"resume", .resume_ok, .ack => {},
+                .eof => {
+                    try handleInboundEof(active_client, active_client.state.inboundQueuedNext());
+                },
+                .reset => {
+                    return error.StreamReset;
+                },
+                .open, .open_ok => return error.StreamUnexpectedFrame,
             }
         },
         .error_message => {
@@ -1194,9 +1214,6 @@ fn handleTransportFrame(
             switch (item.payload orelse return error.StreamUnexpectedFrame) {
                 .connection_event => |event| {
                     if (options.reconnect_status) |status| status.handleConnectionEvent(event);
-                    if (event.event) |event_payload| {
-                        if (event_payload == .daemon_disconnected) active_client.transport_disconnected_event_seen = true;
-                    }
                 },
                 .retry_now => {
                     if (options.control_input) |control| {
@@ -1257,14 +1274,17 @@ fn handleProxyStreamPayload(context: ProxyStreamPayloadContext) !void {
 fn handleInboundData(context: InboundProxyDataContext) !void {
     const sink = context.options.sink;
     const queued = try context.active_client.state.queueInboundData(context.offset, context.data);
+    if (queued == 0) {
+        try context.active_client.queueAck(context.active_client.state.inbound.recv_next_index);
+        return;
+    }
     if (queued != 0 and sink.fd < 0) return error.StreamSinkClosed;
     _ = try context.active_client.drainSinkWrites();
 }
 
 fn handleTransportEof(active_client: *StreamActiveClient) !StreamStepOutcome {
-    if (active_client.transport_disconnected_event_seen) return .transport_closed;
-    try handleInboundEof(active_client, active_client.state.inboundQueuedNext());
-    return if (active_client.state.complete()) .complete else .progress;
+    _ = active_client;
+    return .transport_closed;
 }
 
 fn handleInboundEof(
@@ -1364,6 +1384,10 @@ pub fn requestProxyRemoteCleanup(allocator: std.mem.Allocator, guid: []const u8)
 
 pub fn activeProxyRemoteProcessCount() usize {
     return proxy_remote.activeCount();
+}
+
+pub fn proxyRemoteProcessRegistered(guid: []const u8) bool {
+    return proxy_remote.registeredProcessAlive(guid);
 }
 
 fn nowMillis() u64 {
@@ -1539,7 +1563,8 @@ const ReconnectInputDispatcherPoll = struct {
             }
         }
         if (self.control.control_fd.* >= 0) {
-            try self.io_task.requireSource(try self.control.control_reader.source(self.control.control_fd.*));
+            const control_source = try self.control.control_reader.source(self.control.control_fd.*);
+            try self.io_task.requireSource(control_source);
         }
     }
 
@@ -1550,25 +1575,33 @@ const ReconnectInputDispatcherPoll = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (self.interrupt_source.isInitialized() and self.interrupt_source.hasReadyUnit()) {
+        if (self.interrupt_source.isInitialized() and self.interrupt_source.eof()) {
+            self.finish(self.control.input_control.consumeAction());
+            return .done;
+        }
+        if (self.interrupt_source.isInitialized() and self.interrupt_source.available()) {
             discardReadyBytes(self.interrupt_source);
             if (self.control.interrupt) |local_interrupt| local_interrupt.consume();
             self.finish(.interrupt);
             return .done;
         }
-        if (self.input_source.isInitialized() and self.input_source.hasReadyUnit()) {
+        if (self.input_source.isInitialized() and
+            (self.input_source.available()))
+        {
             self.finish(readReconnectInputSource(self.control.state, self.input_source, self.control.input_control));
             return .done;
         }
-        if (self.reconnect_source.isInitialized() and !self.reconnect_source.eql(self.input_source) and self.reconnect_source.hasReadyUnit()) {
+        if (self.reconnect_source.isInitialized() and !self.reconnect_source.eql(self.input_source) and
+            (self.reconnect_source.available()))
+        {
             readReconnectControlSource(self.reconnect_source, self.control.input_control);
             self.finish(self.control.input_control.consumeAction());
             return .done;
         }
         if (self.control.control_fd.* >= 0) {
             const control_source = try self.control.control_reader.source(self.control.control_fd.*);
-            if (control_source.asSource().hasReadyUnit()) {
-                if (!readControlInput(self.control.control_fd.*, self.control.input_control, &self.control.control_reader)) self.control.control_fd.* = -1;
+            if (control_source.available()) {
+                if (!readBufferedControlInput(self.control.control_fd.*, self.control.input_control, &self.control.control_reader)) self.control.control_fd.* = -1;
                 self.finish(self.control.input_control.consumeAction());
                 return .done;
             }
@@ -1600,17 +1633,15 @@ fn readReconnectInputSource(
     source: dispatcher.ByteSource,
     input_control: *StreamInputControl,
 ) StreamControlAction {
-    switch (source.read() orelse return input_control.consumeAction()) {
-        .bytes => |bytes| {
-            var filtered: [max_chunk_bytes]u8 = undefined;
-            const filtered_bytes = input_control.filter(bytes, &filtered);
-            state.appendOutbound(filtered_bytes) catch {};
-        },
-        .eof => {
-            state.source_eof = true;
-            state.outbound.outbound_eof = true;
-        },
+    if (source.eof()) {
+        state.source_eof = true;
+        state.outbound.outbound_eof = true;
+        return input_control.consumeAction();
     }
+    if (!source.available()) return input_control.consumeAction();
+    var filtered: [max_chunk_bytes]u8 = undefined;
+    const filtered_bytes = input_control.filter(source.readBytes(), &filtered);
+    state.appendOutbound(filtered_bytes) catch {};
     return input_control.consumeAction();
 }
 
@@ -1618,10 +1649,9 @@ fn readReconnectControlSource(
     source: dispatcher.ByteSource,
     input_control: *StreamInputControl,
 ) void {
-    switch (source.read() orelse return) {
-        .bytes => |bytes| input_control.observeControlOnly(bytes),
-        .eof => {},
-    }
+    if (source.eof()) return;
+    if (!source.available()) return;
+    input_control.observeControlOnly(source.readBytes());
 }
 
 fn readControlInput(control_fd: c.fd_t, input_control: *StreamInputControl, reader: *proxy_diagnostics.Reader) bool {
@@ -1629,7 +1659,7 @@ fn readControlInput(control_fd: c.fd_t, input_control: *StreamInputControl, read
     const allocator = app_allocator.allocator();
     while (true) {
         var message = switch (reader.readReady(allocator, control_fd) catch return false) {
-            .blocked, .progress => return true,
+            .not_ready, .progress => return true,
             .eof, .truncated_frame => return false,
             .message => |value| value,
         };
@@ -1639,6 +1669,26 @@ fn readControlInput(control_fd: c.fd_t, input_control: *StreamInputControl, read
             else => {},
         }
     }
+}
+
+fn readBufferedControlInput(
+    control_fd: c.fd_t,
+    input_control: *StreamInputControl,
+    reader: *proxy_diagnostics.Reader,
+) bool {
+    if (control_fd < 0) return false;
+    const allocator = app_allocator.allocator();
+    var message = switch (reader.readReadyFromTask(allocator, control_fd) catch return false) {
+        .not_ready, .progress => return true,
+        .eof, .truncated_frame => return false,
+        .message => |value| value,
+    };
+    defer message.deinit(allocator);
+    switch (message.message) {
+        .retry_now => input_control.reconnect_requested = true,
+        else => {},
+    }
+    return true;
 }
 
 const test_support = if (builtin.is_test) struct {
@@ -1885,6 +1935,68 @@ test "disconnected proxy stream notices source eof before retry" {
     try std.testing.expect(try disconnectedSourceClosed(core_blocking.fromTest(), &state, source[0], &input_control));
     try std.testing.expect(state.source_eof);
     try std.testing.expect(state.outbound.outbound_eof);
+}
+
+test "disconnected proxy stream drains open source without eof" {
+    const source = try posix.pipe();
+    defer posix.close(source[0]);
+    defer posix.close(source[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    var input_control = StreamInputControl{ .enabled = false };
+
+    try std.testing.expectEqual(@as(usize, 5), try posix.write(source[1], "after"));
+    try std.testing.expect(!try disconnectedSourceClosed(core_blocking.fromTest(), &state, source[0], &input_control));
+    try std.testing.expect(!state.source_eof);
+    try std.testing.expect(!state.outbound.outbound_eof);
+    try std.testing.expectEqualStrings("after", state.outbound.outbound.items);
+}
+
+test "proxy stream treats fd eof as transport closed" {
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    var active_client = try test_support.activeClientWithTransport(&state, -1, -1, .{
+        .blocking = core_blocking.fromTest(),
+    });
+    defer active_client.deinit();
+
+    try std.testing.expectEqual(StreamStepOutcome.transport_closed, try handleTransportEof(&active_client));
+    try std.testing.expect(!state.source_eof);
+    try std.testing.expect(!state.complete());
+}
+
+test "proxy stream handles client remote eof envelope as logical inbound eof" {
+    const transport_out = try posix.pipe();
+    defer posix.close(transport_out[0]);
+    defer posix.close(transport_out[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+
+    var state = test_support.streamState();
+    defer state.deinit();
+    var active_client = try test_support.activeClientWithTransport(&state, -1, transport_out[1], .{
+        .blocking = core_blocking.fromTest(),
+    });
+    defer active_client.deinit();
+
+    const payload = try protocol.encodeClientRemoteEnvelopePayload(std.testing.allocator, protocol.clientRemoteEnvelopeEof());
+    try handleTransportFrame(
+        &active_client,
+        &active_client.options,
+        .{
+            .message_type = .client_remote,
+            .payload = payload,
+        },
+    );
+
+    try std.testing.expect(state.inbound.inbound_eof);
+    try std.testing.expect(state.inbound_eof_applied);
 }
 
 test "proxy mux close queues startup reset through dispatcher" {

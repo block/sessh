@@ -144,7 +144,9 @@ const RawDirection = struct {
     }
 
     fn configureTask(self: *RawDirection, task: *dispatcher.DispatchTask) !void {
-        if (self.wantsRead()) try task.requireSource(self.source);
+        if (self.wantsRead()) {
+            try task.requireSource(self.source);
+        }
         if (self.sink.hasPendingWrite()) {
             try task.requireSinkDrain(self.sink);
         }
@@ -152,11 +154,12 @@ const RawDirection = struct {
 
     fn readSource(self: *RawDirection) !void {
         if (!self.wantsRead()) return;
-        const read = self.source.read() orelse return;
-        switch (read) {
-            .bytes => |bytes| try self.sink.writeBytes(bytes),
-            .eof => self.closeReadAndMaybeWrite(),
+        if (self.source.eof()) {
+            self.closeReadAndMaybeWrite();
+            return;
         }
+        if (!self.source.available()) return;
+        try self.sink.writeBytes(self.source.readBytes());
     }
 
     fn noteSinkProgress(self: *RawDirection) void {

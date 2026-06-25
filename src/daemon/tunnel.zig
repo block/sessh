@@ -64,6 +64,7 @@ const RemoteStreamRef = union(enum) {
 const ReadyRemoteSource = struct {
     stream: RemoteStreamRef,
     source: dispatcher.FrameSource,
+    eof: bool = false,
 };
 
 const RemoteStreamView = struct {
@@ -73,17 +74,24 @@ const RemoteStreamView = struct {
     cleanup_recorded: *bool,
 
     fn requireIo(self: RemoteStreamView, task: *dispatcher.DispatchTask) !void {
-        if (self.endpoint.source.isInitialized()) try task.requireSource(self.endpoint.source);
+        if (self.endpoint.source.isInitialized()) {
+            try task.requireSource(self.endpoint.source);
+        }
         if (self.endpoint.sink.isInitialized()) {
             try task.requireSinkCapacity(self.endpoint.sink);
             if (self.endpoint.sink.hasPendingWrite()) try task.requireSinkDrain(self.endpoint.sink);
         }
     }
 
-    fn readySource(self: RemoteStreamView) ?dispatcher.FrameSource {
+    fn readySource(self: RemoteStreamView) ?ReadyRemoteSource {
         if (!self.endpoint.source.isInitialized()) return null;
-        if (!self.endpoint.source.asSource().hasReadyUnit()) return null;
-        return self.endpoint.source;
+        if (self.endpoint.source.eof()) {
+            return .{ .stream = self.ref, .source = self.endpoint.source, .eof = true };
+        }
+        if (self.endpoint.source.available()) {
+            return .{ .stream = self.ref, .source = self.endpoint.source };
+        }
+        return null;
     }
 
     fn takeSinkWriteError(self: RemoteStreamView) ?anyerror {
@@ -126,9 +134,8 @@ const MuxRemoteStreams = struct {
         }
     }
 
-    // Return the first worker readiness event already captured by Dispatcher.
-    // The caller loops on this so multiple ready workers are drained fairly
-    // during the same task run without exposing terminal/proxy array details.
+    // Return the worker readiness event selected by Dispatcher for this
+    // callback, while preserving a stable scan order across callbacks.
     fn nextReadySource(self: *MuxRemoteStreams) ?ReadyRemoteSource {
         const total = self.streamCount();
         if (total == 0) {
@@ -140,13 +147,12 @@ const MuxRemoteStreams = struct {
         while (scanned < total) : (scanned += 1) {
             const ordinal = (self.next_ready_cursor + scanned) % total;
             const view = self.viewAtOrdinal(ordinal);
-            const source = view.readySource() orelse continue;
+            const ready = view.readySource() orelse continue;
             self.next_ready_cursor = (ordinal + 1) % total;
-            return .{ .stream = view.ref, .source = source };
+            return ready;
         }
         return null;
     }
-
     fn takeSinkWriteError(self: *MuxRemoteStreams) ?anyerror {
         var ordinal: usize = 0;
         while (ordinal < self.streamCount()) : (ordinal += 1) {
@@ -294,7 +300,7 @@ fn runMuxConnectionTask(
         .closed => return .done,
     }
 
-    while (connection.remote_streams.nextReadySource()) |ready| {
+    if (connection.remote_streams.nextReadySource()) |ready| {
         switch (readRemoteProcessInner(connection, daemon_dispatcher, ready) catch |err| {
             daemon_log.infof(connection.allocator, "mux remote process failed error={t}", .{err});
             connection.deinit(daemon_dispatcher);
@@ -316,26 +322,16 @@ fn readMuxConnectionInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !ConnectionEventResult {
-    while (true) {
-        var frame = switch (connection.mux_source.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                daemon_log.infof(connection.allocator, "daemon mux connection closing reason=truncated_frame", .{});
-                connection.deinit(daemon_dispatcher);
-                return .closed;
-            },
-            else => return err,
-        }) {
-            .blocked => return .alive,
-            .eof => {
-                daemon_log.infof(connection.allocator, "daemon mux connection closing reason=eof", .{});
-                connection.deinit(daemon_dispatcher);
-                return .closed;
-            },
-            .frame => |frame_value| frame_value,
-        };
-        defer frame.deinit(connection.allocator);
-        try handleMuxConnectionFrame(connection, daemon_dispatcher, frame);
+    if (connection.mux_source.eof()) {
+        daemon_log.infof(connection.allocator, "daemon mux connection closing reason=eof", .{});
+        connection.deinit(daemon_dispatcher);
+        return .closed;
     }
+    if (!connection.mux_source.available()) return .alive;
+    var frame = try connection.mux_source.readFrame();
+    defer frame.deinit(connection.allocator);
+    try handleMuxConnectionFrame(connection, daemon_dispatcher, frame);
+    return .alive;
 }
 
 fn refreshMuxConnectionTask(connection: *MuxConnection, daemon_dispatcher: *dispatcher.Dispatcher) !void {
@@ -657,9 +653,9 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     try ready_task.requireSource(third_source);
     try ready_task.schedule(&d);
     _ = try d.runOnce();
-    try std.testing.expect(first_source.asSource().hasReadyUnit());
-    try std.testing.expect(second_source.asSource().hasReadyUnit());
-    try std.testing.expect(third_source.asSource().hasReadyUnit());
+    try std.testing.expect(first_source.available());
+    try std.testing.expect(second_source.available());
+    try std.testing.expect(third_source.available());
 
     const first = streams.nextReadySource() orelse return error.ExpectedReadySource;
     switch (first.stream) {
@@ -683,14 +679,56 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     }
 }
 
+test "mux remote stream readiness reports worker eof" {
+    const allocator = std.testing.allocator;
+    var d = try dispatcher.Dispatcher.init(allocator);
+    defer d.deinit();
+
+    const pipe = try std.posix.pipe();
+    defer _ = c.close(pipe[0]);
+    _ = c.close(pipe[1]);
+
+    var streams = MuxRemoteStreams{};
+    defer streams.closeAll(allocator, null);
+
+    const source = try d.frameSource(pipe[0]);
+    try streams.proxy.append(allocator, .{
+        .stream_id = 1,
+        .endpoint = .{ .source = source },
+    });
+
+    const ReadyProbe = struct {
+        fn run(
+            _: *@This(),
+            _: *dispatcher.Dispatcher,
+            _: *dispatcher.DispatchTask,
+        ) !dispatch_io.DispatchTaskStatus {
+            return .pending;
+        }
+    };
+    var ready_probe = ReadyProbe{};
+    var ready_task = dispatcher.initTask(ReadyProbe, allocator, &ready_probe, ReadyProbe.run);
+    defer ready_task.deinit();
+    try ready_task.requireSource(source);
+    try ready_task.schedule(&d);
+    _ = try d.runOnce();
+
+    const ready = streams.nextReadySource() orelse return error.ExpectedReadySource;
+    try std.testing.expect(ready.eof);
+    switch (ready.stream) {
+        .terminal => return error.UnexpectedReadySource,
+        .proxy => |index| try std.testing.expectEqual(@as(usize, 0), index),
+    }
+}
+
 fn readRemoteProcessInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     ready: ReadyRemoteSource,
 ) !ConnectionEventResult {
     return switch (ready.stream) {
-        .terminal => |index| readTerminalRemoteInner(connection, daemon_dispatcher, index, ready.source),
-        .proxy => |index| readProxyRemoteInner(connection, daemon_dispatcher, index, ready.source),
+        .terminal => |index| readTerminalRemoteInner(connection, daemon_dispatcher, index, ready),
+        .proxy => |index| readProxyRemoteInner(connection, daemon_dispatcher, index, ready),
     };
 }
 
@@ -701,39 +739,28 @@ fn readTerminalRemoteInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     initial_index: usize,
-    source: dispatcher.FrameSource,
+    ready: ReadyRemoteSource,
 ) !ConnectionEventResult {
+    const source = ready.source;
     var stream_index = initial_index;
-    while (true) {
-        if (stream_index >= connection.remote_streams.terminal.items.len or
-            !connection.remote_streams.terminal.items[stream_index].endpoint.source.eql(source))
-        {
-            stream_index = session_daemon_handler.findTerminalMuxStreamIndexBySource(&connection.remote_streams.terminal, source) orelse return .alive;
-        }
-        var stream = &connection.remote_streams.terminal.items[stream_index];
-        var frame = switch (stream.endpoint.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                return closeTerminalRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
-            },
-            else => return err,
-        }) {
-            .blocked => return .alive,
-            .eof => {
-                return closeTerminalRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
-            },
-            .frame => |frame| frame,
-        };
-        defer frame.deinit(connection.allocator);
-        if (try session_daemon_handler.forwardTerminalRemoteFrameToMux(.{
-            .allocator = connection.allocator,
-            .mux_writer = muxWriter(connection),
-            .stream = stream,
-            .frame = &frame,
-        })) {
-            continue;
-        }
+    if (stream_index >= connection.remote_streams.terminal.items.len or
+        !connection.remote_streams.terminal.items[stream_index].endpoint.source.eql(source))
+    {
+        stream_index = session_daemon_handler.findTerminalMuxStreamIndexBySource(&connection.remote_streams.terminal, source) orelse return .alive;
+    }
+    if (ready.eof) {
         return closeTerminalRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
     }
+    var stream = &connection.remote_streams.terminal.items[stream_index];
+    var frame = try stream.endpoint.readFrame();
+    defer frame.deinit(connection.allocator);
+    if (try session_daemon_handler.forwardTerminalRemoteFrameToMux(.{
+        .allocator = connection.allocator,
+        .mux_writer = muxWriter(connection),
+        .stream = stream,
+        .frame = &frame,
+    })) return .alive;
+    return closeTerminalRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
 }
 
 fn closeTerminalRemoteAfterProcessClose(
@@ -771,46 +798,34 @@ fn readProxyRemoteInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     initial_index: usize,
-    source: dispatcher.FrameSource,
+    ready: ReadyRemoteSource,
 ) !ConnectionEventResult {
+    const source = ready.source;
     var stream_index = initial_index;
-    while (true) {
-        if (stream_index >= connection.remote_streams.proxy.items.len or
-            !connection.remote_streams.proxy.items[stream_index].endpoint.source.eql(source))
-        {
-            stream_index = proxy_worker.findProxyMuxStreamIndexBySource(&connection.remote_streams.proxy, source) orelse return .alive;
-        }
-        var stream = &connection.remote_streams.proxy.items[stream_index];
-        var frame = switch (stream.endpoint.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                closeProxyRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
-                return .alive;
-            },
-            else => return err,
-        }) {
-            .blocked => return .alive,
-            .eof => {
-                closeProxyRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
-                return .alive;
-            },
-            .frame => |frame| frame,
-        };
-        defer frame.deinit(connection.allocator);
-        if (try proxy_worker.handleProxyRemoteControlFrame(connection.allocator, stream, &frame)) {
-            _ = try proxy_worker.drainProxyProcessWrites(stream);
-            continue;
-        }
-        if (try proxy_worker.forwardProxyRemoteFrameToMux(.{
-            .allocator = connection.allocator,
-            .mux_writer = muxWriter(connection),
-            .stream = stream,
-            .frame = &frame,
-        })) {
-            continue;
-        }
+    if (stream_index >= connection.remote_streams.proxy.items.len or
+        !connection.remote_streams.proxy.items[stream_index].endpoint.source.eql(source))
+    {
+        stream_index = proxy_worker.findProxyMuxStreamIndexBySource(&connection.remote_streams.proxy, source) orelse return .alive;
+    }
+    if (ready.eof) {
         closeProxyRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
         return .alive;
     }
+    var stream = &connection.remote_streams.proxy.items[stream_index];
+    var frame = try stream.endpoint.readFrame();
+    defer frame.deinit(connection.allocator);
+    if (try proxy_worker.handleProxyRemoteControlFrame(connection.allocator, stream, &frame)) {
+        _ = try proxy_worker.drainProxyProcessWrites(stream);
+        return .alive;
+    }
+    if (try proxy_worker.forwardProxyRemoteFrameToMux(.{
+        .allocator = connection.allocator,
+        .mux_writer = muxWriter(connection),
+        .stream = stream,
+        .frame = &frame,
+    })) return .alive;
+    closeProxyRemoteAfterProcessClose(connection, daemon_dispatcher, stream_index);
+    return .alive;
 }
 
 fn closeProxyRemoteAfterProcessClose(
@@ -821,7 +836,9 @@ fn closeProxyRemoteAfterProcessClose(
     const stream = connection.remote_streams.proxy.swapRemove(stream_index);
     switch (stream.worker_output) {
         .open => {
-            frame_sink_writer.writeMuxEnvelope(muxWriter(connection), protocol.muxEnvelopeReset(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+            if (!proxyWorkerProcessRegistered(stream)) {
+                frame_sink_writer.writeMuxEnvelope(muxWriter(connection), protocol.muxEnvelopeReset(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+            }
         },
         .eof_sent, .reset_sent => {},
     }
@@ -831,4 +848,8 @@ fn closeProxyRemoteAfterProcessClose(
         .send_startup_failed = false,
         .daemon_dispatcher = daemon_dispatcher,
     });
+}
+
+fn proxyWorkerProcessRegistered(stream: proxy_worker.ProxyMuxStream) bool {
+    return stream.proxy_guid.isSet() and proxy_worker.proxyRemoteProcessRegistered(stream.proxy_guid.slice());
 }

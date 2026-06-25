@@ -93,16 +93,19 @@ const ClientContext = struct {
     fn initDispatchTasks(self: *ClientContext) !void {
         self.read_peer_hello_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerHello));
         errdefer self.read_peer_hello_task.deinit();
+        self.read_peer_hello_task.setSourceReadiness(.any);
         try self.read_peer_hello_task.requireSource(self.source);
         try self.read_peer_hello_task.requireSinkCapacity(self.sink);
 
         self.read_peer_reply_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readPeerReply));
         errdefer self.read_peer_reply_task.deinit();
+        self.read_peer_reply_task.setSourceReadiness(.any);
         try self.read_peer_reply_task.requireSource(self.source);
         try self.read_peer_reply_task.requireSinkCapacity(self.sink);
 
         self.read_initial_request_task = dispatcher.initTask(ClientContext, self.allocator, self, clientTaskCallback(readInitialRequest));
         errdefer self.read_initial_request_task.deinit();
+        self.read_initial_request_task.setSourceReadiness(.any);
         try self.read_initial_request_task.requireSource(self.source);
         try self.read_initial_request_task.requireSinkCapacity(self.sink);
 
@@ -244,14 +247,11 @@ fn readInitialRequest(
 // next task and let the current one finish.
 fn readReadyClientFrame(context: *ClientContext) !?protocol.OwnedFrame {
     if (context.sink.takeWriteError()) |err| return err;
-    return switch (try context.source.readFrame()) {
-        .blocked => return error.ExpectedReadyClientFrame,
-        .eof => {
-            closeDaemonClient(context, .peer_disconnected);
-            return null;
-        },
-        .frame => |frame_value| frame_value,
-    };
+    if (context.source.eof()) {
+        closeDaemonClient(context, .peer_disconnected);
+        return null;
+    }
+    return try context.source.readFrame();
 }
 
 fn finishFailedDaemonClientTask(context: *ClientContext, err: anyerror) dispatch_io.DispatchTaskStatus {

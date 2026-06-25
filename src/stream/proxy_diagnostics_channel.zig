@@ -31,7 +31,7 @@ pub const OwnedMessage = struct {
 };
 
 pub const ReadStatus = union(enum) {
-    blocked,
+    not_ready,
     progress,
     eof,
     truncated_frame,
@@ -66,18 +66,33 @@ pub const Reader = struct {
 
     pub fn readReady(self: *Reader, allocator: std.mem.Allocator, fd: c.fd_t) !ReadStatus {
         try self.ensureFrameSource(fd);
-        switch (self.frame_source.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => return .truncated_frame,
-            else => return err,
-        }) {
-            .blocked => return .blocked,
-            .eof => return .eof,
-            .frame => |frame_value| {
-                var frame = frame_value;
+        switch (try self.frame_source.readReady()) {
+            .blocked => return .not_ready,
+            .progress => return .progress,
+            .eof => {
+                return .eof;
+            },
+            .ready => {
+                var frame = try self.frame_source.readFrame();
                 defer frame.deinit(allocator);
                 return .{ .message = try messageFromFrame(allocator, frame) };
             },
         }
+    }
+
+    pub fn readReadyFromTask(
+        self: *Reader,
+        allocator: std.mem.Allocator,
+        fd: c.fd_t,
+    ) !ReadStatus {
+        try self.ensureFrameSource(fd);
+        if (self.frame_source.eof()) {
+            return .eof;
+        }
+        if (!self.frame_source.available()) return .not_ready;
+        var frame = try self.frame_source.readFrame();
+        defer frame.deinit(allocator);
+        return .{ .message = try messageFromFrame(allocator, frame) };
     }
 };
 
@@ -129,7 +144,7 @@ test "proxy diagnostics uses client daemon frames" {
         fn readMessage(reader: *Reader, allocator: std.mem.Allocator, fd: c.fd_t) !OwnedMessage {
             while (true) {
                 switch (try reader.readReady(allocator, fd)) {
-                    .blocked => return error.WouldBlock,
+                    .not_ready => return error.WouldBlock,
                     .progress => continue,
                     .message => |message| return message,
                     .eof => return error.EndOfStream,

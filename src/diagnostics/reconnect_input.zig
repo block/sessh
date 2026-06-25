@@ -135,7 +135,9 @@ const PollWait = struct {
         self.io_task = dispatcher.initTask(PollWait, d.allocator, self, runIo);
         self.io_task.setSourceReadiness(.any);
         try self.io_task.requireSource(self.input_source);
-        if (self.diagnostic_source.isInitialized()) try self.io_task.requireSource(self.diagnostic_source);
+        if (self.diagnostic_source.isInitialized()) {
+            try self.io_task.requireSource(self.diagnostic_source);
+        }
         try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
@@ -153,12 +155,18 @@ const PollWait = struct {
     fn pollImmediate(self: *PollWait) !Decision {
         if (self.diagnostic_source.isInitialized()) {
             switch (try self.diagnostic_source.readReady()) {
-                .ready, .eof => drainDiagnosticNotifierSource(self.diagnostic_source),
+                .ready, .eof => {
+                    if (self.diagnostic_source.eof()) return .wait_elapsed;
+                    drainDiagnosticNotifierSource(self.diagnostic_source);
+                },
                 .blocked, .progress => {},
             }
         }
         switch (try self.input_source.readReady()) {
-            .ready, .eof => return self.readInput(),
+            .ready, .eof => {
+                if (self.input_source.eof()) return .client_hangup;
+                return self.readInput();
+            },
             .blocked, .progress => return .wait_elapsed,
         }
     }
@@ -170,10 +178,12 @@ const PollWait = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (self.diagnostic_source.isInitialized() and self.diagnostic_source.hasReadyUnit()) {
+        if (self.diagnostic_source.isInitialized() and
+            (self.diagnostic_source.available()))
+        {
             drainDiagnosticNotifierSource(self.diagnostic_source);
         }
-        if (self.input_source.hasReadyUnit()) {
+        if (self.input_source.available()) {
             self.decision = try self.readInput();
         } else {
             self.decision = .wait_elapsed;
@@ -190,19 +200,15 @@ const PollWait = struct {
         _ = d;
         _ = task;
         _ = event;
-        if (self.input_source.hasReadyUnit()) return .done;
-        if (self.diagnostic_source.isInitialized() and self.diagnostic_source.hasReadyUnit()) return .done;
         self.decision = .wait_elapsed;
         return .done;
     }
 
     fn readInput(self: *PollWait) !Decision {
         var filtered: [512]u8 = undefined;
-        const read = self.input_source.read() orelse return .wait_elapsed;
-        const bytes = switch (read) {
-            .bytes => |bytes| bytes,
-            .eof => return .client_hangup,
-        };
+        if (self.input_source.eof()) return .client_hangup;
+        if (!self.input_source.available()) return .wait_elapsed;
+        const bytes = self.input_source.readBytes();
 
         switch (reconnect_control.scanInput(bytes)) {
             .reconnect_now => {
@@ -235,16 +241,14 @@ pub const PollOptions = struct {
 
 fn drainDiagnosticNotifierSource(source: dispatcher.ByteSource) void {
     while (true) {
-        if (!source.hasReadyUnit()) {
+        if (source.eof()) return;
+        if (!source.available()) {
             switch (source.readReady() catch return) {
                 .blocked, .progress => return,
-                .ready, .eof => {},
+                .ready, .eof => continue,
             }
         }
-        switch (source.read() orelse return) {
-            .bytes => {},
-            .eof => return,
-        }
+        _ = source.readBytes();
     }
 }
 
