@@ -3,6 +3,7 @@ const std = @import("std");
 const visible_client_state = @import("visible_client_state.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const terminal = @import("../tty/terminal.zig");
 
 const pb = protocol.pb;
@@ -61,7 +62,7 @@ fn writeResizeWithRepaint(
     session: *VisibleClientSessionState,
 ) !void {
     const repaint_request_seq = session.pending_repaint.startResize();
-    try writer.writeTerminalEmulatorPayload(.{ .resize = resizeMessage(.{
+    try frame_sink_writer.writeTerminalEmulatorPayload(writer, .{ .resize = resizeMessage(.{
         .size = size,
         .viewport_offset = nonZeroViewportOffset(session.viewport_offset),
         .repaint_request = .{
@@ -75,13 +76,13 @@ pub fn writeScreenRepaint(
     writer: dispatcher.FrameSink,
     session: *VisibleClientSessionState,
 ) !void {
-    try writer.writeTerminalEmulatorPayload(.{ .repaint_request = .{
+    try frame_sink_writer.writeTerminalEmulatorPayload(writer, .{ .repaint_request = .{
         .repaint_request_seq = session.pending_repaint.start(),
     } });
 }
 
 fn writeInput(options: QueueInputChunksOptions) !void {
-    try options.writer.writeTerminalEmulatorPayload(.{ .input = .{
+    try frame_sink_writer.writeTerminalEmulatorPayload(options.writer, .{ .input = .{
         .data = options.bytes,
         .input_seq = options.session.input_ack_tracker.allocate(if (options.paste_like) .paste_like else .normal),
     } });

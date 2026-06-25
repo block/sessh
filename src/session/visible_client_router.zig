@@ -7,6 +7,7 @@ const c = std.c;
 const app_allocator = @import("../core/app_allocator.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 const terminal = @import("../tty/terminal.zig");
 const input_translation = @import("input_translation.zig");
@@ -100,17 +101,7 @@ pub const VisibleClient = struct {
         };
     }
 
-    pub fn readReady(self: *VisibleClient) !dispatch_io.SourceReadStatus {
-        if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
-        return self.source.readReady();
-    }
-
-    pub fn popFrame(self: *VisibleClient) ?protocol.OwnedFrame {
-        if (!self.source.isInitialized()) return null;
-        return self.source.popFrame();
-    }
-
-    pub fn readFrame(self: *VisibleClient) !dispatch_io.FrameSource.Read {
+    pub fn readFrame(self: *VisibleClient) !dispatch_io.FrameSourceState.Read {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
         return self.source.readFrame();
     }
@@ -180,25 +171,15 @@ pub const PendingWorkerClient = struct {
 
     pub fn queueTerminalEmulatorFrame(self: *PendingWorkerClient, payload: protocol.TerminalEmulatorPayload) !void {
         if (!self.sink.isInitialized()) return error.PendingWorkerClientWriterMissing;
-        try self.sink.writeTerminalEmulatorPayload(payload);
+        try frame_sink_writer.writeTerminalEmulatorPayload(self.sink, payload);
     }
 
     pub fn writeDaemonTunnelPayload(self: *PendingWorkerClient, payload: protocol.DaemonTunnelPayload) !void {
         if (!self.sink.isInitialized()) return error.PendingWorkerClientWriterMissing;
-        try self.sink.writeDaemonTunnelPayload(payload);
+        try frame_sink_writer.writeDaemonTunnelPayload(self.sink, payload);
     }
 
-    pub fn readReady(self: *PendingWorkerClient) !dispatch_io.SourceReadStatus {
-        if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
-        return self.source.readReady();
-    }
-
-    pub fn popFrame(self: *PendingWorkerClient) ?protocol.OwnedFrame {
-        if (!self.source.isInitialized()) return null;
-        return self.source.popFrame();
-    }
-
-    pub fn readFrame(self: *PendingWorkerClient) !dispatch_io.FrameSource.Read {
+    pub fn readFrame(self: *PendingWorkerClient) !dispatch_io.FrameSourceState.Read {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
         return self.source.readFrame();
     }

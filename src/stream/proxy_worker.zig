@@ -13,6 +13,7 @@ const app_allocator = @import("../core/app_allocator.zig");
 const non_suspending_timer = @import("../core/non_suspending_timer.zig");
 const daemon_log = @import("../daemon/log.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const protocol_test_helpers = if (builtin.is_test) @import("../protocol/test_helpers.zig") else struct {};
 const dispatch_io = @import("../core/dispatch_io.zig");
 const client_log = @import("../core/client_log.zig");
@@ -222,7 +223,7 @@ const StreamActiveClient = struct {
 
     fn writeDaemonTunnelPayload(self: *StreamActiveClient, payload: protocol.DaemonTunnelPayload) !void {
         self.ensureTransportWriter();
-        try self.transport_writer.writeDaemonTunnelPayload(payload);
+        try frame_sink_writer.writeDaemonTunnelPayload(self.transport_writer, payload);
     }
 
     fn writeProxyStreamItem(self: *StreamActiveClient, item: pb.ProxyStreamItem) !void {
@@ -231,7 +232,7 @@ const StreamActiveClient = struct {
             self.outbound_item_next,
             .{ .proxy = item },
         );
-        try self.transport_writer.writeClientRemoteItem(frame);
+        try frame_sink_writer.writeClientRemoteItem(self.transport_writer, frame);
         self.outbound_item_next +|= 1;
     }
 
@@ -468,9 +469,25 @@ const StreamActiveClient = struct {
     }
 
     fn handleStepReady(self: *StreamActiveClient) !StreamStepOutcome {
-        const state = self.state;
+        if (self.terminalWriteErrorOutcome()) |outcome| return outcome;
+        if (try self.handleReadyControlSources()) |outcome| return outcome;
+
+        var made_progress = false;
+        if (try self.drainReadyWrites(&made_progress)) |outcome| return outcome;
+        if (self.transport_source.asSource().hasReadyUnit()) return try self.handleReadyTransportSource();
+        if (!self.hasPendingTransportWrite() and self.local_source.isInitialized() and self.local_source.hasReadyUnit()) {
+            return try self.handleReadyLocalSource();
+        }
+        return if (made_progress) .progress else .idle;
+    }
+
+    fn terminalWriteErrorOutcome(self: *StreamActiveClient) ?StreamStepOutcome {
         if (self.transport_writer.takeWriteError() != null) return .transport_closed;
         if (self.local_sink.isInitialized() and self.local_sink.takeWriteError() != null) return .complete;
+        return null;
+    }
+
+    fn handleReadyControlSources(self: *StreamActiveClient) !?StreamStepOutcome {
         if (self.replacement_source.isInitialized()) {
             if (try self.replacement_source.accept()) |fd| {
                 if (prepareAcceptedWorkerClient(fd)) |client_fd| {
@@ -484,7 +501,7 @@ const StreamActiveClient = struct {
         }
         if (self.options.control_fd >= 0 and self.options.control_input != null) {
             const control_source = try self.control_reader.source(self.options.control_fd);
-            if (control_source.hasReadyUnit()) {
+            if (control_source.asSource().hasReadyUnit()) {
                 if (self.options.control_input) |control| {
                     if (!readControlInput(self.options.control_fd, control, &self.control_reader)) self.options.control_fd = -1;
                 }
@@ -498,11 +515,14 @@ const StreamActiveClient = struct {
             }
         }
 
-        var made_progress = false;
+        return null;
+    }
+
+    fn drainReadyWrites(self: *StreamActiveClient, made_progress: *bool) !?StreamStepOutcome {
         if (self.hasPendingTransportWrite()) {
             switch (self.drainTransportWrites() catch return .transport_closed) {
                 .blocked => {},
-                .progress, .drained => made_progress = true,
+                .progress, .drained => made_progress.* = true,
             }
         }
         if (self.pending_sink_delivery_len != 0 or (self.local_sink.isInitialized() and self.local_sink.hasPendingWrite())) {
@@ -511,44 +531,44 @@ const StreamActiveClient = struct {
                 else => return err,
             };
             _ = self.drainTransportWrites() catch return .transport_closed;
-            if (sink_progress) made_progress = true;
+            if (sink_progress) made_progress.* = true;
         }
+        return null;
+    }
 
-        if (self.transport_source.hasReadyUnit()) {
-            const frame = switch (self.transport_source.readFrame() catch return .transport_closed) {
-                .blocked => return .idle,
-                .eof => return try handleTransportEof(self),
-                .frame => |frame_value| frame_value,
-            };
-            self.liveness.noteIncoming(nowMillis());
-            self.handleFrame(frame) catch |err| switch (err) {
-                error.StreamReset => return .complete,
-                else => return err,
-            };
-            _ = self.drainSinkWrites() catch |err| switch (err) {
-                error.StreamSinkClosed => return .complete,
-                else => return err,
-            };
-            _ = self.drainTransportWrites() catch return .transport_closed;
-            try self.drainReadyLocalSource();
-            if (try self.completeAfterSourceReset()) return .complete;
-            if (state.complete()) return .complete;
-            if (state.peer_ready) try self.queuePending();
-            _ = self.drainTransportWrites() catch return .transport_closed;
-            return .progress;
-        }
+    fn handleReadyTransportSource(self: *StreamActiveClient) !StreamStepOutcome {
+        const frame = switch (self.transport_source.readFrame() catch return .transport_closed) {
+            .blocked => return .idle,
+            .eof => return try handleTransportEof(self),
+            .frame => |frame_value| frame_value,
+        };
+        self.liveness.noteIncoming(nowMillis());
+        self.handleFrame(frame) catch |err| switch (err) {
+            error.StreamReset => return .complete,
+            else => return err,
+        };
+        _ = self.drainSinkWrites() catch |err| switch (err) {
+            error.StreamSinkClosed => return .complete,
+            else => return err,
+        };
+        _ = self.drainTransportWrites() catch return .transport_closed;
+        _ = try self.readReadyLocalSource();
+        return try self.queueReadyTransportWritesAfterRead();
+    }
 
-        if (!self.hasPendingTransportWrite() and self.local_source.isInitialized() and self.local_source.hasReadyUnit()) {
-            _ = try self.readLocalSource();
-            try self.drainReadyLocalSource();
-            if (try self.completeAfterSourceReset()) return .complete;
-            if (state.peer_ready) {
-                try self.queuePending();
-                _ = self.drainTransportWrites() catch return .transport_closed;
-            }
-            return .progress;
+    fn handleReadyLocalSource(self: *StreamActiveClient) !StreamStepOutcome {
+        _ = try self.readLocalSource();
+        return try self.queueReadyTransportWritesAfterRead();
+    }
+
+    fn queueReadyTransportWritesAfterRead(self: *StreamActiveClient) !StreamStepOutcome {
+        if (try self.completeAfterSourceReset()) return .complete;
+        if (self.state.complete()) return .complete;
+        if (self.state.peer_ready) {
+            try self.queuePending();
+            _ = self.drainTransportWrites() catch return .transport_closed;
         }
-        return if (made_progress) .progress else .idle;
+        return .progress;
     }
 
     fn handleStepTimer(self: *StreamActiveClient) !StreamStepOutcome {
@@ -575,17 +595,12 @@ const StreamActiveClient = struct {
         return true;
     }
 
-    fn drainReadyLocalSource(self: *StreamActiveClient) !void {
-        if (!self.local_source.isInitialized()) return;
-        while (!self.state.outbound.outbound_eof and self.state.bufferedBytes() < max_buffered_bytes) {
-            if (!self.local_source.hasReadyUnit()) {
-                switch (try self.local_source.readReady()) {
-                    .blocked, .progress => break,
-                    .ready, .eof => {},
-                }
-            }
-            if (!try self.readLocalSource()) break;
-        }
+    fn readReadyLocalSource(self: *StreamActiveClient) !bool {
+        if (!self.local_source.isInitialized()) return false;
+        if (self.state.outbound.outbound_eof) return false;
+        if (self.state.bufferedBytes() >= max_buffered_bytes) return false;
+        if (!self.local_source.hasReadyUnit()) return false;
+        return try self.readLocalSource();
     }
 };
 
@@ -872,7 +887,6 @@ const DisconnectedReplacementWait = struct {
         }
         if (self.source.isInitialized() and self.source.hasReadyUnit()) {
             _ = try readStreamSourceFromDispatcher(self.state, self.options.source, self.source);
-            try drainStreamSourceFromDispatcher(self.state, self.options.source, self.source);
         }
         return .done;
     }
@@ -1553,7 +1567,7 @@ const ReconnectInputDispatcherPoll = struct {
         }
         if (self.control.control_fd.* >= 0) {
             const control_source = try self.control.control_reader.source(self.control.control_fd.*);
-            if (control_source.hasReadyUnit()) {
+            if (control_source.asSource().hasReadyUnit()) {
                 if (!readControlInput(self.control.control_fd.*, self.control.input_control, &self.control.control_reader)) self.control.control_fd.* = -1;
                 self.finish(self.control.input_control.consumeAction());
                 return .done;

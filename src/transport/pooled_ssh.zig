@@ -450,9 +450,10 @@ fn readPooledSshTransportRemote(
     return .pending;
 }
 
-// Read from the OpenSSH stdout side of the pooled tunnel. Startup states consume
-// bootstrap lines or hello frames; ready state reads multiplexed daemon frames
-// until backpressure pauses remote reads.
+// Read one readiness unit from the OpenSSH stdout side of the pooled tunnel.
+// Startup states consume bootstrap lines or hello frames; ready state consumes
+// one multiplexed daemon frame so dispatcher round-robin fairness remains the
+// only place that decides which busy fd runs next.
 fn readPooledSshTransportRemoteInner(
     transport: *PooledSshTransport,
     daemon_dispatcher: *dispatcher.Dispatcher,
@@ -471,29 +472,25 @@ fn readPooledSshTransportRemoteInner(
     }
 
     if (transport.remote_read_paused) return;
-    while (true) {
-        switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
+    switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
+        error.TruncatedFrame => {
+            notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
+            return;
+        },
+        else => return err,
+    }) {
+        .blocked => return,
+        .eof => {
+            notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
+            return;
+        },
+        .frame => |frame_value| {
+            var frame = frame_value;
+            defer frame.deinit(transport.allocator);
+            if (!try handlePooledRemoteFrame(daemon_dispatcher, transport, frame)) {
                 notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
-                return;
-            },
-            else => return err,
-        }) {
-            .blocked => return,
-            .eof => {
-                notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
-                return;
-            },
-            .frame => |frame_value| {
-                var frame = frame_value;
-                defer frame.deinit(transport.allocator);
-                if (!try handlePooledRemoteFrame(daemon_dispatcher, transport, frame)) {
-                    notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
-                    return;
-                }
-                if (transport.remote_read_paused) return;
-            },
-        }
+            }
+        },
     }
 }
 
@@ -649,28 +646,25 @@ fn readPooledSshTransportHandshake(
     transport: *PooledSshTransport,
 ) !void {
     // Once bootstrap has exec'd the remote bridge, stdout becomes framed sessh
-    // protocol. Complete the hello exchange before activating queued logical
-    // clients on the pooled transport.
-    while (true) {
-        switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
-                return;
-            },
-            else => return err,
-        }) {
-            .blocked => return,
-            .eof => {
-                failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
-                return;
-            },
-            .frame => |frame_value| {
-                var frame = frame_value;
-                defer frame.deinit(transport.allocator);
-                try handlePooledSshTransportHandshakeFrame(daemon_dispatcher, transport, &frame);
-                if (transport.state == .ready or transport.state == .closed) return;
-            },
-        }
+    // protocol. Consume one hello/control frame per dispatcher callback before
+    // activating queued logical clients on the pooled transport.
+    switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
+        error.TruncatedFrame => {
+            failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
+            return;
+        },
+        else => return err,
+    }) {
+        .blocked => return,
+        .eof => {
+            failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
+            return;
+        },
+        .frame => |frame_value| {
+            var frame = frame_value;
+            defer frame.deinit(transport.allocator);
+            try handlePooledSshTransportHandshakeFrame(daemon_dispatcher, transport, &frame);
+        },
     }
 }
 
@@ -1237,27 +1231,23 @@ fn readPooledSshTransportClientInner(
         return;
     }
 
-    while (true) {
-        switch (client.source.readFrame() catch |err| switch (err) {
-            error.TruncatedFrame => {
-                finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
-                return;
-            },
-            else => return err,
-        }) {
-            .blocked => return,
-            .eof => {
-                finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
-                return;
-            },
-            .frame => |frame_value| {
-                var frame = frame_value;
-                const alive = try handlePooledSshTransportClientFrame(pooledClientContext(daemon_dispatcher, client), &frame);
-                frame.deinit(transport.allocator);
-                if (!alive) return;
-                if (client.read_paused or transport.remote_write_kind != null or client.write_kind != null) return;
-            },
-        }
+    switch (client.source.readFrame() catch |err| switch (err) {
+        error.TruncatedFrame => {
+            finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
+            return;
+        },
+        else => return err,
+    }) {
+        .blocked => return,
+        .eof => {
+            finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
+            return;
+        },
+        .frame => |frame_value| {
+            var frame = frame_value;
+            defer frame.deinit(transport.allocator);
+            _ = try handlePooledSshTransportClientFrame(pooledClientContext(daemon_dispatcher, client), &frame);
+        },
     }
 }
 
@@ -2488,31 +2478,24 @@ fn forwardPooledSshTransportStderr(
     daemon_dispatcher: *dispatcher.Dispatcher,
     transport: *PooledSshTransport,
 ) !void {
-    // Fan OpenSSH stderr to visible clients as connection diagnostics.
-    while (true) {
-        const read = transport.stderr_source.read() orelse return;
-        const bytes = switch (read) {
-            .bytes => |bytes| bytes,
-            .eof => {
-                transport.stderr_task.cancel();
-                transport.stderr_source.deinit();
-                return;
-            },
-        };
-        var started_write = false;
-        for (transport.clients.items) |client| {
-            if (client.state == .done) continue;
-            if (client.write_kind != null or client.sink.hasPendingWrite()) continue;
-            try startPooledClientConnectionEvent(pooledClientContext(daemon_dispatcher, client), .{ .ssh_stderr = .{ .data = bytes } }, .forwarded_from_daemon);
-            started_write = true;
-        }
-        if (started_write) try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-        if (bytes.len < 4096) return;
-        switch (try transport.stderr_source.readReady()) {
-            .ready, .eof => {},
-            .blocked, .progress => return,
-        }
+    // Fan one OpenSSH stderr chunk to visible clients as connection diagnostics.
+    const read = transport.stderr_source.read() orelse return;
+    const bytes = switch (read) {
+        .bytes => |bytes| bytes,
+        .eof => {
+            transport.stderr_task.cancel();
+            transport.stderr_source.deinit();
+            return;
+        },
+    };
+    var started_write = false;
+    for (transport.clients.items) |client| {
+        if (client.state == .done) continue;
+        if (client.write_kind != null or client.sink.hasPendingWrite()) continue;
+        try startPooledClientConnectionEvent(pooledClientContext(daemon_dispatcher, client), .{ .ssh_stderr = .{ .data = bytes } }, .forwarded_from_daemon);
+        started_write = true;
     }
+    if (started_write) try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
 }
 
 // Tear down a pooled transport and all clients still attached to it. This is the

@@ -26,6 +26,7 @@ const input_ack = @import("input_ack.zig");
 const local_terminal_mod = @import("local_terminal.zig");
 const presentation_guard_mod = @import("presentation_guard.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const protocol_test_helpers = if (builtin.is_test) @import("../protocol/test_helpers.zig") else struct {};
 const process_exit = @import("../core/process_exit.zig");
 const reconnect_title = @import("../reconnect/title.zig");
@@ -637,19 +638,16 @@ const ReconnectTerminalWorkerLoop = struct {
 
     fn step(self: *ReconnectTerminalWorkerLoop) !void {
         if (self.sink.takeWriteError()) |_| return error.RemoteTransportClosed;
-        while (true) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
-                error.TruncatedFrame => return error.RemoteTransportClosed,
-                else => return err,
-            }) {
-                .blocked => return,
-                .eof => return error.RemoteTransportClosed,
-                .frame => |frame_value| frame_value,
-            };
-            defer frame.deinit(app_allocator.allocator());
-            try self.handleFrame(frame);
-            if (self.phase == .done) return;
-        }
+        var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            error.TruncatedFrame => return error.RemoteTransportClosed,
+            else => return err,
+        }) {
+            .blocked => return,
+            .eof => return error.RemoteTransportClosed,
+            .frame => |frame_value| frame_value,
+        };
+        defer frame.deinit(app_allocator.allocator());
+        try self.handleFrame(frame);
     }
 
     fn handleFrame(self: *ReconnectTerminalWorkerLoop, frame: protocol.OwnedFrame) !void {
@@ -768,18 +766,17 @@ const ReconnectRepaintWaitLoop = struct {
     }
 
     fn step(self: *ReconnectRepaintWaitLoop) !void {
-        while (self.session.pending_repaint.active()) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
-                error.TruncatedFrame => return error.RemoteTransportClosed,
-                else => return err,
-            }) {
-                .blocked => return,
-                .eof => return error.RemoteTransportClosed,
-                .frame => |frame_value| frame_value,
-            };
-            defer frame.deinit(app_allocator.allocator());
-            try handleReconnectRepaintFrame(self.blocking, self.session, frame);
-        }
+        if (!self.session.pending_repaint.active()) return;
+        var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            error.TruncatedFrame => return error.RemoteTransportClosed,
+            else => return err,
+        }) {
+            .blocked => return,
+            .eof => return error.RemoteTransportClosed,
+            .frame => |frame_value| frame_value,
+        };
+        defer frame.deinit(app_allocator.allocator());
+        try handleReconnectRepaintFrame(self.blocking, self.session, frame);
     }
 };
 
@@ -896,24 +893,22 @@ const LocalTransportDiagnosticsDrain = struct {
         _ = try self.blocking.loop();
     }
 
-    fn drainReadable(self: *LocalTransportDiagnosticsDrain) !bool {
-        while (true) {
-            var frame = switch (self.source.readFrame() catch |err| switch (err) {
-                error.TruncatedFrame => return true,
-                else => return err,
-            }) {
-                .blocked => return false,
-                .frame => |frame| frame,
-                .eof => return true,
-            };
-            defer frame.deinit(app_allocator.allocator());
-            switch (frame.message_type) {
-                .client_daemon => switch (try handleClientDaemonFrame(self.blocking, frame.payload)) {
-                    .handled => {},
-                    .transport_closed, .unexpected => return true,
-                },
-                else => return true,
-            }
+    fn readFrame(self: *LocalTransportDiagnosticsDrain) !bool {
+        var frame = switch (self.source.readFrame() catch |err| switch (err) {
+            error.TruncatedFrame => return true,
+            else => return err,
+        }) {
+            .blocked => return false,
+            .frame => |frame| frame,
+            .eof => return true,
+        };
+        defer frame.deinit(app_allocator.allocator());
+        switch (frame.message_type) {
+            .client_daemon => switch (try handleClientDaemonFrame(self.blocking, frame.payload)) {
+                .handled => return false,
+                .transport_closed, .unexpected => return true,
+            },
+            else => return true,
         }
     }
 };
@@ -923,7 +918,7 @@ fn drainDiagnosticsFrames(
     d: *dispatcher_mod.Dispatcher,
     _: *dispatcher_mod.DispatchTask,
 ) !dispatch_io.DispatchTaskStatus {
-    if (try drain.drainReadable()) {
+    if (try drain.readFrame()) {
         d.stop();
         return .done;
     }
@@ -1204,7 +1199,7 @@ fn queueTerminalEmulatorPayload(
     writer: dispatcher_mod.FrameSink,
     payload: protocol.TerminalEmulatorPayload,
 ) !void {
-    try writer.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
+    try frame_sink_writer.writeClientRemotePayload(writer, .{ .terminal_emulator = .{ .payload = payload } });
 }
 
 fn readSessionEndedOrError(blocking: core_blocking.Blocking, conn: c.fd_t) !bool {
@@ -1628,11 +1623,11 @@ fn handleVisibleTerminalLoopWorker(
     if (try loop.handleSinkWriteErrors()) {
         // handled below by the common after-event path
     } else if (loop.mode == .escape_help) {
-        if (try drainEscapeHelpTerminalWorkerFrames(loop)) |end| {
+        if (try readEscapeHelpTerminalWorkerFrame(loop)) |end| {
             try loop.clearEscapeHelpOverlay();
             loop.setEnd(try loop.finishVisibleClient(end));
         }
-    } else if (try drainVisibleClientTerminalWorkerFrames(loop)) |end| {
+    } else if (try readVisibleClientTerminalWorkerFrame(loop)) |end| {
         loop.setEnd(try loop.finishVisibleClient(end));
     }
     try afterVisibleTerminalLoopEvent(loop);
@@ -1735,13 +1730,10 @@ const TerminalWorkerFrameAction = union(enum) {
     end: VisibleClientEnd,
 };
 
-fn drainEscapeHelpTerminalWorkerFrames(loop: *VisibleTerminalLoop) !?VisibleClientEnd {
-    while (true) {
-        switch (try handleEscapeHelpTerminalWorkerFrame(loop)) {
-            .blocked => return null,
-            .handled => continue,
-            .end => |end| return end,
-        }
+fn readEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !?VisibleClientEnd {
+    switch (try handleEscapeHelpTerminalWorkerFrame(loop)) {
+        .blocked, .handled => return null,
+        .end => |end| return end,
     }
 }
 
@@ -1798,19 +1790,16 @@ fn handleEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWork
     }
 }
 
-fn drainVisibleClientTerminalWorkerFrames(loop: *VisibleTerminalLoop) !?VisibleClientEnd {
-    while (true) {
-        if (!loop.stdout_sink.belowWatermark()) return null;
-        switch (try handleVisibleClientTerminalWorkerFrame(loop)) {
-            .blocked => return null,
-            .handled => continue,
-            .end => |end| return end,
-        }
+fn readVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !?VisibleClientEnd {
+    if (!loop.stdout_sink.belowWatermark()) return null;
+    switch (try handleVisibleClientTerminalWorkerFrame(loop)) {
+        .blocked, .handled => return null,
+        .end => |end| return end,
     }
 }
 
 fn finishVisibleClientAfterTerminalWorkerWriteFailed(loop: *VisibleTerminalLoop) !VisibleClientEnd {
-    if (try drainVisibleClientTerminalWorkerFrames(loop)) |end| return try loop.finishVisibleClient(end);
+    if (try readVisibleClientTerminalWorkerFrame(loop)) |end| return try loop.finishVisibleClient(end);
     return .transport_closed;
 }
 

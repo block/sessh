@@ -3,6 +3,7 @@ const c = std.c;
 
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 
 pub const Endpoint = struct {
@@ -50,7 +51,7 @@ pub const Endpoint = struct {
         return self.sink.writeReady();
     }
 
-    pub fn readFrame(self: *Endpoint) !dispatch_io.FrameSource.Read {
+    pub fn readFrame(self: *Endpoint) !dispatch_io.FrameSourceState.Read {
         if (!self.source.isInitialized()) return error.WorkerEndpointReaderMissing;
         return self.source.readFrame();
     }
@@ -62,16 +63,16 @@ pub const Endpoint = struct {
 
     pub fn writeMuxEnvelope(self: *Endpoint, message: protocol.pb.DaemonTunnelItem.MuxEnvelope) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.writeMuxEnvelope(message);
+        try frame_sink_writer.writeMuxEnvelope(self.sink, message);
     }
 
     pub fn writeClientRemoteItem(self: *Endpoint, stream: protocol.pb.ClientRemoteItem) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.writeClientRemoteItem(stream);
+        try frame_sink_writer.writeClientRemoteItem(self.sink, stream);
     }
 
     pub fn writeDaemonTunnelPayload(self: *Endpoint, payload: protocol.DaemonTunnelPayload) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
-        try self.sink.writeDaemonTunnelPayload(payload);
+        try frame_sink_writer.writeDaemonTunnelPayload(self.sink, payload);
     }
 };

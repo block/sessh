@@ -10,6 +10,7 @@ const daemon_identity = @import("identity.zig");
 const daemon_log = @import("log.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const session_daemon_handler = @import("../session/daemon_handler.zig");
 const proxy_worker = @import("../stream/proxy_worker.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
@@ -81,7 +82,7 @@ const RemoteStreamView = struct {
 
     fn readySource(self: RemoteStreamView) ?dispatcher.FrameSource {
         if (!self.endpoint.source.isInitialized()) return null;
-        if (!self.endpoint.source.hasReadyUnit()) return null;
+        if (!self.endpoint.source.asSource().hasReadyUnit()) return null;
         return self.endpoint.source;
     }
 
@@ -400,7 +401,7 @@ fn handleMuxTransportControlFrame(
 ) !bool {
     switch (try protocol.decodeTransportControlFrame(connection.allocator, message_type, payload) orelse return false) {
         .ping => {
-            try muxWriter(connection).writeDaemonTunnelPayload(.{ .pong = .{} });
+            try frame_sink_writer.writeDaemonTunnelPayload(muxWriter(connection), .{ .pong = .{} });
             return true;
         },
         .pong => return true,
@@ -457,7 +458,7 @@ fn handleMuxEnvelopeFrame(
 fn changedMuxStreamOwner(connection: *MuxConnection, stream_id: u64, mux_frame: pb.DaemonTunnelItem.MuxEnvelope) !void {
     var owned = mux_frame;
     defer owned.deinit(connection.allocator);
-    try muxWriter(connection).writeMuxEnvelope(protocol.muxEnvelopeReset(
+    try frame_sink_writer.writeMuxEnvelope(muxWriter(connection), protocol.muxEnvelopeReset(
         stream_id,
         "PROTOCOL_ERROR",
         "mux stream changed payload type",
@@ -639,9 +640,26 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     for (pipes) |pipe| {
         try protocol_test_helpers.sendFrameBlocking(pipe[1], .error_message, payload);
     }
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try first_source.readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try second_source.readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try third_source.readReady());
+    const ReadyProbe = struct {
+        fn run(
+            _: *@This(),
+            _: *dispatcher.Dispatcher,
+            _: *dispatcher.DispatchTask,
+        ) !dispatch_io.DispatchTaskStatus {
+            return .pending;
+        }
+    };
+    var ready_probe = ReadyProbe{};
+    var ready_task = dispatcher.initTask(ReadyProbe, allocator, &ready_probe, ReadyProbe.run);
+    defer ready_task.deinit();
+    try ready_task.requireSource(first_source);
+    try ready_task.requireSource(second_source);
+    try ready_task.requireSource(third_source);
+    try ready_task.schedule(&d);
+    _ = try d.runOnce();
+    try std.testing.expect(first_source.asSource().hasReadyUnit());
+    try std.testing.expect(second_source.asSource().hasReadyUnit());
+    try std.testing.expect(third_source.asSource().hasReadyUnit());
 
     const first = streams.nextReadySource() orelse return error.ExpectedReadySource;
     switch (first.stream) {
@@ -803,7 +821,7 @@ fn closeProxyRemoteAfterProcessClose(
     const stream = connection.remote_streams.proxy.swapRemove(stream_index);
     switch (stream.worker_output) {
         .open => {
-            muxWriter(connection).writeMuxEnvelope(protocol.muxEnvelopeReset(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
+            frame_sink_writer.writeMuxEnvelope(muxWriter(connection), protocol.muxEnvelopeReset(stream.stream_id, "REMOTE_PROCESS_CLOSED", "remote proxy process closed")) catch {};
         },
         .eof_sent, .reset_sent => {},
     }

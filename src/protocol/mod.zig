@@ -10,11 +10,13 @@ pub const frame_header_len = frame.frame_header_len;
 pub const OwnedFrame = frame.OwnedFrame;
 pub const DecodedMessageEnvelope = frame.DecodedMessageEnvelope;
 pub const AttachedFrameOptions = frame.AttachedFrameOptions;
+pub const ScmRightsCarrierFrame = frame.ScmRightsCarrierFrame;
 
 pub const encodePayload = frame.encodePayload;
 pub const decodePayload = frame.decodePayload;
 pub const encodeFrame = frame.encodeFrame;
 pub const encodeFrameWithAttachedKindAndBytes = frame.encodeFrameWithAttachedKindAndBytes;
+pub const encodeScmRightsCarrierFrame = frame.encodeScmRightsCarrierFrame;
 pub const frameCanCarryScmRightsFd = frame.frameCanCarryScmRightsFd;
 pub const helloMessageType = frame.helloMessageType;
 pub const messageLenFromHeader = frame.messageLenFromHeader;

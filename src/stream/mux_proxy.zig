@@ -11,6 +11,7 @@ const worker_endpoint = @import("../daemon/worker_endpoint.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const guid_ref = @import("../core/guid.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 const one_shot_frame_writer = @import("../transport/one_shot_frame_writer.zig");
 const proxy_remote = @import("proxy_remote.zig");
@@ -191,7 +192,7 @@ fn handleProxyMuxPayloadOpen(
     const canonical = try guid_ref.canonicalProxyGuid(ctx.allocator, request.proxy_guid);
     defer ctx.allocator.free(canonical);
     try ctx.streams.items[index].proxy_guid.set(canonical);
-    try ctx.mux_writer.writeDaemonTunnelPayload(.{ .remote_process_started = .{
+    try frame_sink_writer.writeDaemonTunnelPayload(ctx.mux_writer, .{ .remote_process_started = .{
         .stream_id = stream_id,
         .process = daemon_cleanup.makeRemoteProcessIdentity(ctx.identity, canonical),
     } });
@@ -353,7 +354,7 @@ fn queueProxyMuxFrame(
     mux_writer: dispatcher.FrameSink,
     message: pb.DaemonTunnelItem.MuxEnvelope,
 ) !void {
-    try mux_writer.writeMuxEnvelope(message);
+    try frame_sink_writer.writeMuxEnvelope(mux_writer, message);
 }
 
 fn queueProxyMuxItem(
@@ -361,5 +362,5 @@ fn queueProxyMuxItem(
     stream_id: u64,
     stream: pb.ClientRemoteItem,
 ) !void {
-    try mux_writer.writeMuxEnvelopeItem(stream_id, stream);
+    try frame_sink_writer.writeMuxEnvelopeItem(mux_writer, stream_id, stream);
 }

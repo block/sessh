@@ -285,7 +285,8 @@ test "routes diagnostics and retry by proxy guid" {
         fn writeFrame(ctx: *anyopaque, daemon_dispatcher: *dispatcher.Dispatcher, frame: protocol.OwnedFrame) !void {
             _ = daemon_dispatcher;
             const sink: *@This() = @ptrCast(@alignCast(ctx));
-            try sink.writer.writeFrame(frame.message_type, frame.payload);
+            const bytes = try protocol.encodeFrame(sink.writer.allocator, frame.message_type, frame.payload);
+            try sink.writer.writeEncodedFrameBytes(bytes, null);
             _ = try sink.writer.writeReadyTo(sink.fd);
         }
     };

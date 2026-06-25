@@ -121,6 +121,44 @@ pub fn encodeFrameWithAttachedKindAndBytes(
     return frame;
 }
 
+pub const ScmRightsCarrierFrame = struct {
+    bytes: []u8,
+    marker_start: usize,
+
+    pub fn prefix(self: ScmRightsCarrierFrame) []const u8 {
+        return self.bytes[0..self.marker_start];
+    }
+
+    pub fn marker(self: ScmRightsCarrierFrame) []const u8 {
+        return self.bytes[self.marker_start..];
+    }
+};
+
+pub fn encodeScmRightsCarrierFrame(
+    allocator: std.mem.Allocator,
+    message_type: MessageType,
+    payload: []const u8,
+) !ScmRightsCarrierFrame {
+    const marker = [_]u8{0};
+    const bytes = try encodeFrameWithAttachedKindAndBytes(allocator, .{
+        .message_type = message_type,
+        .payload = payload,
+        .attached_kind = pb.Frame.Attached.Kind.SCM_RIGHTS,
+        .attached_bytes = &marker,
+    });
+    errdefer allocator.free(bytes);
+
+    var header: [frame_header_len]u8 = undefined;
+    @memcpy(&header, bytes[0..frame_header_len]);
+    const marker_start = frame_header_len + messageLenFromHeader(&header);
+    if (bytes.len != marker_start + marker.len) return error.InvalidFileDescriptorCarrierFrame;
+
+    return .{
+        .bytes = bytes,
+        .marker_start = marker_start,
+    };
+}
+
 pub fn messageLenFromHeader(header: *const [frame_header_len]u8) usize {
     return @intCast(readU32(header));
 }

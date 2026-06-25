@@ -8,6 +8,7 @@ const core_fds = @import("../core/fds.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const io = @import("../core/io.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 const one_shot_frame_writer = @import("../transport/one_shot_frame_writer.zig");
 const daemon_cleanup = @import("../daemon/cleanup.zig");
@@ -237,7 +238,7 @@ fn handleTerminalMuxPayloadOpen(
         try core_fds.setNonBlocking(process_fd.get());
     }
 
-    try ctx.mux_writer.writeDaemonTunnelPayload(.{ .remote_process_started = .{
+    try frame_sink_writer.writeDaemonTunnelPayload(ctx.mux_writer, .{ .remote_process_started = .{
         .stream_id = stream_id,
         .process = daemon_cleanup.makeRemoteProcessIdentity(ctx.identity, te_open.session_guid),
     } });
@@ -472,7 +473,7 @@ fn removeTerminalMuxStream(
 }
 
 fn sendTerminalMuxOpenOk(mux_writer: dispatcher.FrameSink, stream_id: u64) !void {
-    try mux_writer.writeMuxEnvelope(protocol.muxEnvelopeOpenOk(stream_id));
+    try frame_sink_writer.writeMuxEnvelope(mux_writer, protocol.muxEnvelopeOpenOk(stream_id));
 }
 
 fn sendTerminalMuxPayload(
@@ -480,14 +481,14 @@ fn sendTerminalMuxPayload(
     stream: *const TerminalMuxStream,
     item: pb.TerminalEmulatorItem,
 ) !void {
-    try mux_writer.writeMuxEnvelopeItem(stream.stream_id, protocol.clientRemoteItemPayload(
+    try frame_sink_writer.writeMuxEnvelopeItem(mux_writer, stream.stream_id, protocol.clientRemoteItemPayload(
         stream.outbound_next_index,
         .{ .terminal_emulator = item },
     ));
 }
 
 fn sendTerminalMuxEof(mux_writer: dispatcher.FrameSink, stream_id: u64) !void {
-    try mux_writer.writeMuxEnvelope(protocol.muxEnvelopeEof(stream_id));
+    try frame_sink_writer.writeMuxEnvelope(mux_writer, protocol.muxEnvelopeEof(stream_id));
 }
 
 const TerminalMuxResetOptions = struct {
@@ -498,7 +499,7 @@ const TerminalMuxResetOptions = struct {
 };
 
 fn sendTerminalMuxReset(options: TerminalMuxResetOptions) !void {
-    try options.mux_writer.writeMuxEnvelope(protocol.muxEnvelopeReset(
+    try frame_sink_writer.writeMuxEnvelope(options.mux_writer, protocol.muxEnvelopeReset(
         options.stream_id,
         options.code,
         options.message,

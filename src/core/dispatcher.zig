@@ -35,8 +35,8 @@ pub const TimerEvent = struct {
 // Accept sources retain readiness events for listener fds; accepting the
 // connection stays in task code where ownership of the returned fd is explicit.
 const SourceStorage = union(enum) {
-    byte: *dispatch_io.ByteSource,
-    frame: *dispatch_io.FrameSource,
+    byte: *dispatch_io.ByteSourceState,
+    frame: *dispatch_io.FrameSourceState,
     accept: AcceptSourceState,
 
     fn sourceFd(self: *const SourceStorage) c.fd_t {
@@ -187,7 +187,7 @@ pub const Source = struct {
         self.* = Source.uninitialized();
     }
 
-    fn byteSource(self: Source) *dispatch_io.ByteSource {
+    fn byteSource(self: Source) *dispatch_io.ByteSourceState {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale ByteSource");
         return switch (storage.*) {
             .byte => |source| source,
@@ -195,7 +195,7 @@ pub const Source = struct {
         };
     }
 
-    fn frameSource(self: Source) *dispatch_io.FrameSource {
+    fn frameSource(self: Source) *dispatch_io.FrameSourceState {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale FrameSource");
         return switch (storage.*) {
             .frame => |source| source,
@@ -260,7 +260,7 @@ pub const ByteSource = struct {
         self.* = ByteSource.uninitialized();
     }
 
-    pub fn read(self: ByteSource) ?dispatch_io.ByteSource.Read {
+    pub fn read(self: ByteSource) ?dispatch_io.ByteSourceState.Read {
         return self.source.byteSource().read();
     }
 
@@ -301,28 +301,8 @@ pub const FrameSource = struct {
         self.* = FrameSource.uninitialized();
     }
 
-    pub fn popFrame(self: FrameSource) ?protocol.OwnedFrame {
-        return self.source.frameSource().popFrame();
-    }
-
-    pub fn takeReadyRead(self: FrameSource) ?dispatch_io.FrameSource.ReadyRead {
-        return self.source.frameSource().takeReadyRead();
-    }
-
-    pub fn readFrame(self: FrameSource) !dispatch_io.FrameSource.Read {
+    pub fn readFrame(self: FrameSource) !dispatch_io.FrameSourceState.Read {
         return self.source.frameSource().readFrame();
-    }
-
-    pub fn readReady(self: FrameSource) !dispatch_io.SourceReadStatus {
-        return self.source.frameSource().readReady();
-    }
-
-    pub fn hasReadyUnit(self: FrameSource) bool {
-        return self.source.hasReadyUnit();
-    }
-
-    pub fn descriptor(self: FrameSource) ?c.fd_t {
-        return self.source.descriptor();
     }
 };
 
@@ -637,12 +617,18 @@ pub const FrameSink = struct {
         return self.ptr().pendingBytes();
     }
 
+    pub fn allocator(self: FrameSink) std.mem.Allocator {
+        return self.ptr().allocator;
+    }
+
     pub fn writeFrame(
         self: FrameSink,
         message_type: protocol.MessageType,
         payload: []const u8,
     ) !void {
-        try self.ptr().writeFrame(message_type, payload);
+        const state = self.ptr();
+        const frame = try protocol.encodeFrame(state.allocator, message_type, payload);
+        try state.writeEncodedFrameBytes(frame, null);
     }
 
     pub fn writeEncoded(
@@ -650,15 +636,16 @@ pub const FrameSink = struct {
         message_type: protocol.MessageType,
         message: anytype,
     ) !void {
-        try self.ptr().writeEncoded(message_type, message);
-    }
-
-    pub fn writeProtocolError(self: FrameSink, message: []const u8) !void {
-        try self.ptr().writeProtocolError(message);
+        const state = self.ptr();
+        const payload = try protocol.encodePayload(state.allocator, message);
+        defer state.allocator.free(payload);
+        try self.writeFrame(message_type, payload);
     }
 
     pub fn writeFrameBounded(self: FrameSink, request: dispatch_io.BoundedFrameWrite) !void {
-        try self.ptr().writeFrameBounded(request);
+        const state = self.ptr();
+        const frame = try protocol.encodeFrame(state.allocator, request.message_type, request.payload);
+        try state.writeEncodedFrameBytes(frame, request.max_pending_bytes);
     }
 
     pub fn writeFrameWithAttachedBytes(
@@ -667,58 +654,43 @@ pub const FrameSink = struct {
         payload: []const u8,
         attached_bytes: []const u8,
     ) !void {
-        try self.ptr().writeFrameWithAttachedBytes(message_type, payload, attached_bytes);
+        const state = self.ptr();
+        const frame = try protocol.encodeFrameWithAttachedKindAndBytes(state.allocator, .{
+            .message_type = message_type,
+            .payload = payload,
+            .attached_bytes = attached_bytes,
+        });
+        try state.writeEncodedFrameBytes(frame, null);
     }
 
     pub fn writeFrameWithAttachedBytesBounded(self: FrameSink, request: dispatch_io.BoundedAttachedFrameWrite) !void {
-        try self.ptr().writeFrameWithAttachedBytesBounded(request);
+        const state = self.ptr();
+        const frame = try protocol.encodeFrameWithAttachedKindAndBytes(state.allocator, .{
+            .message_type = request.message_type,
+            .payload = request.payload,
+            .attached_bytes = request.attached_bytes,
+        });
+        try state.writeEncodedFrameBytes(frame, request.max_pending_bytes);
     }
 
     pub fn writeOwnedFrame(self: FrameSink, owned_frame: *protocol.OwnedFrame) !void {
-        try self.ptr().writeOwnedFrame(owned_frame);
+        if (owned_frame.fd) |fd| {
+            owned_frame.fd = null;
+            try self.writeFrameWithScmRightsFd(owned_frame.message_type, owned_frame.payload, fd);
+            return;
+        }
+        try self.writeFrameWithAttachedBytes(owned_frame.message_type, owned_frame.payload, owned_frame.attached_bytes);
     }
 
-    pub fn writeDaemonTunnelPayload(
+    pub fn writeFrameWithScmRightsFd(
         self: FrameSink,
-        payload: protocol.DaemonTunnelPayload,
+        message_type: protocol.MessageType,
+        payload: []const u8,
+        passed_fd: c.fd_t,
     ) !void {
-        try self.ptr().writeDaemonTunnelPayload(payload);
-    }
-
-    pub fn writeClientRemotePayload(
-        self: FrameSink,
-        payload: protocol.ClientRemotePayload,
-    ) !void {
-        try self.ptr().writeClientRemotePayload(payload);
-    }
-
-    pub fn writeClientRemoteItem(
-        self: FrameSink,
-        item: protocol.pb.ClientRemoteItem,
-    ) !void {
-        try self.ptr().writeClientRemoteItem(item);
-    }
-
-    pub fn writeTerminalEmulatorPayload(
-        self: FrameSink,
-        payload: protocol.TerminalEmulatorPayload,
-    ) !void {
-        try self.ptr().writeTerminalEmulatorPayload(payload);
-    }
-
-    pub fn writeMuxEnvelope(
-        self: FrameSink,
-        message: protocol.pb.DaemonTunnelItem.MuxEnvelope,
-    ) !void {
-        try self.ptr().writeMuxEnvelope(message);
-    }
-
-    pub fn writeMuxEnvelopeItem(
-        self: FrameSink,
-        client_stream_id: u64,
-        item: protocol.pb.ClientRemoteItem,
-    ) !void {
-        try self.ptr().writeMuxEnvelopeItem(client_stream_id, item);
+        const state = self.ptr();
+        const carrier = try protocol.encodeScmRightsCarrierFrame(state.allocator, message_type, payload);
+        try state.writeScmRightsCarrierFrame(carrier, passed_fd);
     }
 
     pub fn writeReadyTo(self: FrameSink, fd: c.fd_t) !dispatch_io.SinkWriteStatus {
@@ -1079,9 +1051,9 @@ pub const Dispatcher = struct {
             if (storage.sourceKind() != .byte) @panic("fd already registered as non-byte Source");
             return .{ .source = source };
         }
-        const source = try self.allocator.create(dispatch_io.ByteSource);
+        const source = try self.allocator.create(dispatch_io.ByteSourceState);
         errdefer self.allocator.destroy(source);
-        source.* = try dispatch_io.ByteSource.initWithOptions(.{
+        source.* = try dispatch_io.ByteSourceState.initWithOptions(.{
             .allocator = self.allocator,
             .fd = fd,
             .capacity = options.capacity,
@@ -1101,9 +1073,9 @@ pub const Dispatcher = struct {
             if (storage.sourceKind() != .frame) @panic("fd already registered as non-frame Source");
             return .{ .source = source };
         }
-        const source = try self.allocator.create(dispatch_io.FrameSource);
+        const source = try self.allocator.create(dispatch_io.FrameSourceState);
         errdefer self.allocator.destroy(source);
-        source.* = dispatch_io.FrameSource.init(self.allocator, fd);
+        source.* = dispatch_io.FrameSourceState.init(self.allocator, fd);
         errdefer source.deinit();
 
         const handle = try self.source_slots.add(.{ .frame = source });

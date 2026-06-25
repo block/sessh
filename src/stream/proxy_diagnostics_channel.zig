@@ -53,7 +53,7 @@ pub const Reader = struct {
 
     fn ensureFrameSource(self: *Reader, fd: c.fd_t) !void {
         if (self.frame_source.isInitialized()) {
-            if (self.frame_source.descriptor() != fd) @panic("proxy diagnostics Reader reused for a different fd");
+            if (self.frame_source.asSource().descriptor() != fd) @panic("proxy diagnostics Reader reused for a different fd");
             return;
         }
         self.frame_source = try dispatcher.get().frameSource(fd);

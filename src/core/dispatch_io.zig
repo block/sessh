@@ -66,7 +66,7 @@ pub const DispatchTaskStatus = enum {
 /// `read()` to take that byte slice. The internal buffer is deliberately not
 /// exposed as a queue because task code should reason in terms of "bytes became
 /// available", not "how much storage is currently filled".
-pub const ByteSource = struct {
+pub const ByteSourceState = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     buffer: []u8,
@@ -79,7 +79,7 @@ pub const ByteSource = struct {
         eof,
     };
 
-    pub fn init(allocator: std.mem.Allocator, fd: c.fd_t, capacity: usize) !ByteSource {
+    pub fn init(allocator: std.mem.Allocator, fd: c.fd_t, capacity: usize) !ByteSourceState {
         return initWithOptions(.{
             .allocator = allocator,
             .fd = fd,
@@ -87,7 +87,7 @@ pub const ByteSource = struct {
         });
     }
 
-    pub fn initWithOptions(options: ByteSourceOptions) !ByteSource {
+    pub fn initWithOptions(options: ByteSourceOptions) !ByteSourceState {
         return .{
             .allocator = options.allocator,
             .fd = options.fd,
@@ -96,7 +96,7 @@ pub const ByteSource = struct {
         };
     }
 
-    pub fn deinit(self: *ByteSource) void {
+    pub fn deinit(self: *ByteSourceState) void {
         self.allocator.free(self.buffer);
         self.* = undefined;
     }
@@ -106,7 +106,7 @@ pub const ByteSource = struct {
     /// Returning bytes transfers that slice to the caller until the next
     /// `readReady()` call. The source has a single consumer, so clearing
     /// `filled` here is the transfer; no explicit discard API should exist.
-    pub fn read(self: *ByteSource) ?Read {
+    pub fn read(self: *ByteSourceState) ?Read {
         if (self.filled != 0) {
             const bytes = self.buffer[0..self.filled];
             self.filled = 0;
@@ -124,7 +124,7 @@ pub const ByteSource = struct {
     /// A short read is not treated as "try again immediately"; on a
     /// non-blocking fd the next read may block, and fairness is better if the
     /// dispatcher gets a chance to run other ready tasks first.
-    pub fn readReady(self: *ByteSource) !SourceReadStatus {
+    pub fn readReady(self: *ByteSourceState) !SourceReadStatus {
         if (self.filled != 0 or self.eof) return .ready;
         switch (try io.readSomeNonBlockingWithOptions(self.fd, self.buffer[self.filled..], self.read_options)) {
             .would_block => return .blocked,
@@ -139,7 +139,7 @@ pub const ByteSource = struct {
             },
         }
     }
-    pub fn hasReadyUnit(self: *const ByteSource) bool {
+    pub fn hasReadyUnit(self: *const ByteSourceState) bool {
         return self.filled != 0 or self.eof;
     }
 };
@@ -263,7 +263,7 @@ pub const ByteSinkOptions = struct {
 /// four-byte length, protobuf `Frame` message, optional attached raw bytes, and
 /// the one-byte SCM_RIGHTS marker used by local daemon IPC. Task code only sees
 /// complete `OwnedFrame` values.
-pub const FrameSource = struct {
+pub const FrameSourceState = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     header: [protocol.frame_header_len]u8 = undefined,
@@ -288,14 +288,14 @@ pub const FrameSource = struct {
         frame: protocol.OwnedFrame,
     };
 
-    pub fn init(allocator: std.mem.Allocator, fd: c.fd_t) FrameSource {
+    pub fn init(allocator: std.mem.Allocator, fd: c.fd_t) FrameSourceState {
         return .{
             .allocator = allocator,
             .fd = fd,
         };
     }
 
-    pub fn deinit(self: *FrameSource) void {
+    pub fn deinit(self: *FrameSourceState) void {
         self.resetPartial();
         if (self.ready_frame) |*frame| {
             frame.deinit(self.allocator);
@@ -304,13 +304,13 @@ pub const FrameSource = struct {
         self.* = undefined;
     }
 
-    pub fn popFrame(self: *FrameSource) ?protocol.OwnedFrame {
+    pub fn popFrame(self: *FrameSourceState) ?protocol.OwnedFrame {
         const frame = self.ready_frame orelse return null;
         self.ready_frame = null;
         return frame;
     }
 
-    pub fn takeReadyRead(self: *FrameSource) ?ReadyRead {
+    pub fn takeReadyRead(self: *FrameSourceState) ?ReadyRead {
         if (self.popFrame()) |frame| return .{ .frame = frame };
         if (self.eof) {
             self.eof = false;
@@ -319,7 +319,7 @@ pub const FrameSource = struct {
         return null;
     }
 
-    pub fn readFrame(self: *FrameSource) !Read {
+    pub fn readFrame(self: *FrameSourceState) !Read {
         if (self.takeReadyRead()) |read| return switch (read) {
             .frame => |frame| .{ .frame = frame },
             .eof => .eof,
@@ -335,7 +335,7 @@ pub const FrameSource = struct {
         };
     }
 
-    pub fn readReady(self: *FrameSource) !SourceReadStatus {
+    pub fn readReady(self: *FrameSourceState) !SourceReadStatus {
         // Read at most one logical frame per dispatcher readiness event. A
         // frame can involve several syscalls, but stopping at one completed
         // frame gives the DispatchTask scheduler a chance to run unrelated
@@ -480,11 +480,11 @@ pub const FrameSource = struct {
         return .ready;
     }
 
-    pub fn hasReadyUnit(self: *const FrameSource) bool {
+    pub fn hasReadyUnit(self: *const FrameSourceState) bool {
         return self.ready_frame != null or self.eof;
     }
 
-    fn resetPartial(self: *FrameSource) void {
+    fn resetPartial(self: *FrameSourceState) void {
         self.resetPartialStorageOnly();
         if (self.decoded_frame) |*frame| {
             frame.deinit(self.allocator);
@@ -492,7 +492,7 @@ pub const FrameSource = struct {
         }
     }
 
-    fn resetPartialStorageOnly(self: *FrameSource) void {
+    fn resetPartialStorageOnly(self: *FrameSourceState) void {
         self.allocator.free(self.message);
         self.message = &.{};
         self.header_filled = 0;
@@ -546,140 +546,29 @@ pub const FrameSinkState = struct {
         return self.pendingBytes() <= self.low_watermark;
     }
 
-    pub fn writeFrame(
-        self: *FrameSinkState,
-        message_type: protocol.MessageType,
-        payload: []const u8,
-    ) !void {
-        var entry = try FrameSinkEntry.initFrame(self.allocator, message_type, payload);
+    /// Queue an already-encoded frame byte string.
+    ///
+    /// The sink takes ownership of `bytes` whether queueing succeeds or fails.
+    /// Encoding frame contents is intentionally outside FrameSinkState; this
+    /// type only owns queued bytes and nonblocking write progress.
+    pub fn writeEncodedFrameBytes(self: *FrameSinkState, bytes: []u8, override_limit: ?usize) !void {
+        var entry = FrameSinkEntry.initEncodedFrame(self.allocator, bytes);
         errdefer entry.deinit();
-        try self.appendEntry(entry, null);
+        try self.appendEntry(entry, override_limit);
     }
 
-    pub fn writeEncoded(
+    /// Queue an encoded SCM_RIGHTS carrier frame.
+    ///
+    /// The sink takes ownership of `carrier.bytes` whether queueing succeeds or
+    /// fails. The fd is taken only if the queue entry is created successfully.
+    pub fn writeScmRightsCarrierFrame(
         self: *FrameSinkState,
-        message_type: protocol.MessageType,
-        message: anytype,
-    ) !void {
-        const payload = try protocol.encodePayload(self.allocator, message);
-        defer self.allocator.free(payload);
-        try self.writeFrame(message_type, payload);
-    }
-
-    pub fn writeProtocolError(self: *FrameSinkState, message: []const u8) !void {
-        const payload = try protocol.encodeErrorPayload(self.allocator, .{
-            .code = "PROTOCOL_ERROR",
-            .message = message,
-        });
-        defer self.allocator.free(payload);
-        try self.writeFrame(.error_message, payload);
-    }
-
-    pub fn writeFrameBounded(self: *FrameSinkState, request: BoundedFrameWrite) !void {
-        var entry = try FrameSinkEntry.initFrame(self.allocator, request.message_type, request.payload);
-        errdefer entry.deinit();
-        try self.appendEntry(entry, request.max_pending_bytes);
-    }
-
-    pub fn writeFrameWithScmRightsFd(
-        self: *FrameSinkState,
-        message_type: protocol.MessageType,
-        payload: []const u8,
+        carrier: protocol.ScmRightsCarrierFrame,
         passed_fd: c.fd_t,
     ) !void {
-        var entry = try FrameSinkEntry.initScmRightsFrame(self.allocator, message_type, payload, passed_fd);
+        var entry = try FrameSinkEntry.initScmRightsCarrierFrame(self.allocator, carrier, passed_fd);
         errdefer entry.deinit();
         try self.appendEntry(entry, null);
-    }
-
-    pub fn writeFrameWithAttachedBytes(
-        self: *FrameSinkState,
-        message_type: protocol.MessageType,
-        payload: []const u8,
-        attached_bytes: []const u8,
-    ) !void {
-        var entry = try FrameSinkEntry.initWithAttachedKindAndBytes(self.allocator, .{
-            .message_type = message_type,
-            .payload = payload,
-            .attached_bytes = attached_bytes,
-        });
-        errdefer entry.deinit();
-        try self.appendEntry(entry, null);
-    }
-
-    pub fn writeFrameWithAttachedBytesBounded(self: *FrameSinkState, request: BoundedAttachedFrameWrite) !void {
-        var entry = try FrameSinkEntry.initWithAttachedKindAndBytes(self.allocator, .{
-            .message_type = request.message_type,
-            .payload = request.payload,
-            .attached_bytes = request.attached_bytes,
-        });
-        errdefer entry.deinit();
-        try self.appendEntry(entry, request.max_pending_bytes);
-    }
-
-    pub fn writeOwnedFrame(self: *FrameSinkState, frame: *protocol.OwnedFrame) !void {
-        if (frame.fd) |fd| {
-            frame.fd = null;
-            try self.writeFrameWithScmRightsFd(frame.message_type, frame.payload, fd);
-            return;
-        }
-        var entry = try FrameSinkEntry.initOwnedFrame(self.allocator, frame.*);
-        errdefer entry.deinit();
-        try self.appendEntry(entry, null);
-    }
-
-    pub fn writeDaemonTunnelPayload(
-        self: *FrameSinkState,
-        payload: protocol.DaemonTunnelPayload,
-    ) !void {
-        const encoded = try protocol.encodeDaemonTunnelPayload(self.allocator, payload);
-        defer self.allocator.free(encoded);
-        try self.writeFrame(.daemon_tunnel, encoded);
-    }
-
-    pub fn writeClientRemotePayload(
-        self: *FrameSinkState,
-        payload: protocol.ClientRemotePayload,
-    ) !void {
-        try self.writeClientRemoteItem(protocol.clientRemoteItemPayload(0, payload));
-    }
-
-    pub fn writeClientRemoteItem(
-        self: *FrameSinkState,
-        stream: protocol.pb.ClientRemoteItem,
-    ) !void {
-        const envelope = try protocol.encodeClientRemoteEnvelopePayload(self.allocator, protocol.clientRemoteEnvelopeContent());
-        defer self.allocator.free(envelope);
-        const attached = try protocol.encodeClientRemoteItemPayload(self.allocator, stream);
-        defer self.allocator.free(attached);
-        try self.writeFrameWithAttachedBytes(.client_remote, envelope, attached);
-    }
-
-    pub fn writeTerminalEmulatorPayload(
-        self: *FrameSinkState,
-        payload: protocol.TerminalEmulatorPayload,
-    ) !void {
-        try self.writeClientRemotePayload(.{ .terminal_emulator = .{ .payload = payload } });
-    }
-
-    pub fn writeMuxEnvelope(
-        self: *FrameSinkState,
-        message: pb.DaemonTunnelItem.MuxEnvelope,
-    ) !void {
-        try self.writeDaemonTunnelPayload(.{ .mux_envelope = message });
-    }
-
-    pub fn writeMuxEnvelopeItem(
-        self: *FrameSinkState,
-        client_stream_id: u64,
-        item: protocol.pb.ClientRemoteItem,
-    ) !void {
-        const envelope = protocol.muxEnvelopeContent(client_stream_id);
-        const payload = try protocol.encodeMuxEnvelopePayload(self.allocator, envelope);
-        defer self.allocator.free(payload);
-        const attached = try protocol.encodeClientRemoteItemPayload(self.allocator, item);
-        defer self.allocator.free(attached);
-        try self.writeFrameWithAttachedBytes(.daemon_tunnel, payload, attached);
     }
 
     pub fn writeReadyTo(self: *FrameSinkState, fd: c.fd_t) !SinkWriteStatus {
@@ -760,34 +649,11 @@ const FrameBytesEntry = struct {
     bytes: []u8 = &.{},
     written: usize = 0,
 
-    fn init(
-        allocator: std.mem.Allocator,
-        message_type: protocol.MessageType,
-        payload: []const u8,
-    ) !FrameBytesEntry {
-        return initWithAttachedKindAndBytes(allocator, .{
-            .message_type = message_type,
-            .payload = payload,
-        });
-    }
-
-    fn initWithAttachedKindAndBytes(
-        allocator: std.mem.Allocator,
-        options: protocol.AttachedFrameOptions,
-    ) !FrameBytesEntry {
+    fn initEncodedFrame(allocator: std.mem.Allocator, bytes: []u8) FrameBytesEntry {
         return .{
             .allocator = allocator,
-            .bytes = try protocol.encodeFrameWithAttachedKindAndBytes(allocator, options),
+            .bytes = bytes,
         };
-    }
-
-    fn initOwnedFrame(allocator: std.mem.Allocator, frame: protocol.OwnedFrame) !FrameBytesEntry {
-        if (frame.fd != null) return error.FdSendUnsupported;
-        return initWithAttachedKindAndBytes(allocator, .{
-            .message_type = frame.message_type,
-            .payload = frame.payload,
-            .attached_bytes = frame.attached_bytes,
-        });
     }
 
     fn deinit(self: *FrameBytesEntry) void {
@@ -821,33 +687,17 @@ const FrameSinkEntry = union(enum) {
     frame: FrameBytesEntry,
     scm_rights_frame: ScmRightsFrameEntry,
 
-    fn initFrame(
-        allocator: std.mem.Allocator,
-        message_type: protocol.MessageType,
-        payload: []const u8,
-    ) !FrameSinkEntry {
-        return .{ .frame = try FrameBytesEntry.init(allocator, message_type, payload) };
+    fn initEncodedFrame(allocator: std.mem.Allocator, bytes: []u8) FrameSinkEntry {
+        return .{ .frame = FrameBytesEntry.initEncodedFrame(allocator, bytes) };
     }
 
-    fn initWithAttachedKindAndBytes(
+    fn initScmRightsCarrierFrame(
         allocator: std.mem.Allocator,
-        options: protocol.AttachedFrameOptions,
-    ) !FrameSinkEntry {
-        return .{ .frame = try FrameBytesEntry.initWithAttachedKindAndBytes(allocator, options) };
-    }
-
-    fn initOwnedFrame(allocator: std.mem.Allocator, frame: protocol.OwnedFrame) !FrameSinkEntry {
-        return .{ .frame = try FrameBytesEntry.initOwnedFrame(allocator, frame) };
-    }
-
-    fn initScmRightsFrame(
-        allocator: std.mem.Allocator,
-        message_type: protocol.MessageType,
-        payload: []const u8,
+        carrier: protocol.ScmRightsCarrierFrame,
         passed_fd: c.fd_t,
     ) !FrameSinkEntry {
         return .{
-            .scm_rights_frame = try ScmRightsFrameEntry.init(allocator, message_type, payload, passed_fd),
+            .scm_rights_frame = try ScmRightsFrameEntry.init(allocator, carrier, passed_fd),
         };
     }
 
@@ -884,39 +734,24 @@ const FrameSinkEntry = union(enum) {
 const ScmRightsFrameEntry = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
-    attached_start: usize,
+    marker_start: usize,
     prefix_written: usize = 0,
     marker: fd_passing.SendFdByteProgress,
 
     fn init(
         allocator: std.mem.Allocator,
-        message_type: protocol.MessageType,
-        payload: []const u8,
+        carrier: protocol.ScmRightsCarrierFrame,
         passed_fd: c.fd_t,
     ) !ScmRightsFrameEntry {
         var owned_fd = @import("fds.zig").OwnedFd.init(passed_fd);
         errdefer owned_fd.deinit();
-
-        const marker = [_]u8{0};
-        const bytes = try protocol.encodeFrameWithAttachedKindAndBytes(allocator, .{
-            .message_type = message_type,
-            .payload = payload,
-            .attached_kind = protocol.pb.Frame.Attached.Kind.SCM_RIGHTS,
-            .attached_bytes = &marker,
-        });
-        errdefer allocator.free(bytes);
-
-        var header: [protocol.frame_header_len]u8 = undefined;
-        @memcpy(&header, bytes[0..protocol.frame_header_len]);
-        const message_len = protocol.messageLenFromHeader(&header);
-        const attached_start = protocol.frame_header_len + message_len;
-        if (bytes.len != attached_start + marker.len) return error.InvalidFileDescriptorCarrierFrame;
+        errdefer allocator.free(carrier.bytes);
 
         return .{
             .allocator = allocator,
-            .bytes = bytes,
-            .attached_start = attached_start,
-            .marker = fd_passing.SendFdByteProgress.init(0, owned_fd.take()),
+            .bytes = carrier.bytes,
+            .marker_start = carrier.marker_start,
+            .marker = fd_passing.SendFdByteProgress.init(carrier.marker()[0], owned_fd.take()),
         };
     }
 
@@ -927,21 +762,21 @@ const ScmRightsFrameEntry = struct {
     }
 
     fn pendingBytes(self: *const ScmRightsFrameEntry) usize {
-        const prefix_pending = self.attached_start - self.prefix_written;
+        const prefix_pending = self.marker_start - self.prefix_written;
         const marker_pending: usize = if (self.marker.complete()) 0 else 1;
         return prefix_pending + marker_pending;
     }
 
     fn writeReady(self: *ScmRightsFrameEntry, fd: c.fd_t) !FrameEntryWriteStatus {
-        if (self.prefix_written < self.attached_start) {
-            const remaining = self.bytes[self.prefix_written..self.attached_start];
+        if (self.prefix_written < self.marker_start) {
+            const remaining = self.bytes[self.prefix_written..self.marker_start];
             switch (try io.writeSomeNonBlocking(fd, remaining)) {
                 .would_block => return .blocked,
                 .wrote => |count| {
                     if (count == 0) return error.WriteFailed;
                     io.noteWrite(fd, remaining[0..count]);
                     self.prefix_written += count;
-                    if (self.prefix_written < self.attached_start) return .progress;
+                    if (self.prefix_written < self.marker_start) return .progress;
                 },
             }
         }
@@ -986,7 +821,7 @@ test "byte source is ready after any bytes are read" {
         _ = c.close(pipe[1]);
     }
 
-    var source = try ByteSource.init(std.testing.allocator, pipe[0], 8);
+    var source = try ByteSourceState.init(std.testing.allocator, pipe[0], 8);
     defer source.deinit();
 
     try core_blocking.fromTest().writeAll(pipe[1], "x");
@@ -1021,6 +856,21 @@ test "byte sink write errors are separate from capacity" {
     try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
 }
 
+fn queueTestFrame(sink: *FrameSinkState, message_type: protocol.MessageType, payload: []const u8) !void {
+    const frame = try protocol.encodeFrame(sink.allocator, message_type, payload);
+    try sink.writeEncodedFrameBytes(frame, null);
+}
+
+fn queueTestScmRightsFrame(
+    sink: *FrameSinkState,
+    message_type: protocol.MessageType,
+    payload: []const u8,
+    passed_fd: c.fd_t,
+) !void {
+    const frame = try protocol.encodeScmRightsCarrierFrame(sink.allocator, message_type, payload);
+    try sink.writeScmRightsCarrierFrame(frame, passed_fd);
+}
+
 test "frame source and sink preserve frame order" {
     const posix = std.posix;
     const pipe = try posix.pipe();
@@ -1043,11 +893,11 @@ test "frame source and sink preserve frame order" {
     } });
     defer std.testing.allocator.free(second);
 
-    try sink.writeFrame(.client_daemon, first);
-    try sink.writeFrame(.client_daemon, second);
+    try queueTestFrame(&sink, .client_daemon, first);
+    try queueTestFrame(&sink, .client_daemon, second);
     try std.testing.expectEqual(SinkWriteStatus.drained, try sink.writeReady());
 
-    var source = FrameSource.init(std.testing.allocator, pipe[0]);
+    var source = FrameSourceState.init(std.testing.allocator, pipe[0]);
     defer source.deinit();
 
     try std.testing.expectEqual(SourceReadStatus.ready, try source.readReady());
@@ -1083,7 +933,7 @@ test "frame sink rejects writes above its pending limit" {
 
     const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
     defer std.testing.allocator.free(payload);
-    try std.testing.expectError(error.FrameSinkFull, sink.writeFrame(.client_daemon, payload));
+    try std.testing.expectError(error.FrameSinkFull, queueTestFrame(&sink, .client_daemon, payload));
 }
 
 test "frame sink write errors are separate from capacity" {
@@ -1097,7 +947,7 @@ test "frame sink write errors are separate from capacity" {
 
     const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
     defer std.testing.allocator.free(payload);
-    try sink.writeFrame(.client_daemon, payload);
+    try queueTestFrame(&sink, .client_daemon, payload);
     try std.testing.expect(!sink.belowWatermark());
     sink.markWriteError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
@@ -1126,10 +976,10 @@ test "frame sink can send an SCM_RIGHTS frame" {
 
     const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .proxy_fd_pass_open = .{} });
     defer std.testing.allocator.free(payload);
-    try sink.writeFrameWithScmRightsFd(.client_daemon, payload, raw[0]);
+    try queueTestScmRightsFrame(&sink, .client_daemon, payload, raw[0]);
     try std.testing.expectEqual(SinkWriteStatus.drained, try sink.writeReady());
 
-    var source = FrameSource.init(std.testing.allocator, control[1]);
+    var source = FrameSourceState.init(std.testing.allocator, control[1]);
     defer source.deinit();
     try std.testing.expectEqual(SourceReadStatus.ready, try source.readReady());
 
@@ -1165,10 +1015,10 @@ test "frame source rejects SCM_RIGHTS on non fd-pass frames" {
 
     const payload = try protocol.encodeClientDaemonPayload(std.testing.allocator, .{ .log_request = .{} });
     defer std.testing.allocator.free(payload);
-    try sink.writeFrameWithScmRightsFd(.client_daemon, payload, raw[0]);
+    try queueTestScmRightsFrame(&sink, .client_daemon, payload, raw[0]);
     try std.testing.expectEqual(SinkWriteStatus.drained, try sink.writeReady());
 
-    var source = FrameSource.init(std.testing.allocator, control[1]);
+    var source = FrameSourceState.init(std.testing.allocator, control[1]);
     defer source.deinit();
     try std.testing.expectError(error.InvalidFileDescriptorCarrierFrame, source.readReady());
     try std.testing.expect(!source.hasReadyUnit());

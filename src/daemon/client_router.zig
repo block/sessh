@@ -9,6 +9,7 @@ const core_blocking = @import("../core/blocking.zig");
 const core_fds = @import("../core/fds.zig");
 const dispatcher = @import("../core/dispatcher.zig");
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const daemon_cleanup = @import("cleanup.zig");
 const daemon_handshake = @import("handshake.zig");
 const daemon_identity = @import("identity.zig");
@@ -243,7 +244,8 @@ fn readInitialRequest(
 // next task and let the current one finish.
 fn readReadyClientFrame(context: *ClientContext) !?protocol.OwnedFrame {
     if (context.sink.takeWriteError()) |err| return err;
-    return switch (context.source.takeReadyRead() orelse return error.ExpectedReadyClientFrame) {
+    return switch (try context.source.readFrame()) {
+        .blocked => return error.ExpectedReadyClientFrame,
         .eof => {
             closeDaemonClient(context, .peer_disconnected);
             return null;
@@ -288,7 +290,7 @@ fn handleInitialDaemonTunnelRequest(
     if (item.payload) |payload| {
         switch (payload) {
             .ping => {
-                try context.sink.writeDaemonTunnelPayload(.{ .pong = .{} });
+                try frame_sink_writer.writeDaemonTunnelPayload(context.sink, .{ .pong = .{} });
                 return .pending;
             },
             .pong => return .pending,
@@ -430,7 +432,7 @@ fn finishInitialProtocolError(
     daemon_dispatcher: *dispatcher.Dispatcher,
     message: []const u8,
 ) !dispatch_io.DispatchTaskStatus {
-    try context.sink.writeProtocolError(message);
+    try frame_sink_writer.writeProtocolError(context.sink, message);
     return scheduleDaemonClientCloseAfterFinalWrite(context, daemon_dispatcher);
 }
 
@@ -504,7 +506,7 @@ test "daemon client final write task flushes final error and closes" {
     var context_open = true;
     errdefer if (context_open) context.deinit();
 
-    try context.sink.writeProtocolError("bad request");
+    try frame_sink_writer.writeProtocolError(context.sink, "bad request");
     try std.testing.expectEqual(dispatch_io.DispatchTaskStatus.done, try scheduleDaemonClientCloseAfterFinalWrite(context, &d));
     try std.testing.expect(context.close_after_final_write_task.isScheduled());
 

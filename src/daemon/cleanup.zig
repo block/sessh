@@ -9,6 +9,7 @@ const c = std.c;
 const posix = std.posix;
 
 const protocol = @import("../protocol/mod.zig");
+const frame_sink_writer = @import("../protocol/frame_sink_writer.zig");
 const terminal_worker = @import("../session/terminal_worker.zig");
 const guid_ref = @import("../core/guid.zig");
 const dispatcher = @import("../core/dispatcher.zig");
@@ -405,7 +406,7 @@ fn queueRemoteProcessCleanupResponse(
         .cleaned => .{ .cleaned = .{} },
         .missing => .{ .missing = .{} },
     };
-    try mux_writer.writeDaemonTunnelPayload(.{ .remote_process_cleanup_response = .{
+    try frame_sink_writer.writeDaemonTunnelPayload(mux_writer, .{ .remote_process_cleanup_response = .{
         .process = process,
         .result = result_payload,
     } });

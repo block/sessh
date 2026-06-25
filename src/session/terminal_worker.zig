@@ -745,7 +745,7 @@ fn handleVisibleClientReady(terminal_worker: *TerminalWorker) void {
     flushVisibleClientOutput(terminal_worker);
     if (!terminal_worker.visible_client.active) return;
     if (terminal_worker.visible_client.close_after_flush) return;
-    if (terminal_worker.visible_client.source.hasReadyUnit()) {
+    if (terminal_worker.visible_client.source.asSource().hasReadyUnit()) {
         drainVisibleClientInput(terminal_worker);
     }
 }
@@ -768,7 +768,7 @@ fn handlePendingWorkerClientReady(terminal_worker: *TerminalWorker) void {
     flushPendingWorkerClientOutput(terminal_worker);
     if (!terminal_worker.pending_client.active) return;
     if (terminal_worker.pending_client.close_after_flush) return;
-    if (terminal_worker.pending_client.source.hasReadyUnit()) drainPendingWorkerClient(terminal_worker);
+    if (terminal_worker.pending_client.source.asSource().hasReadyUnit()) drainPendingWorkerClient(terminal_worker);
 }
 
 fn flushPendingWorkerClientOutput(terminal_worker: *TerminalWorker) void {

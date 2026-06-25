@@ -132,28 +132,16 @@ pub fn writeFrameWithScmRightsFd(options: ScmRightsWriteOptions) !void {
     var owned_fd = core_fds.OwnedFd.init(options.passed_fd);
     defer owned_fd.deinit();
 
-    const marker = [_]u8{0};
-    const frame = try protocol.encodeFrameWithAttachedKindAndBytes(options.allocator, .{
-        .message_type = options.message_type,
-        .payload = options.payload,
-        .attached_kind = .SCM_RIGHTS,
-        .attached_bytes = &marker,
-    });
-    defer options.allocator.free(frame);
-
-    var header: [protocol.frame_header_len]u8 = undefined;
-    @memcpy(&header, frame[0..protocol.frame_header_len]);
-    const message_len = protocol.messageLenFromHeader(&header);
-    const attached_start = protocol.frame_header_len + message_len;
-    if (frame.len != attached_start + marker.len) return error.InvalidFileDescriptorCarrierFrame;
+    const frame = try protocol.encodeScmRightsCarrierFrame(options.allocator, options.message_type, options.payload);
+    defer options.allocator.free(frame.bytes);
 
     // ProxyUseFdPass setup is a short-lived foreground process, but fd passing
     // still has two phases. Send the ordinary frame bytes first, then the
     // single marker byte together with SCM_RIGHTS so the receiver can
     // correlate the descriptor with this explicit frame.
-    try options.blocking.writeAll(options.fd, frame[0..attached_start]);
+    try options.blocking.writeAll(options.fd, frame.prefix());
 
-    var marker_progress = fd_passing.SendFdByteProgress.init(0, owned_fd.take());
+    var marker_progress = fd_passing.SendFdByteProgress.init(frame.marker()[0], owned_fd.take());
     defer marker_progress.deinit();
     try writeFdMarker(options.blocking, options.fd, &marker_progress);
 }

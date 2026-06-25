@@ -85,7 +85,7 @@ const RawBridge = struct {
             self.task.cancel();
             return;
         }
-        if (self.task.sources.items.len == 0 and self.task.sinks.items.len == 0) {
+        if (!self.task.hasSources() and self.task.sinks.items.len == 0) {
             self.task.cancel();
         } else {
             try self.task.schedule(raw_dispatcher);
@@ -99,9 +99,9 @@ fn runRawBridgeTask(
     task: *dispatcher.DispatchTask,
 ) !@import("../core/dispatch_io.zig").DispatchTaskStatus {
     _ = task;
-    try bridge.left_to_right.readReady();
+    try bridge.left_to_right.readSource();
     bridge.left_to_right.noteSinkProgress();
-    try bridge.right_to_left.readReady();
+    try bridge.right_to_left.readSource();
     bridge.right_to_left.noteSinkProgress();
     try bridge.updateSources(raw_dispatcher);
     return .pending;
@@ -150,7 +150,7 @@ const RawDirection = struct {
         }
     }
 
-    fn readReady(self: *RawDirection) !void {
+    fn readSource(self: *RawDirection) !void {
         if (!self.wantsRead()) return;
         const read = self.source.read() orelse return;
         switch (read) {
