@@ -11,7 +11,6 @@ const hpb = protocol.hpb;
 pub const Payload = struct {
     code: []const u8,
     message: []const u8,
-    hint: []const u8,
 };
 
 pub fn printPayload(blocking: core_blocking.Blocking, payload: []const u8) !void {
@@ -26,12 +25,9 @@ pub fn parse(payload: []const u8) !Payload {
     errdefer allocator.free(code);
     const message = try allocator.dupe(u8, decoded.message);
     errdefer allocator.free(message);
-    const hint = try allocator.dupe(u8, decoded.hint orelse "");
-    errdefer allocator.free(hint);
     return .{
         .code = code,
         .message = message,
-        .hint = hint,
     };
 }
 
@@ -52,14 +48,9 @@ fn printBorrowed(blocking: core_blocking.Blocking, parsed: Payload) !void {
     try blocking.writeAll(posix.STDERR_FILENO, "ERROR ");
     try blocking.writeAll(posix.STDERR_FILENO, parsed.message);
     try blocking.writeAll(posix.STDERR_FILENO, "\n");
-    if (parsed.hint.len > 0) {
-        try blocking.writeAll(posix.STDERR_FILENO, parsed.hint);
-        try blocking.writeAll(posix.STDERR_FILENO, "\n");
-    }
 }
 
 pub fn free(parsed: Payload) void {
     app_allocator.allocator().free(parsed.code);
     app_allocator.allocator().free(parsed.message);
-    app_allocator.allocator().free(parsed.hint);
 }

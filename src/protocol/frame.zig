@@ -32,8 +32,8 @@ pub fn helloMessageType(message: anytype) MessageType {
     return switch (@TypeOf(message)) {
         hpb.HelloRequest => .hello_request,
         hpb.HelloOk => .hello_ok,
-        hpb.HelloError => .hello_error,
-        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.HelloError"),
+        hpb.Error => .hello_error,
+        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.Error"),
     };
 }
 
@@ -229,7 +229,7 @@ fn encodeMessagePayload(
         .hello_error => blk: {
             if (options.attached_bytes_len != 0) return error.AttachedBytesUnsupported;
             if (options.attached_kind != .RAW) return error.ScmUnsupported;
-            var message = try decodePayload(hpb.HelloError, allocator, options.payload);
+            var message = try decodePayload(hpb.Error, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, hpb.HelloFrame{ .payload = .{ .hello_error = message } });
         },

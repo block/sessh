@@ -16,7 +16,7 @@ message HelloFrame {
   oneof payload {
     HelloRequest hello_request = 1;
     HelloOk hello_ok = 2;
-    HelloError hello_error = 3;
+    Error hello_error = 3;
   }
 
   // Field numbers 10+ belong to the post-handshake Frame schema.
@@ -34,18 +34,11 @@ message HelloRequest {
 message HelloOk {
 }
 
-message HelloError {
-  string code = 1;
-  string message = 2;
-  optional string hint = 3;
-}
-
 // Stable generic error payload.
 //
-// Used by the post-handshake Frame after the handshake. Existing fields and
-// meanings must remain stable.
+// Used both by the compatibility handshake and by the post-handshake Frame.
+// Existing fields and meanings must remain stable.
 message Error {
   string code = 1;
   string message = 2;
-  optional string hint = 3;
 }

@@ -18,7 +18,7 @@ pub const Context = struct {
     identity: daemon_identity.DaemonIdentity,
     listen_fd: c.fd_t,
     active_local_clients: *usize,
-    listen_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    listen_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
     listen_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 };
 

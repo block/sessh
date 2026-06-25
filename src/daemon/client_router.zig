@@ -73,7 +73,7 @@ const ClientContext = struct {
     identity: daemon_identity.DaemonIdentity,
     active_local_clients: *usize,
     fd: c.fd_t,
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     read_peer_hello_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     read_peer_reply_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
@@ -173,7 +173,7 @@ fn readPeerHello(
     var frame = (try readReadyClientFrame(context)) orelse return .done;
     defer frame.deinit(allocator);
     if (frame.message_type != .hello_request) {
-        const err = hpb.HelloError{
+        const err = hpb.Error{
             .code = "PROTOCOL_ERROR",
             .message = "expected HELLO_REQUEST",
         };
@@ -183,7 +183,7 @@ fn readPeerHello(
     var peer_hello = try protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload);
     defer peer_hello.deinit(allocator);
     if (!daemon_handshake.helloRequestIsCompatible(peer_hello)) {
-        const err = hpb.HelloError{
+        const err = hpb.Error{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
         };
@@ -243,7 +243,7 @@ fn readInitialRequest(
 // next task and let the current one finish.
 fn readReadyClientFrame(context: *ClientContext) !?protocol.OwnedFrame {
     if (context.sink.takeWriteError()) |err| return err;
-    return switch (context.source.frameSource().takeReadyRead() orelse return error.ExpectedReadyClientFrame) {
+    return switch (context.source.takeReadyRead() orelse return error.ExpectedReadyClientFrame) {
         .eof => {
             closeDaemonClient(context, .peer_disconnected);
             return null;

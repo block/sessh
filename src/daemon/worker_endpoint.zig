@@ -7,7 +7,7 @@ const dispatch_io = @import("../core/dispatch_io.zig");
 
 pub const Endpoint = struct {
     fd: c.fd_t = -1,
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
 
     pub fn active(self: *const Endpoint) bool {
@@ -52,7 +52,7 @@ pub const Endpoint = struct {
 
     pub fn readFrame(self: *Endpoint) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.WorkerEndpointReaderMissing;
-        return self.source.frameSource().readFrame();
+        return self.source.readFrame();
     }
 
     pub fn writeFrame(self: *Endpoint, message_type: protocol.MessageType, payload: []const u8) !void {

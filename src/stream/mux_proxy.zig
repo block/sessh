@@ -276,7 +276,7 @@ pub fn findProxyMuxStreamIndex(streams: *const std.ArrayList(ProxyMuxStream), st
     return null;
 }
 
-pub fn findProxyMuxStreamIndexBySource(streams: *const std.ArrayList(ProxyMuxStream), source: dispatcher.Source) ?usize {
+pub fn findProxyMuxStreamIndexBySource(streams: *const std.ArrayList(ProxyMuxStream), source: dispatcher.FrameSource) ?usize {
     for (streams.items, 0..) |stream, index| {
         if (!stream.endpoint.source.isInitialized()) continue;
         if (stream.endpoint.source.eql(source)) return index;

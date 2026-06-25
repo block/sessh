@@ -83,8 +83,8 @@ const PollWait = struct {
     state: *State,
     blocking: core_blocking.Blocking,
     options: PollOptions,
-    input_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    diagnostic_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    input_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
+    diagnostic_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     input_flags_guard: ?core_fds.StatusFlagsGuard = null,
     diagnostic_flags_guard: ?core_fds.StatusFlagsGuard = null,
     io_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
@@ -108,7 +108,7 @@ const PollWait = struct {
             .diagnostic_source = if (options.diagnostic_notify_read_fd >= 0)
                 try d.byteSource(options.diagnostic_notify_read_fd, 128)
             else
-                dispatcher.Source.uninitialized(),
+                dispatcher.ByteSource.uninitialized(),
             .input_flags_guard = input_flags_guard,
             .diagnostic_flags_guard = diagnostic_flags_guard,
         };
@@ -152,12 +152,12 @@ const PollWait = struct {
 
     fn pollImmediate(self: *PollWait) !Decision {
         if (self.diagnostic_source.isInitialized()) {
-            switch (try self.diagnostic_source.byteSource().readReady()) {
+            switch (try self.diagnostic_source.readReady()) {
                 .ready, .eof => drainDiagnosticNotifierSource(self.diagnostic_source),
                 .blocked, .progress => {},
             }
         }
-        switch (try self.input_source.byteSource().readReady()) {
+        switch (try self.input_source.readReady()) {
             .ready, .eof => return self.readInput(),
             .blocked, .progress => return .wait_elapsed,
         }
@@ -198,7 +198,7 @@ const PollWait = struct {
 
     fn readInput(self: *PollWait) !Decision {
         var filtered: [512]u8 = undefined;
-        const read = self.input_source.byteSource().read() orelse return .wait_elapsed;
+        const read = self.input_source.read() orelse return .wait_elapsed;
         const bytes = switch (read) {
             .bytes => |bytes| bytes,
             .eof => return .client_hangup,
@@ -233,15 +233,15 @@ pub const PollOptions = struct {
     now_ms: u64,
 };
 
-fn drainDiagnosticNotifierSource(source: dispatcher.Source) void {
+fn drainDiagnosticNotifierSource(source: dispatcher.ByteSource) void {
     while (true) {
         if (!source.hasReadyUnit()) {
-            switch (source.byteSource().readReady() catch return) {
+            switch (source.readReady() catch return) {
                 .blocked, .progress => return,
                 .ready, .eof => {},
             }
         }
-        switch (source.byteSource().read() orelse return) {
+        switch (source.read() orelse return) {
             .bytes => {},
             .eof => return,
         }

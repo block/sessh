@@ -331,8 +331,8 @@ fn ensurePooledSshTransportRemoteSource(
             // Bootstrap output is line-oriented and immediately followed by
             // framed protocol. Reading one byte at a time avoids consuming the
             // first frame bytes before we switch this fd to a FrameSource.
-            .bootstrap_byte => try daemon_dispatcher.byteSource(fd, 1),
-            .frame => try daemon_dispatcher.frameSource(fd),
+            .bootstrap_byte => (try daemon_dispatcher.byteSource(fd, 1)).asSource(),
+            .frame => (try daemon_dispatcher.frameSource(fd)).asSource(),
         };
         transport.remote_source_kind = kind;
         transport.remote_task = dispatcher.initTask(
@@ -472,7 +472,7 @@ fn readPooledSshTransportRemoteInner(
 
     if (transport.remote_read_paused) return;
     while (true) {
-        switch (transport.remote_source.frameSource().readFrame() catch |err| switch (err) {
+        switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
                 return;
@@ -505,7 +505,7 @@ fn readPooledSshTransportBootstrapLine(
     // framed tunnel exists. Accumulate one bounded line at a time from SSH
     // stdout, then feed it to the bootstrap state machine.
     while (transport.bootstrap_line.items.len < 4096) {
-        const read = transport.remote_source.byteSource().read() orelse return;
+        const read = (dispatcher.ByteSource{ .source = transport.remote_source }).read() orelse return;
         switch (read) {
             .eof => {
                 failPooledSshTransportBootstrapRead(daemon_dispatcher, transport, error.EndOfStream);
@@ -639,8 +639,8 @@ fn pooledHelloWriteKind(message: anytype) PooledSshTransportFrameWriteKind {
     return switch (@TypeOf(message)) {
         protocol.hpb.HelloRequest => .hello_request,
         protocol.hpb.HelloOk => .hello_ok,
-        protocol.hpb.HelloError => .hello_error,
-        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.HelloError"),
+        protocol.hpb.Error => .hello_error,
+        else => @compileError("expected hpb.HelloRequest, hpb.HelloOk, or hpb.Error"),
     };
 }
 
@@ -652,7 +652,7 @@ fn readPooledSshTransportHandshake(
     // protocol. Complete the hello exchange before activating queued logical
     // clients on the pooled transport.
     while (true) {
-        switch (transport.remote_source.frameSource().readFrame() catch |err| switch (err) {
+        switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
                 return;
@@ -701,7 +701,7 @@ fn handlePooledSshTransportHandshakeFrame(
                 var peer_hello = try protocol.decodePayload(protocol.hpb.HelloRequest, transport.allocator, frame.payload);
                 defer peer_hello.deinit(transport.allocator);
                 if (!protocol.helloRequestIsCompatible(peer_hello, config.min_protocol_major, config.min_protocol_minor)) {
-                    const err = protocol.hpb.HelloError{
+                    const err = protocol.hpb.Error{
                         .code = "VERSION_MISMATCH",
                         .message = "sesshd is incompatible with this client",
                     };
@@ -1238,7 +1238,7 @@ fn readPooledSshTransportClientInner(
     }
 
     while (true) {
-        switch (client.source.frameSource().readFrame() catch |err| switch (err) {
+        switch (client.source.readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
                 return;
@@ -1390,7 +1390,6 @@ fn startPooledClientConnectionEvent(
 const PooledClientTransportError = struct {
     code: []const u8,
     message: []const u8,
-    hint: []const u8 = "",
     kind: PooledSshTransportClientWriteKind,
 };
 
@@ -1399,7 +1398,6 @@ fn startPooledClientTransportError(ctx: PooledClientContext, error_info: PooledC
     const payload = try protocol.encodeErrorPayload(client.transport.allocator, .{
         .code = error_info.code,
         .message = error_info.message,
-        .hint = error_info.hint,
     });
     defer client.transport.allocator.free(payload);
     try startPooledSshTransportClientFrameWrite(ctx, .{ .message_type = .error_message, .payload = payload, .kind = error_info.kind });
@@ -1429,7 +1427,6 @@ fn finishPooledClientAfterCurrentWrite(client: *PooledSshTransportClient, hangup
 const PooledClientError = struct {
     code: []const u8,
     message: []const u8,
-    hint: []const u8 = "",
     // Some protocol errors must finish the current frame before telling the
     // remote side the stream is done. That preserves frame ordering while still
     // letting the failure path request a clean hang up.
@@ -1460,7 +1457,6 @@ fn failPooledSshTransportClientWithError(ctx: PooledClientContext, error_info: P
     startPooledClientTransportError(ctx, .{
         .code = error_info.code,
         .message = error_info.message,
-        .hint = error_info.hint,
         .kind = .{ .finish_after_write = .{ .send_hangup = error_info.send_hangup } },
     }) catch {
         finishPooledSshTransportClient(ctx, hangup);
@@ -2245,7 +2241,6 @@ fn handlePooledRemoteTerminalMuxEnvelope(
             try startPooledClientTransportError(ctx, .{
                 .code = reset.code,
                 .message = reset.message,
-                .hint = reset.hint orelse "",
                 .kind = .{ .finish_after_write = .{ .send_hangup = false } },
             });
         },
@@ -2495,7 +2490,7 @@ fn forwardPooledSshTransportStderr(
 ) !void {
     // Fan OpenSSH stderr to visible clients as connection diagnostics.
     while (true) {
-        const read = transport.stderr_source.byteSource().read() orelse return;
+        const read = transport.stderr_source.read() orelse return;
         const bytes = switch (read) {
             .bytes => |bytes| bytes,
             .eof => {
@@ -2513,7 +2508,7 @@ fn forwardPooledSshTransportStderr(
         }
         if (started_write) try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
         if (bytes.len < 4096) return;
-        switch (try transport.stderr_source.byteSource().readReady()) {
+        switch (try transport.stderr_source.readReady()) {
             .ready, .eof => {},
             .blocked, .progress => return,
         }

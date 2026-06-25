@@ -29,7 +29,7 @@ pub const VisibleClient = struct {
     presentation: visible_client_presentation.PresentationState = .{},
     sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     input_pending: input_translation.PendingInput = .{},
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     capture_tty_transcript: bool = false,
 
     pub fn pendingBytes(self: *const VisibleClient) usize {
@@ -102,24 +102,24 @@ pub const VisibleClient = struct {
 
     pub fn readReady(self: *VisibleClient) !dispatch_io.SourceReadStatus {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
-        return self.source.frameSource().readReady();
+        return self.source.readReady();
     }
 
     pub fn popFrame(self: *VisibleClient) ?protocol.OwnedFrame {
         if (!self.source.isInitialized()) return null;
-        return self.source.frameSource().popFrame();
+        return self.source.popFrame();
     }
 
     pub fn readFrame(self: *VisibleClient) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.VisibleClientReaderMissing;
-        return self.source.frameSource().readFrame();
+        return self.source.readFrame();
     }
 };
 
 pub const PendingWorkerClient = struct {
     fd: c.fd_t = -1,
     active: bool = false,
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     close_after_flush: bool = false,
 
@@ -190,17 +190,17 @@ pub const PendingWorkerClient = struct {
 
     pub fn readReady(self: *PendingWorkerClient) !dispatch_io.SourceReadStatus {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
-        return self.source.frameSource().readReady();
+        return self.source.readReady();
     }
 
     pub fn popFrame(self: *PendingWorkerClient) ?protocol.OwnedFrame {
         if (!self.source.isInitialized()) return null;
-        return self.source.frameSource().popFrame();
+        return self.source.popFrame();
     }
 
     pub fn readFrame(self: *PendingWorkerClient) !dispatch_io.FrameSource.Read {
         if (!self.source.isInitialized()) return error.PendingWorkerClientReaderMissing;
-        return self.source.frameSource().readFrame();
+        return self.source.readFrame();
     }
 
     fn writeFrame(self: *PendingWorkerClient, message_type: protocol.MessageType, payload: []const u8) !void {
@@ -210,7 +210,7 @@ pub const PendingWorkerClient = struct {
 };
 
 pub const WorkerFdWatch = struct {
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
     fd: c.fd_t = -1,
     // Optional owner-provided identity for fd reuse. Without this, handoff from
     // pending client to visible client can accidentally reuse and then cancel
@@ -229,7 +229,7 @@ pub const WorkerFdWatch = struct {
 
     pub fn takeEvent(self: *WorkerFdWatch) ?dispatcher.FdEvent {
         if (!self.source.isInitialized()) return null;
-        return self.source.takeFdEvent();
+        return self.source.takeEvent();
     }
 };
 

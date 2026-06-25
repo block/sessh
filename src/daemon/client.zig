@@ -143,7 +143,7 @@ const DaemonLogSubscriber = struct {
     dispatcher: *dispatcher.Dispatcher,
     daemon_fd: c.fd_t,
     output_fd: c.fd_t,
-    source: dispatcher.Source,
+    source: dispatcher.FrameSource,
     sink: dispatcher.FrameSink,
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     err: ?anyerror = null,
@@ -226,7 +226,7 @@ fn handleDaemonLogEvent(
         return .done;
     }
     while (true) {
-        switch (try subscriber.source.frameSource().readFrame()) {
+        switch (try subscriber.source.readFrame()) {
             .blocked => return .pending,
             .frame => |frame| {
                 var owned_frame = frame;

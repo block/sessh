@@ -190,7 +190,7 @@ def send_hello(conn, major_delta=0, minor_delta=0, version_override=None, expect
     else:
         if message_type != HELLO_ERROR:
             raise AssertionError(f"expected HELLO_ERROR, got {message_type}")
-        error = sessh_hpb().HelloError()
+        error = sessh_hpb().Error()
         error.ParseFromString(payload)
         if error.code != "VERSION_MISMATCH":
             raise AssertionError(f"expected VERSION_MISMATCH, got {error!r}")

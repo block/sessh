@@ -1832,12 +1832,10 @@ pub const ClientRemoteEnvelope = struct {
     pub const Reset = struct {
         code: []const u8 = &.{},
         message: []const u8 = &.{},
-        hint: ?[]const u8 = null,
 
         pub const _desc_table = .{
             .code = fd(1, .{ .scalar = .string }),
             .message = fd(2, .{ .scalar = .string }),
-            .hint = fd(3, .{ .scalar = .string }),
         };
 
         /// Encodes the message to the writer
@@ -2852,12 +2850,10 @@ pub const DaemonTunnelItem = struct {
         pub const Reset = struct {
             code: []const u8 = &.{},
             message: []const u8 = &.{},
-            hint: ?[]const u8 = null,
 
             pub const _desc_table = .{
                 .code = fd(1, .{ .scalar = .string }),
                 .message = fd(2, .{ .scalar = .string }),
-                .hint = fd(3, .{ .scalar = .string }),
             };
 
             /// Encodes the message to the writer

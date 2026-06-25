@@ -83,7 +83,7 @@ const VisibleConnection = struct {
     allocator: std.mem.Allocator,
     fd: c.fd_t = -1,
     guid: []u8,
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
@@ -128,7 +128,7 @@ fn readVisibleConnectionInner(
         return;
     }
     while (true) {
-        switch (try connection.source.frameSource().readFrame()) {
+        switch (try connection.source.readFrame()) {
             .blocked => return,
             .eof => {
                 connection.deinit(daemon_dispatcher);

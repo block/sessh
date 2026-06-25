@@ -495,7 +495,7 @@ fn reconnectSessionOnTerminalWorkerInner(request: ReconnectTerminalWorkerRequest
 const ReconnectTerminalWorkerLoop = struct {
     request: ReconnectTerminalWorkerRequest,
     dispatcher: *dispatcher_mod.Dispatcher,
-    source: dispatcher_mod.Source,
+    source: dispatcher_mod.FrameSource,
     sink: dispatcher_mod.FrameSink,
     task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
     cancel_task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
@@ -638,7 +638,7 @@ const ReconnectTerminalWorkerLoop = struct {
     fn step(self: *ReconnectTerminalWorkerLoop) !void {
         if (self.sink.takeWriteError()) |_| return error.RemoteTransportClosed;
         while (true) {
-            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return error.RemoteTransportClosed,
                 else => return err,
             }) {
@@ -706,7 +706,7 @@ const ReconnectRepaintWaitLoop = struct {
     read_fd: c.fd_t,
     session: *VisibleClientSessionState,
     dispatcher: *dispatcher_mod.Dispatcher,
-    source: dispatcher_mod.Source,
+    source: dispatcher_mod.FrameSource,
     task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
     read_guard: core_fds.StatusFlagsGuard,
     result: ?anyerror!void = null,
@@ -769,7 +769,7 @@ const ReconnectRepaintWaitLoop = struct {
 
     fn step(self: *ReconnectRepaintWaitLoop) !void {
         while (self.session.pending_repaint.active()) {
-            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return error.RemoteTransportClosed,
                 else => return err,
             }) {
@@ -862,7 +862,7 @@ const LocalTransportDiagnosticsDrain = struct {
     blocking: core_blocking.Blocking,
     dispatcher: *dispatcher_mod.Dispatcher,
     read_fd: c.fd_t,
-    source: dispatcher_mod.Source,
+    source: dispatcher_mod.FrameSource,
     frame_task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
     timer_task: dispatcher_mod.DispatchTask = dispatcher_mod.DispatchTask.uninitialized(),
 
@@ -898,7 +898,7 @@ const LocalTransportDiagnosticsDrain = struct {
 
     fn drainReadable(self: *LocalTransportDiagnosticsDrain) !bool {
         while (true) {
-            var frame = switch (self.source.frameSource().readFrame() catch |err| switch (err) {
+            var frame = switch (self.source.readFrame() catch |err| switch (err) {
                 error.TruncatedFrame => return true,
                 else => return err,
             }) {
@@ -1317,8 +1317,8 @@ const VisibleTerminalLoop = struct {
     filtered_buf: [8192]u8 = undefined,
     last_size: WindowSize,
     connection_monitor: ConnectionMonitor,
-    input_source: dispatcher_mod.Source,
-    worker_source: dispatcher_mod.Source,
+    input_source: dispatcher_mod.ByteSource,
+    worker_source: dispatcher_mod.FrameSource,
     worker_sink: dispatcher_mod.FrameSink,
     stdout_sink: dispatcher_mod.ByteSink,
 
@@ -1481,7 +1481,7 @@ const VisibleTerminalLoop = struct {
     // consumes one keypress to dismiss the overlay instead of forwarding it to
     // the remote PTY.
     fn handleQueuedInput(self: *VisibleTerminalLoop) !void {
-        const input_unit = self.input_source.byteSource().read() orelse return;
+        const input_unit = self.input_source.read() orelse return;
         const input = switch (input_unit) {
             .bytes => |bytes| bytes,
             .eof => {
@@ -1768,7 +1768,7 @@ fn drainEscapeHelpTerminalWorkerFrames(loop: *VisibleTerminalLoop) !?VisibleClie
 // until the overlay is dismissed and a repaint restores a single screen truth.
 fn handleEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWorkerFrameAction {
     const session = loop.session;
-    var frame = switch (loop.worker_source.frameSource().readFrame() catch |err| switch (err) {
+    var frame = switch (loop.worker_source.readFrame() catch |err| switch (err) {
         error.TruncatedFrame => return .{ .end = .transport_closed },
         else => return err,
     }) {
@@ -1837,7 +1837,7 @@ fn finishVisibleClientAfterTerminalWorkerWriteFailed(loop: *VisibleTerminalLoop)
 // responsiveness monitoring.
 fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWorkerFrameAction {
     const session = loop.session;
-    var frame = switch (loop.worker_source.frameSource().readFrame() catch |err| switch (err) {
+    var frame = switch (loop.worker_source.readFrame() catch |err| switch (err) {
         error.TruncatedFrame => return .{ .end = .transport_closed },
         else => return err,
     }) {

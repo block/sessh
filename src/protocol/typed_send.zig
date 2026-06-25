@@ -23,7 +23,6 @@ pub const TransportControl = enum {
 pub const ErrorInfo = struct {
     code: []const u8,
     message: []const u8,
-    hint: []const u8 = "",
 };
 
 pub fn decodeTransportControlFrame(
@@ -273,7 +272,6 @@ pub fn encodeErrorPayload(allocator: std.mem.Allocator, info: ErrorInfo) ![]u8 {
     return frame.encodePayload(allocator, frame.hpb.Error{
         .code = info.code,
         .message = info.message,
-        .hint = info.hint,
     });
 }
 

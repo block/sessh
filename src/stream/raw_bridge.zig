@@ -109,7 +109,7 @@ fn runRawBridgeTask(
 
 const RawDirection = struct {
     write_fd: c.fd_t,
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     read_closed: bool = false,
     write_closed: bool = false,
@@ -152,7 +152,7 @@ const RawDirection = struct {
 
     fn readReady(self: *RawDirection) !void {
         if (!self.wantsRead()) return;
-        const read = self.source.byteSource().read() orelse return;
+        const read = self.source.read() orelse return;
         switch (read) {
             .bytes => |bytes| try self.sink.writeBytes(bytes),
             .eof => self.closeReadAndMaybeWrite(),

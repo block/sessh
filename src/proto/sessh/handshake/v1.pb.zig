@@ -16,7 +16,7 @@ pub const HelloFrame = struct {
     pub const payload_union = union(_payload_case) {
         hello_request: HelloRequest,
         hello_ok: HelloOk,
-        hello_error: HelloError,
+        hello_error: Error,
         pub const _desc_table = .{
             .hello_request = fd(1, .submessage),
             .hello_ok = fd(2, .submessage),
@@ -219,89 +219,17 @@ pub const HelloOk = struct {
     }
 };
 
-pub const HelloError = struct {
-    code: []const u8 = &.{},
-    message: []const u8 = &.{},
-    hint: ?[]const u8 = null,
-
-    pub const _desc_table = .{
-        .code = fd(1, .{ .scalar = .string }),
-        .message = fd(2, .{ .scalar = .string }),
-        .hint = fd(3, .{ .scalar = .string }),
-    };
-
-    /// Encodes the message to the writer
-    /// The allocator is used to generate submessages internally.
-    /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-    pub fn encode(
-        self: @This(),
-        writer: *std.Io.Writer,
-        allocator: std.mem.Allocator,
-    ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-        return protobuf.encode(writer, allocator, self);
-    }
-
-    /// Decodes the message from the bytes read from the reader.
-    pub fn decode(
-        reader: *std.Io.Reader,
-        allocator: std.mem.Allocator,
-    ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-        return protobuf.decode(@This(), reader, allocator);
-    }
-
-    /// Deinitializes and frees the memory associated with the message.
-    pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-        return protobuf.deinit(allocator, self);
-    }
-
-    /// Duplicates the message.
-    pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-        return protobuf.dupe(@This(), self, allocator);
-    }
-
-    /// Decodes the message from the JSON string.
-    pub fn jsonDecode(
-        input: []const u8,
-        options: std.json.ParseOptions,
-        allocator: std.mem.Allocator,
-    ) !std.json.Parsed(@This()) {
-        return protobuf.json.decode(@This(), input, options, allocator);
-    }
-
-    /// Encodes the message to a JSON string.
-    pub fn jsonEncode(
-        self: @This(),
-        options: std.json.Stringify.Options,
-        pb_options: protobuf.json.Options,
-        allocator: std.mem.Allocator,
-    ) ![]const u8 {
-        return protobuf.json.encode(self, options, pb_options, allocator);
-    }
-
-    /// This method is used by std.json
-    /// internally for deserialization. DO NOT RENAME!
-    pub fn jsonParse(
-        allocator: std.mem.Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) !@This() {
-        return protobuf.json.parse(@This(), allocator, source, options);
-    }
-};
-
 /// Stable generic error payload.
 ///
-/// Used by the post-handshake Frame after the handshake. Existing fields and
-/// meanings must remain stable.
+/// Used both by the compatibility handshake and by the post-handshake Frame.
+/// Existing fields and meanings must remain stable.
 pub const Error = struct {
     code: []const u8 = &.{},
     message: []const u8 = &.{},
-    hint: ?[]const u8 = null,
 
     pub const _desc_table = .{
         .code = fd(1, .{ .scalar = .string }),
         .message = fd(2, .{ .scalar = .string }),
-        .hint = fd(3, .{ .scalar = .string }),
     };
 
     /// Encodes the message to the writer

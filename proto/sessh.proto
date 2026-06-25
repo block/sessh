@@ -241,7 +241,6 @@ message ClientRemoteEnvelope {
   message Reset {
     string code = 1;
     string message = 2;
-    optional string hint = 3;
   }
 
   oneof message {
@@ -331,7 +330,6 @@ message DaemonTunnelItem {
     message Reset {
       string code = 1;
       string message = 2;
-      optional string hint = 3;
     }
 
     uint64 client_stream_id = 1;

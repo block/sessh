@@ -162,9 +162,9 @@ const Adapter = struct {
     allocator: std.mem.Allocator,
     raw_fd: c.fd_t,
     framed_fd: c.fd_t,
-    raw_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    raw_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     raw_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
-    frame_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    frame_source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     frame_sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     raw_read_closed: bool = false,
@@ -275,7 +275,7 @@ const Adapter = struct {
 
     fn readRaw(self: *Adapter) !void {
         if (self.raw_read_closed or self.frame_sink.hasPendingWrite()) return;
-        const read = self.raw_source.byteSource().read() orelse return;
+        const read = self.raw_source.read() orelse return;
         switch (read) {
             .bytes => |bytes| {
                 try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
@@ -290,7 +290,7 @@ const Adapter = struct {
 
     fn readFrame(self: *Adapter) !void {
         if (self.frame_read_closed or self.raw_sink.hasPendingWrite()) return;
-        const frame = switch (self.frame_source.frameSource().readFrame() catch |err| switch (err) {
+        const frame = switch (self.frame_source.readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 self.frame_read_closed = true;
                 return;

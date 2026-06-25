@@ -28,7 +28,7 @@ const MuxConnection = struct {
     identity: daemon_identity.DaemonIdentity,
     counted_active: bool = false,
     mux_fd: c.fd_t = -1,
-    mux_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    mux_source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     mux_sink: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     remote_streams: MuxRemoteStreams = .{},
@@ -62,7 +62,7 @@ const RemoteStreamRef = union(enum) {
 
 const ReadyRemoteSource = struct {
     stream: RemoteStreamRef,
-    source: dispatcher.Source,
+    source: dispatcher.FrameSource,
 };
 
 const RemoteStreamView = struct {
@@ -79,7 +79,7 @@ const RemoteStreamView = struct {
         }
     }
 
-    fn readySource(self: RemoteStreamView) ?dispatcher.Source {
+    fn readySource(self: RemoteStreamView) ?dispatcher.FrameSource {
         if (!self.endpoint.source.isInitialized()) return null;
         if (!self.endpoint.source.hasReadyUnit()) return null;
         return self.endpoint.source;
@@ -316,7 +316,7 @@ fn readMuxConnectionInner(
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !ConnectionEventResult {
     while (true) {
-        var frame = switch (connection.mux_source.frameSource().readFrame() catch |err| switch (err) {
+        var frame = switch (connection.mux_source.readFrame() catch |err| switch (err) {
             error.TruncatedFrame => {
                 daemon_log.infof(connection.allocator, "daemon mux connection closing reason=truncated_frame", .{});
                 connection.deinit(daemon_dispatcher);
@@ -597,6 +597,7 @@ test "remote process recorded before stream open is ignored until stream exists"
 }
 
 test "mux remote stream readiness is round robin across terminal and proxy streams" {
+    const protocol_test_helpers = @import("../protocol/test_helpers.zig");
     const allocator = std.testing.allocator;
     var d = try dispatcher.Dispatcher.init(allocator);
     defer d.deinit();
@@ -613,9 +614,9 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
     var streams = MuxRemoteStreams{};
     defer streams.closeAll(allocator, null);
 
-    const first_source = try d.byteSource(pipes[0][0], 8);
-    const second_source = try d.byteSource(pipes[1][0], 8);
-    const third_source = try d.byteSource(pipes[2][0], 8);
+    const first_source = try d.frameSource(pipes[0][0]);
+    const second_source = try d.frameSource(pipes[1][0]);
+    const third_source = try d.frameSource(pipes[2][0]);
 
     try streams.terminal.append(allocator, .{
         .stream_id = 1,
@@ -630,12 +631,17 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
         .endpoint = .{ .source = third_source },
     });
 
+    const payload = try protocol.encodeErrorPayload(allocator, .{
+        .code = "TEST",
+        .message = "ready",
+    });
+    defer allocator.free(payload);
     for (pipes) |pipe| {
-        try std.testing.expectEqual(@as(usize, 1), try std.posix.write(pipe[1], "x"));
+        try protocol_test_helpers.sendFrameBlocking(pipe[1], .error_message, payload);
     }
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try first_source.byteSource().readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try second_source.byteSource().readReady());
-    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try third_source.byteSource().readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try first_source.readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try second_source.readReady());
+    try std.testing.expectEqual(dispatch_io.SourceReadStatus.ready, try third_source.readReady());
 
     const first = streams.nextReadySource() orelse return error.ExpectedReadySource;
     switch (first.stream) {
@@ -677,7 +683,7 @@ fn readTerminalRemoteInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     initial_index: usize,
-    source: dispatcher.Source,
+    source: dispatcher.FrameSource,
 ) !ConnectionEventResult {
     var stream_index = initial_index;
     while (true) {
@@ -747,7 +753,7 @@ fn readProxyRemoteInner(
     connection: *MuxConnection,
     daemon_dispatcher: *dispatcher.Dispatcher,
     initial_index: usize,
-    source: dispatcher.Source,
+    source: dispatcher.FrameSource,
 ) !ConnectionEventResult {
     var stream_index = initial_index;
     while (true) {

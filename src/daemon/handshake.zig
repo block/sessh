@@ -35,7 +35,7 @@ pub fn initiateForegroundClientHandshake(blocking: core_blocking.Blocking, alloc
     var peer_hello = try readHelloRequest(blocking, allocator, fd);
     defer peer_hello.deinit(allocator);
     if (!helloRequestIsCompatible(peer_hello)) {
-        const err = hpb.HelloError{
+        const err = hpb.Error{
             .code = "VERSION_MISMATCH",
             .message = "sesshd is incompatible with this client",
         };
@@ -53,7 +53,7 @@ fn readHelloRequest(blocking: core_blocking.Blocking, allocator: std.mem.Allocat
         switch (frame.message_type) {
             .hello_request => return protocol.decodePayload(hpb.HelloRequest, allocator, frame.payload),
             else => {
-                const err = hpb.HelloError{
+                const err = hpb.Error{
                     .code = "PROTOCOL_ERROR",
                     .message = "expected HELLO_REQUEST",
                 };
@@ -64,7 +64,7 @@ fn readHelloRequest(blocking: core_blocking.Blocking, allocator: std.mem.Allocat
     }
 }
 
-fn readHelloReply(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !?hpb.HelloError {
+fn readHelloReply(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, fd: c.fd_t) !?hpb.Error {
     while (true) {
         var frame = try readFrameForForegroundHandshake(blocking, allocator, fd);
         defer frame.deinit(allocator);
@@ -75,7 +75,7 @@ fn readHelloReply(blocking: core_blocking.Blocking, allocator: std.mem.Allocator
                 return null;
             },
             .hello_error => {
-                const err = try protocol.decodePayload(hpb.HelloError, allocator, frame.payload);
+                const err = try protocol.decodePayload(hpb.Error, allocator, frame.payload);
                 return err;
             },
             else => return error.UnexpectedFrame,

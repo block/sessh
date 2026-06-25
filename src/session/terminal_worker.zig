@@ -137,7 +137,7 @@ const DispatcherTerminalWorker = struct {
     control: ?*TerminalWorkerHandle = null,
     terminal_worker: TerminalWorker,
     listen_watch: WorkerFdWatch = .{},
-    session_watch: WorkerFdWatch = .{},
+    session_watch: PtyOutputWatch = .{},
     visible_watch: WorkerFdWatch = .{},
     pending_watch: WorkerFdWatch = .{},
     fd_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
@@ -240,7 +240,7 @@ const DispatcherTerminalWorker = struct {
             watch.cancel(daemon_dispatcher);
         }
         if (watch.active()) {
-            watch.source.setFdEvents(events);
+            watch.source.setEvents(events);
         } else {
             watch.source = try daemon_dispatcher.fdSource(fd, events);
             watch.fd = fd;
@@ -250,7 +250,7 @@ const DispatcherTerminalWorker = struct {
 
     const EnsurePtyOutputWatchOptions = struct {
         daemon_dispatcher: *dispatcher.Dispatcher,
-        watch: *WorkerFdWatch,
+        watch: *PtyOutputWatch,
         fd: c.fd_t,
     };
 
@@ -626,6 +626,21 @@ fn destroyRegisteredTerminalWorker(control: *TerminalWorkerHandle, daemon_dispat
     control.deinit(daemon_dispatcher);
     allocator.destroy(control);
 }
+
+const PtyOutputWatch = struct {
+    source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
+    fd: c.fd_t = -1,
+
+    fn cancel(self: *PtyOutputWatch, daemon_dispatcher: *dispatcher.Dispatcher) void {
+        _ = daemon_dispatcher;
+        self.source.deinit();
+        self.* = .{};
+    }
+
+    fn active(self: *const PtyOutputWatch) bool {
+        return self.source.isInitialized();
+    }
+};
 
 // Single dispatcher entry point for terminal-worker events. Each callback first
 // runs maintenance to reap completed PTYs or expired timers, dispatches the
@@ -1135,7 +1150,7 @@ fn connectVisibleClient(options: ConnectVisibleClientOptions) !void {
         .sink = sink,
         .capture_tty_transcript = capture_tty_transcript,
     };
-    source = dispatcher.Source.uninitialized();
+    source = dispatcher.FrameSource.uninitialized();
     sink = dispatcher.FrameSink.uninitialized();
     visible_client.presentation.setViewportOffset(resize.viewport_offset);
     errdefer {
@@ -1181,12 +1196,12 @@ fn shouldDeferSynchronizedOutput(terminal_worker: *TerminalWorker, now_ms: i64) 
 // briefly for an atomic redraw. PTY EOF also arrives through this source; Linux
 // reports that as EIO, and the dispatcher source maps that PTY-specific case to
 // EOF before this function runs.
-fn drainSessionOutput(terminal_worker: *TerminalWorker, source: dispatcher.Source) void {
+fn drainSessionOutput(terminal_worker: *TerminalWorker, source: dispatcher.ByteSource) void {
     const session = &terminal_worker.session;
     if (!session.alive) return;
 
     var saw_bytes = false;
-    while (source.byteSource().read()) |read| {
+    while (source.read()) |read| {
         switch (read) {
             .bytes => |bytes| {
                 if (bytes.len == 0) continue;

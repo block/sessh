@@ -40,7 +40,7 @@ pub const ReadStatus = union(enum) {
 
 pub const Reader = struct {
     allocator: std.mem.Allocator,
-    frame_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    frame_source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
 
     pub fn init(allocator: std.mem.Allocator) Reader {
         return .{ .allocator = allocator };
@@ -53,20 +53,20 @@ pub const Reader = struct {
 
     fn ensureFrameSource(self: *Reader, fd: c.fd_t) !void {
         if (self.frame_source.isInitialized()) {
-            if (self.frame_source.frameSource().fd != fd) @panic("proxy diagnostics Reader reused for a different fd");
+            if (self.frame_source.descriptor() != fd) @panic("proxy diagnostics Reader reused for a different fd");
             return;
         }
         self.frame_source = try dispatcher.get().frameSource(fd);
     }
 
-    pub fn source(self: *Reader, fd: c.fd_t) !dispatcher.Source {
+    pub fn source(self: *Reader, fd: c.fd_t) !dispatcher.FrameSource {
         try self.ensureFrameSource(fd);
         return self.frame_source;
     }
 
     pub fn readReady(self: *Reader, allocator: std.mem.Allocator, fd: c.fd_t) !ReadStatus {
         try self.ensureFrameSource(fd);
-        switch (self.frame_source.frameSource().readFrame() catch |err| switch (err) {
+        switch (self.frame_source.readFrame() catch |err| switch (err) {
             error.TruncatedFrame => return .truncated_frame,
             else => return err,
         }) {

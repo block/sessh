@@ -140,13 +140,13 @@ const TransportFds = struct {
 const StreamActiveClient = struct {
     state: *StreamState,
     transport_fds: TransportFds,
-    transport_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    transport_source: dispatcher.FrameSource = dispatcher.FrameSource.uninitialized(),
     transport_writer: dispatcher.FrameSink = dispatcher.FrameSink.uninitialized(),
-    local_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    local_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     local_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
-    reconnect_input_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    replacement_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    interrupt_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    reconnect_input_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
+    replacement_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    interrupt_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
     control_reader: proxy_diagnostics.Reader,
     options: StreamActiveClientOptions,
     liveness: StreamLiveness,
@@ -175,15 +175,15 @@ const StreamActiveClient = struct {
             .transport_fds = transport_fds,
             .transport_source = try d.frameSource(transport_fds.read),
             .transport_writer = try d.frameSink(.{ .allocator = state.allocator, .fd = transport_fds.write }),
-            .local_source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
+            .local_source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
             .local_sink = if (options.sink.fd >= 0) try d.byteSink(.{
                 .allocator = state.allocator,
                 .fd = options.sink.fd,
                 .max_pending_bytes = max_chunk_bytes,
                 .low_watermark = 0,
             }) else dispatcher.ByteSink.uninitialized(),
-            .reconnect_input_source = if (options.reconnect_input_fd >= 0) try d.byteSource(options.reconnect_input_fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
-            .replacement_source = if (options.replacement_listen_fd >= 0) try d.fdSource(options.replacement_listen_fd, .{ .readable = true }) else dispatcher.Source.uninitialized(),
+            .reconnect_input_source = if (options.reconnect_input_fd >= 0) try d.byteSource(options.reconnect_input_fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
+            .replacement_source = if (options.replacement_listen_fd >= 0) try d.fdSource(options.replacement_listen_fd, .{ .readable = true }) else dispatcher.FdSource.uninitialized(),
             .control_reader = proxy_diagnostics.Reader.init(state.allocator),
             .options = options,
             .liveness = StreamLiveness.init(now_ms),
@@ -471,14 +471,14 @@ const StreamActiveClient = struct {
         if (self.transport_writer.takeWriteError() != null) return .transport_closed;
         if (self.local_sink.isInitialized() and self.local_sink.takeWriteError() != null) return .complete;
         if (self.replacement_source.isInitialized()) {
-            if (self.replacement_source.takeFdEvent()) |replacement_event| {
+            if (self.replacement_source.takeEvent()) |replacement_event| {
                 if (replacement_event.readable) {
                     if (acceptWorkerClient(self.options.replacement_listen_fd)) |fd| return .{ .replacement = fd };
                 }
             }
         }
         if (self.interrupt_source.isInitialized()) {
-            if (self.interrupt_source.takeFdEvent() != null) return .interrupted;
+            if (self.interrupt_source.takeEvent() != null) return .interrupted;
         }
         if (self.options.control_fd >= 0 and self.options.control_input != null) {
             const control_source = try self.control_reader.source(self.options.control_fd);
@@ -513,7 +513,7 @@ const StreamActiveClient = struct {
         }
 
         if (self.transport_source.hasReadyUnit()) {
-            const frame = switch (self.transport_source.frameSource().readFrame() catch return .transport_closed) {
+            const frame = switch (self.transport_source.readFrame() catch return .transport_closed) {
                 .blocked => return .idle,
                 .eof => return try handleTransportEof(self),
                 .frame => |frame_value| frame_value,
@@ -562,7 +562,7 @@ const StreamActiveClient = struct {
 
     fn readLocalSource(self: *StreamActiveClient) !bool {
         if (!self.local_source.isInitialized()) return false;
-        const read = self.local_source.byteSource().read() orelse return false;
+        const read = self.local_source.read() orelse return false;
         switch (read) {
             .bytes => |bytes| try appendStreamSourceBytes(self.state, self.options.source, bytes),
             .eof => {
@@ -577,7 +577,7 @@ const StreamActiveClient = struct {
         if (!self.local_source.isInitialized()) return;
         while (!self.state.outbound.outbound_eof and self.state.bufferedBytes() < max_buffered_bytes) {
             if (!self.local_source.hasReadyUnit()) {
-                switch (try self.local_source.byteSource().readReady()) {
+                switch (try self.local_source.readReady()) {
                     .blocked, .progress => break,
                     .ready, .eof => {},
                 }
@@ -655,10 +655,10 @@ fn fdEventFromRevents(fd: c.fd_t, revents: i16) dispatcher.FdEvent {
 fn readStreamSourceFromDispatcher(
     state: *StreamState,
     stream_source: StreamSource,
-    source: dispatcher.Source,
+    source: dispatcher.ByteSource,
 ) !bool {
     if (state.outbound.outbound_eof) return false;
-    switch (source.byteSource().read() orelse return false) {
+    switch (source.read() orelse return false) {
         .bytes => |bytes| try appendStreamSourceBytes(state, stream_source, bytes),
         .eof => {
             state.source_eof = true;
@@ -671,11 +671,11 @@ fn readStreamSourceFromDispatcher(
 fn drainStreamSourceFromDispatcher(
     state: *StreamState,
     stream_source: StreamSource,
-    source: dispatcher.Source,
+    source: dispatcher.ByteSource,
 ) !void {
     while (!state.outbound.outbound_eof and state.bufferedBytes() < max_buffered_bytes) {
         if (!source.hasReadyUnit()) {
-            switch (try source.byteSource().readReady()) {
+            switch (try source.readReady()) {
                 .blocked, .progress => break,
                 .ready, .eof => {},
             }
@@ -804,8 +804,8 @@ const DisconnectedReplacementWait = struct {
     state: *StreamState,
     replacement_listen_fd: c.fd_t,
     options: *const StreamActiveClientOptions,
-    replacement_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    replacement_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     replacement_fd: c.fd_t = -1,
 
@@ -821,7 +821,7 @@ const DisconnectedReplacementWait = struct {
             .replacement_listen_fd = replacement_listen_fd,
             .options = options,
             .replacement_source = try d.fdSource(replacement_listen_fd, .{ .readable = true }),
-            .source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
+            .source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
         };
     }
 
@@ -866,7 +866,7 @@ const DisconnectedReplacementWait = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (self.replacement_source.takeFdEvent()) |event| {
+        if (self.replacement_source.takeEvent()) |event| {
             if (event.readable) {
                 if (acceptWorkerClient(self.replacement_listen_fd)) |fd| {
                     self.replacement_fd = fd;
@@ -1179,9 +1179,6 @@ fn handleTransportFrame(
             var message = try protocol.decodePayload(protocol.hpb.Error, active_client.state.allocator, mutable.payload);
             defer message.deinit(active_client.state.allocator);
             try options.blocking.stderrPrint("sessh: {s}\n", .{message.message});
-            if (message.hint) |hint| {
-                if (hint.len > 0) try options.blocking.stderrPrint("{s}\n", .{hint});
-            }
             return error.StreamReset;
         },
         .client_daemon => {
@@ -1463,9 +1460,9 @@ const ReconnectInputDispatcherPoll = struct {
     control: *ProxyReconnectControlContext,
     result: StreamControlAction = .none,
     done: bool = false,
-    input_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    reconnect_source: dispatcher.Source = dispatcher.Source.uninitialized(),
-    interrupt_source: dispatcher.Source = dispatcher.Source.uninitialized(),
+    input_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
+    reconnect_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
+    interrupt_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
     io_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     timer_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
@@ -1547,7 +1544,7 @@ const ReconnectInputDispatcherPoll = struct {
         _ = d;
         _ = task;
         if (self.interrupt_source.isInitialized()) {
-            if (self.interrupt_source.takeFdEvent() != null) {
+            if (self.interrupt_source.takeEvent() != null) {
                 if (self.control.interrupt) |local_interrupt| local_interrupt.consume();
                 self.finish(.interrupt);
                 return .done;
@@ -1594,10 +1591,10 @@ fn reconnectInputPollEnabled(input_control: *const StreamInputControl) bool {
 
 fn readReconnectInputSource(
     state: *StreamState,
-    source: dispatcher.Source,
+    source: dispatcher.ByteSource,
     input_control: *StreamInputControl,
 ) StreamControlAction {
-    switch (source.byteSource().read() orelse return input_control.consumeAction()) {
+    switch (source.read() orelse return input_control.consumeAction()) {
         .bytes => |bytes| {
             var filtered: [max_chunk_bytes]u8 = undefined;
             const filtered_bytes = input_control.filter(bytes, &filtered);
@@ -1612,10 +1609,10 @@ fn readReconnectInputSource(
 }
 
 fn readReconnectControlSource(
-    source: dispatcher.Source,
+    source: dispatcher.ByteSource,
     input_control: *StreamInputControl,
 ) void {
-    switch (source.byteSource().read() orelse return) {
+    switch (source.read() orelse return) {
         .bytes => |bytes| input_control.observeControlOnly(bytes),
         .eof => {},
     }
@@ -1699,9 +1696,9 @@ const test_support = if (builtin.is_test) struct {
                 .read = transport_read_fd,
                 .write = transport_write_fd,
             },
-            .transport_source = if (transport_read_fd >= 0) try d.frameSource(transport_read_fd) else dispatcher.Source.uninitialized(),
+            .transport_source = if (transport_read_fd >= 0) try d.frameSource(transport_read_fd) else dispatcher.FrameSource.uninitialized(),
             .transport_writer = if (transport_write_fd >= 0) try d.frameSink(.{ .allocator = std.testing.allocator, .fd = transport_write_fd }) else dispatcher.FrameSink.uninitialized(),
-            .local_source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.Source.uninitialized(),
+            .local_source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
             .local_sink = if (options.sink.fd >= 0) try d.byteSink(.{
                 .allocator = std.testing.allocator,
                 .fd = options.sink.fd,

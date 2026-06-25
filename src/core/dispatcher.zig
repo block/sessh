@@ -49,7 +49,7 @@ pub const TimerEvent = struct {
 const SourceStorage = union(enum) {
     byte: *dispatch_io.ByteSource,
     frame: *dispatch_io.FrameSource,
-    fd: FdSource,
+    fd: FdSourceState,
 
     fn sourceFd(self: *const SourceStorage) c.fd_t {
         return switch (self.*) {
@@ -115,21 +115,21 @@ const SourceKind = enum {
 // Readiness-only source for fds whose owner performs its own IO. This is used
 // for cases like listener sockets and worker process sockets where the event
 // itself, not buffered bytes, is the thing the task needs to handle.
-const FdSource = struct {
+const FdSourceState = struct {
     fd: c.fd_t,
     events: FdEvents,
     ready_event: ?FdEvent = null,
 
-    fn readReady(self: *FdSource, revents: i16) dispatch_io.SourceReadStatus {
+    fn readReady(self: *FdSourceState, revents: i16) dispatch_io.SourceReadStatus {
         self.ready_event = fdEventFromRevents(self.fd, revents);
         return .ready;
     }
 
-    fn hasReadyUnit(self: *const FdSource) bool {
+    fn hasReadyUnit(self: *const FdSourceState) bool {
         return self.ready_event != null;
     }
 
-    fn takeEvent(self: *FdSource) ?FdEvent {
+    fn takeEvent(self: *FdSourceState) ?FdEvent {
         const event = self.ready_event orelse return null;
         self.ready_event = null;
         return event;
@@ -169,31 +169,31 @@ pub const Source = struct {
         self.* = Source.uninitialized();
     }
 
-    pub fn byteSource(self: Source) *dispatch_io.ByteSource {
+    fn byteSource(self: Source) *dispatch_io.ByteSource {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale ByteSource");
         return switch (storage.*) {
             .byte => |source| source,
-            else => @panic("source is not ByteSource"),
+            else => unreachable,
         };
     }
 
-    pub fn frameSource(self: Source) *dispatch_io.FrameSource {
+    fn frameSource(self: Source) *dispatch_io.FrameSource {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale FrameSource");
         return switch (storage.*) {
             .frame => |source| source,
-            else => @panic("source is not FrameSource"),
+            else => unreachable,
         };
     }
 
-    pub fn setFdEvents(self: Source, events: FdEvents) void {
+    fn setFdEvents(self: Source, events: FdEvents) void {
         const storage = sourceStorage(self) orelse @panic("uninitialized or stale fd Source");
         switch (storage.*) {
             .fd => |*source| source.events = events,
-            else => @panic("source is not fd Source"),
+            else => unreachable,
         }
     }
 
-    pub fn takeFdEvent(self: Source) ?FdEvent {
+    fn takeFdEvent(self: Source) ?FdEvent {
         const storage = sourceStorage(self) orelse return null;
         return switch (storage.*) {
             .fd => |*source| source.takeEvent(),
@@ -225,6 +225,145 @@ pub const Source = struct {
         return self.fd();
     }
 };
+
+pub const ByteSource = struct {
+    source: Source = .{},
+
+    pub fn uninitialized() ByteSource {
+        return .{};
+    }
+
+    pub fn asSource(self: ByteSource) Source {
+        return self.source;
+    }
+
+    pub fn isInitialized(self: ByteSource) bool {
+        return self.source.isInitialized();
+    }
+
+    pub fn eql(self: ByteSource, other: ByteSource) bool {
+        return self.source.eql(other.source);
+    }
+
+    pub fn deinit(self: *ByteSource) void {
+        self.source.deinit();
+        self.* = ByteSource.uninitialized();
+    }
+
+    pub fn read(self: ByteSource) ?dispatch_io.ByteSource.Read {
+        return self.source.byteSource().read();
+    }
+
+    pub fn readReady(self: ByteSource) !dispatch_io.SourceReadStatus {
+        return self.source.byteSource().readReady();
+    }
+
+    pub fn hasReadyUnit(self: ByteSource) bool {
+        return self.source.hasReadyUnit();
+    }
+
+    pub fn descriptor(self: ByteSource) ?c.fd_t {
+        return self.source.descriptor();
+    }
+};
+
+pub const FrameSource = struct {
+    source: Source = .{},
+
+    pub fn uninitialized() FrameSource {
+        return .{};
+    }
+
+    pub fn asSource(self: FrameSource) Source {
+        return self.source;
+    }
+
+    pub fn isInitialized(self: FrameSource) bool {
+        return self.source.isInitialized();
+    }
+
+    pub fn eql(self: FrameSource, other: FrameSource) bool {
+        return self.source.eql(other.source);
+    }
+
+    pub fn deinit(self: *FrameSource) void {
+        self.source.deinit();
+        self.* = FrameSource.uninitialized();
+    }
+
+    pub fn popFrame(self: FrameSource) ?protocol.OwnedFrame {
+        return self.source.frameSource().popFrame();
+    }
+
+    pub fn takeReadyRead(self: FrameSource) ?dispatch_io.FrameSource.ReadyRead {
+        return self.source.frameSource().takeReadyRead();
+    }
+
+    pub fn readFrame(self: FrameSource) !dispatch_io.FrameSource.Read {
+        return self.source.frameSource().readFrame();
+    }
+
+    pub fn readReady(self: FrameSource) !dispatch_io.SourceReadStatus {
+        return self.source.frameSource().readReady();
+    }
+
+    pub fn hasReadyUnit(self: FrameSource) bool {
+        return self.source.hasReadyUnit();
+    }
+
+    pub fn descriptor(self: FrameSource) ?c.fd_t {
+        return self.source.descriptor();
+    }
+};
+
+pub const FdSource = struct {
+    source: Source = .{},
+
+    pub fn uninitialized() FdSource {
+        return .{};
+    }
+
+    pub fn asSource(self: FdSource) Source {
+        return self.source;
+    }
+
+    pub fn isInitialized(self: FdSource) bool {
+        return self.source.isInitialized();
+    }
+
+    pub fn eql(self: FdSource, other: FdSource) bool {
+        return self.source.eql(other.source);
+    }
+
+    pub fn deinit(self: *FdSource) void {
+        self.source.deinit();
+        self.* = FdSource.uninitialized();
+    }
+
+    pub fn setEvents(self: FdSource, events: FdEvents) void {
+        self.source.setFdEvents(events);
+    }
+
+    pub fn takeEvent(self: FdSource) ?FdEvent {
+        return self.source.takeFdEvent();
+    }
+
+    pub fn hasReadyUnit(self: FdSource) bool {
+        return self.source.hasReadyUnit();
+    }
+
+    pub fn descriptor(self: FdSource) ?c.fd_t {
+        return self.source.descriptor();
+    }
+};
+
+fn genericSource(source: anytype) Source {
+    return switch (@TypeOf(source)) {
+        Source => source,
+        ByteSource, FrameSource, FdSource => source.asSource(),
+        else => @compileError("expected dispatcher Source, ByteSource, FrameSource, or FdSource"),
+    };
+}
 
 fn sourceStorage(source: Source) ?*SourceStorage {
     const handle = source.handle orelse return null;
@@ -704,7 +843,8 @@ pub const DispatchTask = struct {
         return self.initialized and self.scheduled_dispatcher != null;
     }
 
-    pub fn requireSource(self: *DispatchTask, source: Source) !void {
+    pub fn requireSource(self: *DispatchTask, typed_source: anytype) !void {
+        const source = genericSource(typed_source);
         self.requireInitialized();
         if (!source.isInitialized()) @panic("uninitialized Source required by DispatchTask");
         for (self.sources.items) |existing| {
@@ -796,13 +936,13 @@ pub fn initFdTask(
     comptime Context: type,
     allocator: std.mem.Allocator,
     ctx: *Context,
-    source: Source,
+    source: FdSource,
     comptime run: fn (*Context, *Dispatcher, *DispatchTask, FdEvent) anyerror!dispatch_io.DispatchTaskStatus,
 ) !DispatchTask {
     const Wrapper = struct {
         fn callback(raw_ctx: *anyopaque, d: *Dispatcher, task: *DispatchTask) anyerror!dispatch_io.DispatchTaskStatus {
             const typed_ctx: *Context = @ptrCast(@alignCast(raw_ctx));
-            const event = task.sources.items[0].takeFdEvent() orelse return error.ExpectedFdEvent;
+            const event = (FdSource{ .source = task.sources.items[0] }).takeEvent() orelse return error.ExpectedFdEvent;
             return run(typed_ctx, d, task, event);
         }
     };
@@ -911,20 +1051,20 @@ pub const Dispatcher = struct {
         return @intCast(self.clock.read() / std.time.ns_per_ms);
     }
 
-    pub fn fdSource(self: *Dispatcher, fd: c.fd_t, events: FdEvents) !Source {
+    pub fn fdSource(self: *Dispatcher, fd: c.fd_t, events: FdEvents) !FdSource {
         // Raw fd sources only poll readiness. They do not perform IO and do not
         // imply ownership of the fd's status flags.
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
             if (storage.sourceKind() != .fd) @panic("fd already registered as non-fd Source");
-            source.setFdEvents(events);
-            return source;
+            (FdSource{ .source = source }).setEvents(events);
+            return .{ .source = source };
         }
         const handle = try self.source_slots.add(.{ .fd = .{ .fd = fd, .events = events } });
-        return .{ .handle = handle };
+        return .{ .source = .{ .handle = handle } };
     }
 
-    pub fn byteSource(self: *Dispatcher, fd: c.fd_t, capacity: usize) !Source {
+    pub fn byteSource(self: *Dispatcher, fd: c.fd_t, capacity: usize) !ByteSource {
         return self.byteSourceWithOptions(.{
             .fd = fd,
             .capacity = capacity,
@@ -937,7 +1077,7 @@ pub const Dispatcher = struct {
         read_options: core_io.ReadSomeOptions = .{},
     };
 
-    pub fn byteSourceWithOptions(self: *Dispatcher, options: ByteSourceOptions) !Source {
+    pub fn byteSourceWithOptions(self: *Dispatcher, options: ByteSourceOptions) !ByteSource {
         // Byte/frame dispatcher IO performs temporary non-blocking syscalls
         // internally; callers do not need to persistently mutate O_NONBLOCK
         // unless they own the fd mode outside the Dispatcher too.
@@ -945,7 +1085,7 @@ pub const Dispatcher = struct {
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
             if (storage.sourceKind() != .byte) @panic("fd already registered as non-byte Source");
-            return source;
+            return .{ .source = source };
         }
         const source = try self.allocator.create(dispatch_io.ByteSource);
         errdefer self.allocator.destroy(source);
@@ -958,16 +1098,16 @@ pub const Dispatcher = struct {
         errdefer source.deinit();
 
         const handle = try self.source_slots.add(.{ .byte = source });
-        return .{ .handle = handle };
+        return .{ .source = .{ .handle = handle } };
     }
 
-    pub fn frameSource(self: *Dispatcher, fd: c.fd_t) !Source {
+    pub fn frameSource(self: *Dispatcher, fd: c.fd_t) !FrameSource {
         // See byteSourceWithOptions: registering a dispatcher frame source
         // owns buffered read state, not persistent fd status flags.
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
             if (storage.sourceKind() != .frame) @panic("fd already registered as non-frame Source");
-            return source;
+            return .{ .source = source };
         }
         const source = try self.allocator.create(dispatch_io.FrameSource);
         errdefer self.allocator.destroy(source);
@@ -975,7 +1115,7 @@ pub const Dispatcher = struct {
         errdefer source.deinit();
 
         const handle = try self.source_slots.add(.{ .frame = source });
-        return .{ .handle = handle };
+        return .{ .source = .{ .handle = handle } };
     }
 
     pub fn byteSink(self: *Dispatcher, options: dispatch_io.ByteSinkOptions) !ByteSink {
@@ -1343,13 +1483,13 @@ test "dispatcher fires timer task" {
 
 test "dispatcher runs task when byte source has bytes" {
     const Context = struct {
-        source: Source,
+        source: ByteSource,
         value: []const u8 = &.{},
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = d;
             _ = task;
-            switch (self.source.byteSource().read() orelse return error.ExpectedSourceRead) {
+            switch (self.source.read() orelse return error.ExpectedSourceRead) {
                 .bytes => |bytes| self.value = bytes,
                 .eof => return error.UnexpectedEof,
             }
@@ -1379,13 +1519,13 @@ test "dispatcher runs task when byte source has bytes" {
 
 test "dispatcher dispatches fd source readability" {
     const Context = struct {
-        source: Source,
+        source: FdSource,
         fd: c.fd_t,
         read_byte: u8 = 0,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = task;
-            const event = self.source.takeFdEvent() orelse return error.ExpectedFdEvent;
+            const event = self.source.takeEvent() orelse return error.ExpectedFdEvent;
             if (!event.readable) return error.ExpectedReadable;
             var buf: [1]u8 = undefined;
             const n = c.read(self.fd, &buf, 1);
@@ -1566,7 +1706,7 @@ test "sink write error wakes owner without granting capacity" {
 
 test "dispatcher rotates ready task order" {
     const Context = struct {
-        sources: [3]Source,
+        sources: [3]FdSource,
         seen: std.ArrayList(u8) = .empty,
 
         fn run0(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
@@ -1583,7 +1723,7 @@ test "dispatcher rotates ready task order" {
 
         fn runIndex(self: *@This(), d: *Dispatcher, task: *DispatchTask, index: u8) !dispatch_io.DispatchTaskStatus {
             _ = task;
-            _ = self.sources[index].takeFdEvent() orelse return error.ExpectedFdEvent;
+            _ = self.sources[index].takeEvent() orelse return error.ExpectedFdEvent;
             try self.seen.append(std.testing.allocator, index);
             if (self.seen.items.len == 3) d.stop();
             return .pending;
@@ -1599,7 +1739,7 @@ test "dispatcher rotates ready task order" {
 
     var d = try Dispatcher.init(std.testing.allocator);
     defer d.deinit();
-    var sources = [_]Source{
+    var sources = [_]FdSource{
         try d.fdSource(pipes[0][0], .{ .readable = true }),
         try d.fdSource(pipes[1][0], .{ .readable = true }),
         try d.fdSource(pipes[2][0], .{ .readable = true }),

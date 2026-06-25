@@ -437,7 +437,7 @@ pub fn forwardTerminalRemoteFrameToMux(options: ForwardTerminalRemoteFrameToMuxO
     return true;
 }
 
-pub fn findTerminalMuxStreamIndexBySource(sessions: *const std.ArrayList(TerminalMuxStream), source: dispatcher.Source) ?usize {
+pub fn findTerminalMuxStreamIndexBySource(sessions: *const std.ArrayList(TerminalMuxStream), source: dispatcher.FrameSource) ?usize {
     for (sessions.items, 0..) |stream, index| {
         if (!stream.endpoint.source.isInitialized()) continue;
         if (stream.endpoint.source.eql(source)) return index;
