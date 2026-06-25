@@ -151,32 +151,18 @@ pub fn writeFrameWithScmRightsFd(options: ScmRightsWriteOptions) !void {
     // still has two phases. Send the ordinary frame bytes first, then the
     // single marker byte together with SCM_RIGHTS so the receiver can
     // correlate the descriptor with this explicit frame.
-    var prefix = fd_passing.SendByteProgress.init(frame[0..attached_start]);
-    try writeByteProgress(options.blocking, options.fd, &prefix);
+    try options.blocking.writeAll(options.fd, frame[0..attached_start]);
 
-    var fd_progress = fd_passing.SendBufferWithFdProgress.init(frame[attached_start..], owned_fd.take());
-    defer fd_progress.deinit();
-    try writeBufferWithFdProgress(options.blocking, options.fd, &fd_progress);
+    var marker_progress = fd_passing.SendFdByteProgress.init(0, owned_fd.take());
+    defer marker_progress.deinit();
+    try writeFdMarker(options.blocking, options.fd, &marker_progress);
 }
 
-fn writeByteProgress(blocking: core_blocking.Blocking, fd: c.fd_t, progress: *fd_passing.SendByteProgress) !void {
+fn writeFdMarker(blocking: core_blocking.Blocking, fd: c.fd_t, progress: *fd_passing.SendFdByteProgress) !void {
     while (true) {
-        switch (try fd_passing.sendByteProgress(fd, progress)) {
+        switch (try progress.send(fd)) {
             .complete => return,
-            .progress => continue,
             .blocked => try waitForegroundWritable(blocking, fd),
-            .eof => unreachable,
-        }
-    }
-}
-
-fn writeBufferWithFdProgress(blocking: core_blocking.Blocking, fd: c.fd_t, progress: *fd_passing.SendBufferWithFdProgress) !void {
-    while (true) {
-        switch (try fd_passing.sendBufferWithFdProgress(fd, progress)) {
-            .complete => return,
-            .progress => continue,
-            .blocked => try waitForegroundWritable(blocking, fd),
-            .eof => unreachable,
         }
     }
 }
@@ -224,15 +210,13 @@ fn readExactForeground(
 }
 
 fn readScmRightsMarkerForeground(options: ReadOptions) !c.fd_t {
-    var marker: [1]u8 = undefined;
-    var progress = fd_passing.RecvBufferWithFdProgress.init(&marker, null);
+    var progress = fd_passing.RecvFdByteProgress{};
     defer progress.deinit();
 
     while (true) {
         if (isCancelled(options.cancelled)) return options.cancel_error;
-        switch (try fd_passing.recvBufferWithFdProgress(options.fd, &progress)) {
+        switch (try progress.recv(options.fd)) {
             .blocked => try waitForegroundReadable(options),
-            .progress => continue,
             .complete => return progress.takeFd() orelse error.MissingFileDescriptor,
             .eof => return error.TruncatedFrame,
         }

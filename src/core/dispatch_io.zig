@@ -274,8 +274,7 @@ pub const FrameSource = struct {
     ready_frame: ?protocol.OwnedFrame = null,
     attached_filled: usize = 0,
     attached_kind: pb.Frame.Attached.Kind = .RAW,
-    scm_rights_progress: fd_passing.RecvBufferWithFdProgress = .{},
-    scm_rights_storage: [1]u8 = undefined,
+    scm_rights_progress: fd_passing.RecvFdByteProgress = .{},
     eof: bool = false,
 
     pub const Read = union(enum) {
@@ -415,7 +414,7 @@ pub const FrameSource = struct {
                         self.resetPartialStorageOnly();
                         return error.InvalidFileDescriptorCarrierFrame;
                     }
-                    self.scm_rights_progress = fd_passing.RecvBufferWithFdProgress.init(self.scm_rights_storage[0..1], null);
+                    self.scm_rights_progress = .{};
                 },
                 _ => {
                     frame.deinit(self.allocator);
@@ -447,13 +446,12 @@ pub const FrameSource = struct {
             },
             .SCM_RIGHTS => {
                 if (!self.scm_rights_progress.complete()) {
-                    switch (try fd_passing.recvBufferWithFdProgress(self.fd, &self.scm_rights_progress)) {
+                    switch (try self.scm_rights_progress.recv(self.fd)) {
                         .blocked => return .blocked,
                         .eof => {
                             self.resetPartial();
                             return error.TruncatedFrame;
                         },
-                        .progress => return .progress,
                         .complete => {},
                     }
                 }
@@ -886,8 +884,9 @@ const FrameSinkEntry = union(enum) {
 const ScmRightsFrameEntry = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
-    prefix: fd_passing.SendByteProgress,
-    marker: fd_passing.SendBufferWithFdProgress,
+    attached_start: usize,
+    prefix_written: usize = 0,
+    marker: fd_passing.SendFdByteProgress,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -916,8 +915,8 @@ const ScmRightsFrameEntry = struct {
         return .{
             .allocator = allocator,
             .bytes = bytes,
-            .prefix = fd_passing.SendByteProgress.init(bytes[0..attached_start]),
-            .marker = fd_passing.SendBufferWithFdProgress.init(bytes[attached_start..], owned_fd.take()),
+            .attached_start = attached_start,
+            .marker = fd_passing.SendFdByteProgress.init(0, owned_fd.take()),
         };
     }
 
@@ -928,21 +927,27 @@ const ScmRightsFrameEntry = struct {
     }
 
     fn pendingBytes(self: *const ScmRightsFrameEntry) usize {
-        return self.prefix.remaining().len + self.marker.remaining().len;
+        const prefix_pending = self.attached_start - self.prefix_written;
+        const marker_pending: usize = if (self.marker.complete()) 0 else 1;
+        return prefix_pending + marker_pending;
     }
 
     fn writeReady(self: *ScmRightsFrameEntry, fd: c.fd_t) !FrameEntryWriteStatus {
-        switch (try fd_passing.sendByteProgress(fd, &self.prefix)) {
-            .blocked => return .blocked,
-            .progress => return .progress,
-            .complete => {},
-            .eof => unreachable,
+        if (self.prefix_written < self.attached_start) {
+            const remaining = self.bytes[self.prefix_written..self.attached_start];
+            switch (try io.writeSomeNonBlocking(fd, remaining)) {
+                .would_block => return .blocked,
+                .wrote => |count| {
+                    if (count == 0) return error.WriteFailed;
+                    io.noteWrite(fd, remaining[0..count]);
+                    self.prefix_written += count;
+                    if (self.prefix_written < self.attached_start) return .progress;
+                },
+            }
         }
-        switch (try fd_passing.sendBufferWithFdProgress(fd, &self.marker)) {
+        switch (try self.marker.send(fd)) {
             .blocked => return .blocked,
-            .progress => return .progress,
             .complete => return .done,
-            .eof => unreachable,
         }
     }
 };

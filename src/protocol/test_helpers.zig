@@ -179,14 +179,12 @@ pub fn readFrameForTest(allocator: std.mem.Allocator, fd: c.fd_t) !frame.OwnedFr
 }
 
 fn recvScmRightsForTest(fd: c.fd_t) !c.fd_t {
-    var marker: [1]u8 = undefined;
-    var progress = fd_passing.RecvBufferWithFdProgress.init(&marker, null);
+    var progress = fd_passing.RecvFdByteProgress{};
     defer progress.deinit();
 
     while (true) {
-        switch (try fd_passing.recvBufferWithFdProgress(fd, &progress)) {
+        switch (try progress.recv(fd)) {
             .blocked => try waitReadableForTest(fd),
-            .progress => continue,
             .complete => return progress.takeFd() orelse error.MissingFileDescriptor,
             .eof => return error.TruncatedFrame,
         }

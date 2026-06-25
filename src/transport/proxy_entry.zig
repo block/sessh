@@ -230,14 +230,26 @@ pub fn runFdPassSetup(options: FdPassSetupOptions) !void {
 }
 
 fn sendRawFdMessageImmediate(sock_fd: c.fd_t, bytes: []const u8, passed_fd: c.fd_t) !void {
-    var progress = fd_passing.SendBufferWithFdProgress.init(bytes, passed_fd);
+    if (bytes.len == 0) return error.EmptyFdPayload;
+
+    var progress = fd_passing.SendFdByteProgress.init(bytes[0], passed_fd);
     defer progress.deinit();
     while (true) {
-        switch (try fd_passing.sendBufferWithFdProgress(sock_fd, &progress)) {
-            .complete => return,
-            .progress => continue,
+        switch (try progress.send(sock_fd)) {
+            .complete => break,
             .blocked => return error.WouldBlock,
-            .eof => unreachable,
+        }
+    }
+
+    var written: usize = 1;
+    while (written < bytes.len) {
+        switch (try io.writeSomeNonBlocking(sock_fd, bytes[written..])) {
+            .would_block => return error.WouldBlock,
+            .wrote => |count| {
+                if (count == 0) return error.WriteFailed;
+                io.noteWrite(sock_fd, bytes[written..][0..count]);
+                written += count;
+            },
         }
     }
 }
