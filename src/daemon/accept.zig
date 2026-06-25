@@ -16,9 +16,8 @@ pub const Context = struct {
     terminal_remote_exe: []const u8,
     proxy_remote_exe: []const u8,
     identity: daemon_identity.DaemonIdentity,
-    listen_fd: c.fd_t,
     active_local_clients: *usize,
-    listen_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    listen_source: dispatcher.AcceptSource = dispatcher.AcceptSource.uninitialized(),
     listen_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 };
 
@@ -29,13 +28,11 @@ pub fn acceptDaemonClient(
     accept_context: *Context,
     daemon_dispatcher: *dispatcher.Dispatcher,
     _: *dispatcher.DispatchTask,
-    fd_event: dispatcher.FdEvent,
 ) !dispatch_io.DispatchTaskStatus {
-    if (fd_event.error_event or fd_event.invalid) return error.DaemonListenFailed;
-    if (!fd_event.readable) return .pending;
-
-    const client_fd = c.accept(accept_context.listen_fd, null, null);
-    if (client_fd < 0) return .pending;
+    const client_fd = accept_context.listen_source.accept() catch |err| switch (err) {
+        error.AcceptSourceFailed => return error.DaemonListenFailed,
+        else => return err,
+    } orelse return .pending;
     var owned_client_fd = core_fds.OwnedFd.init(client_fd);
     defer owned_client_fd.deinit();
 

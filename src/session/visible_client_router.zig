@@ -1,5 +1,5 @@
 // Terminal-worker side of a visible-client connection. It owns queued output,
-// input translation state, and dispatcher watches for the client fd after the
+// input translation state, and dispatcher sources for the client fd after the
 // daemon has routed the client to this worker.
 const std = @import("std");
 const c = std.c;
@@ -209,27 +209,27 @@ pub const PendingWorkerClient = struct {
     }
 };
 
-pub const WorkerFdWatch = struct {
-    source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+pub const WorkerAcceptSource = struct {
+    accept_source: dispatcher.AcceptSource = dispatcher.AcceptSource.uninitialized(),
     fd: c.fd_t = -1,
     // Optional owner-provided identity for fd reuse. Without this, handoff from
     // pending client to visible client can accidentally reuse and then cancel
-    // the same Dispatcher Source when the OS recycles the fd number.
+    // the same Dispatcher accept source when the OS recycles the fd number.
     token: u64 = 0,
 
-    pub fn cancel(self: *WorkerFdWatch, daemon_dispatcher: *dispatcher.Dispatcher) void {
+    pub fn cancel(self: *WorkerAcceptSource, daemon_dispatcher: *dispatcher.Dispatcher) void {
         _ = daemon_dispatcher;
-        self.source.deinit();
+        self.accept_source.deinit();
         self.* = .{};
     }
 
-    pub fn active(self: *const WorkerFdWatch) bool {
-        return self.source.isInitialized();
+    pub fn active(self: *const WorkerAcceptSource) bool {
+        return self.accept_source.isInitialized();
     }
 
-    pub fn takeEvent(self: *WorkerFdWatch) ?dispatcher.FdEvent {
-        if (!self.source.isInitialized()) return null;
-        return self.source.takeEvent();
+    pub fn accept(self: *WorkerAcceptSource) !?c.fd_t {
+        if (!self.accept_source.isInitialized()) return null;
+        return self.accept_source.accept();
     }
 };
 

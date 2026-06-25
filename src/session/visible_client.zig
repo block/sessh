@@ -1458,24 +1458,6 @@ const VisibleTerminalLoop = struct {
         }
     }
 
-    fn handleWorkerEvent(self: *VisibleTerminalLoop, event: dispatcher_mod.FdEvent) !void {
-        if (!event.readable and (event.hangup or event.error_event or event.invalid)) {
-            self.setEnd(try self.finishVisibleClient(.transport_closed));
-            return;
-        }
-        if (!event.readable) return;
-        if (self.mode == .escape_help) {
-            if (try drainEscapeHelpTerminalWorkerFrames(self)) |end| {
-                try self.clearEscapeHelpOverlay();
-                self.setEnd(try self.finishVisibleClient(end));
-            }
-            return;
-        }
-        if (try drainVisibleClientTerminalWorkerFrames(self)) |end| {
-            self.setEnd(try self.finishVisibleClient(end));
-        }
-    }
-
     // Consume one Source-buffered terminal input unit, filter sessh escape
     // controls, and queue remaining bytes to the worker. Escape-help mode
     // consumes one keypress to dismiss the overlay instead of forwarding it to

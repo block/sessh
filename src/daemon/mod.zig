@@ -113,19 +113,13 @@ pub fn run(blocking: core_blocking.Blocking, allocator: std.mem.Allocator, exe: 
         .terminal_remote_exe = locked_namespace_executables.terminal_remote,
         .proxy_remote_exe = locked_namespace_executables.proxy_remote,
         .identity = identity,
-        .listen_fd = listen_fd,
         .active_local_clients = &active_local_clients,
     };
-    accept_context.listen_source = try daemon_dispatcher.fdSource(listen_fd, .{ .readable = true });
+    accept_context.listen_source = try daemon_dispatcher.acceptSource(listen_fd);
     defer accept_context.listen_source.deinit();
-    accept_context.listen_task = try dispatcher.initFdTask(
-        daemon_accept.Context,
-        allocator,
-        &accept_context,
-        accept_context.listen_source,
-        daemon_accept.acceptDaemonClient,
-    );
+    accept_context.listen_task = dispatcher.initTask(daemon_accept.Context, allocator, &accept_context, daemon_accept.acceptDaemonClient);
     defer accept_context.listen_task.deinit();
+    try accept_context.listen_task.requireSource(accept_context.listen_source);
     const file_config = client_config.loadFileConfig(allocator) catch client_config.FileConfig{};
     var cleanup_context = daemon_cleanup_scheduler.Context{
         .allocator = allocator,

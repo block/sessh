@@ -30,6 +30,7 @@ const pb = protocol.pb;
 
 const max_buffered_bytes = 1024 * 1024;
 const max_chunk_bytes = 16 * 1024;
+const interrupt_source_bytes = 64;
 const proxy_mux_stream_id: u64 = 1;
 const StreamState = byte_stream.StreamState;
 const StreamInputControl = stream_input_control.StreamInputControl;
@@ -145,8 +146,8 @@ const StreamActiveClient = struct {
     local_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     local_sink: dispatcher.ByteSink = dispatcher.ByteSink.uninitialized(),
     reconnect_input_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
-    replacement_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
-    interrupt_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    replacement_source: dispatcher.AcceptSource = dispatcher.AcceptSource.uninitialized(),
+    interrupt_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     control_reader: proxy_diagnostics.Reader,
     options: StreamActiveClientOptions,
     liveness: StreamLiveness,
@@ -183,7 +184,7 @@ const StreamActiveClient = struct {
                 .low_watermark = 0,
             }) else dispatcher.ByteSink.uninitialized(),
             .reconnect_input_source = if (options.reconnect_input_fd >= 0) try d.byteSource(options.reconnect_input_fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
-            .replacement_source = if (options.replacement_listen_fd >= 0) try d.fdSource(options.replacement_listen_fd, .{ .readable = true }) else dispatcher.FdSource.uninitialized(),
+            .replacement_source = if (options.replacement_listen_fd >= 0) try d.acceptSource(options.replacement_listen_fd) else dispatcher.AcceptSource.uninitialized(),
             .control_reader = proxy_diagnostics.Reader.init(state.allocator),
             .options = options,
             .liveness = StreamLiveness.init(now_ms),
@@ -431,7 +432,7 @@ const StreamActiveClient = struct {
         }
         if (self.interrupt_source.isInitialized() and self.interrupt_source.descriptor() == self.interrupt_fd) return;
         self.interrupt_source.deinit();
-        self.interrupt_source = try d.fdSource(self.interrupt_fd, .{ .readable = true });
+        self.interrupt_source = try d.byteSource(self.interrupt_fd, interrupt_source_bytes);
     }
 
     fn configureStepTask(self: *StreamActiveClient, d: *dispatcher.Dispatcher, task: *dispatcher.DispatchTask) !void {
@@ -471,14 +472,15 @@ const StreamActiveClient = struct {
         if (self.transport_writer.takeWriteError() != null) return .transport_closed;
         if (self.local_sink.isInitialized() and self.local_sink.takeWriteError() != null) return .complete;
         if (self.replacement_source.isInitialized()) {
-            if (self.replacement_source.takeEvent()) |replacement_event| {
-                if (replacement_event.readable) {
-                    if (acceptWorkerClient(self.options.replacement_listen_fd)) |fd| return .{ .replacement = fd };
+            if (try self.replacement_source.accept()) |fd| {
+                if (prepareAcceptedWorkerClient(fd)) |client_fd| {
+                    return .{ .replacement = client_fd };
                 }
             }
         }
-        if (self.interrupt_source.isInitialized()) {
-            if (self.interrupt_source.takeEvent() != null) return .interrupted;
+        if (self.interrupt_source.isInitialized() and self.interrupt_source.hasReadyUnit()) {
+            discardReadyBytes(self.interrupt_source);
+            return .interrupted;
         }
         if (self.options.control_fd >= 0 and self.options.control_input != null) {
             const control_source = try self.control_reader.source(self.options.control_fd);
@@ -599,7 +601,7 @@ const StreamActiveClientStepWait = struct {
         defer self.io_task.deinit();
         self.io_task.setSourceReadiness(.any);
         try self.client.configureStepTask(d, &self.io_task);
-        const has_io = self.io_task.sources.items.len != 0 or self.io_task.sinks.items.len != 0;
+        const has_io = self.io_task.hasSources() or self.io_task.sinks.items.len != 0;
         if (has_io) try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
@@ -641,17 +643,6 @@ const StreamActiveClientStepWait = struct {
     }
 };
 
-fn fdEventFromRevents(fd: c.fd_t, revents: i16) dispatcher.FdEvent {
-    return .{
-        .fd = fd,
-        .readable = (revents & posix.POLL.IN) != 0,
-        .writable = (revents & posix.POLL.OUT) != 0,
-        .hangup = (revents & posix.POLL.HUP) != 0,
-        .error_event = (revents & posix.POLL.ERR) != 0,
-        .invalid = (revents & posix.POLL.NVAL) != 0,
-    };
-}
-
 fn readStreamSourceFromDispatcher(
     state: *StreamState,
     stream_source: StreamSource,
@@ -666,6 +657,13 @@ fn readStreamSourceFromDispatcher(
         },
     }
     return true;
+}
+
+fn discardReadyBytes(source: dispatcher.ByteSource) void {
+    switch (source.read() orelse return) {
+        .bytes => {},
+        .eof => {},
+    }
 }
 
 fn drainStreamSourceFromDispatcher(
@@ -804,7 +802,7 @@ const DisconnectedReplacementWait = struct {
     state: *StreamState,
     replacement_listen_fd: c.fd_t,
     options: *const StreamActiveClientOptions,
-    replacement_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    replacement_source: dispatcher.AcceptSource = dispatcher.AcceptSource.uninitialized(),
     source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     replacement_fd: c.fd_t = -1,
@@ -820,7 +818,7 @@ const DisconnectedReplacementWait = struct {
             .state = state,
             .replacement_listen_fd = replacement_listen_fd,
             .options = options,
-            .replacement_source = try d.fdSource(replacement_listen_fd, .{ .readable = true }),
+            .replacement_source = try d.acceptSource(replacement_listen_fd),
             .source = if (options.source.fd >= 0) try d.byteSource(options.source.fd, max_chunk_bytes) else dispatcher.ByteSource.uninitialized(),
         };
     }
@@ -866,12 +864,10 @@ const DisconnectedReplacementWait = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (self.replacement_source.takeEvent()) |event| {
-            if (event.readable) {
-                if (acceptWorkerClient(self.replacement_listen_fd)) |fd| {
-                    self.replacement_fd = fd;
-                    return .done;
-                }
+        if (try self.replacement_source.accept()) |fd| {
+            if (prepareAcceptedWorkerClient(fd)) |client_fd| {
+                self.replacement_fd = client_fd;
+                return .done;
             }
         }
         if (self.source.isInitialized() and self.source.hasReadyUnit()) {
@@ -882,14 +878,11 @@ const DisconnectedReplacementWait = struct {
     }
 };
 
-fn acceptWorkerClient(listen_fd: c.fd_t) ?c.fd_t {
-    const fd = c.accept(listen_fd, null, null);
-    if (fd < 0) return null;
-    core_fds.setCloseOnExec(fd) catch {
-        _ = c.close(fd);
-        return null;
-    };
-    return fd;
+fn prepareAcceptedWorkerClient(fd: c.fd_t) ?c.fd_t {
+    var owned_fd = core_fds.OwnedFd.init(fd);
+    defer owned_fd.deinit();
+    core_fds.setCloseOnExec(owned_fd.get()) catch return null;
+    return owned_fd.take();
 }
 
 /// Runs in the local `sessh` process. `start_transport` creates daemon-tunnel
@@ -1462,7 +1455,7 @@ const ReconnectInputDispatcherPoll = struct {
     done: bool = false,
     input_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     reconnect_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
-    interrupt_source: dispatcher.FdSource = dispatcher.FdSource.uninitialized(),
+    interrupt_source: dispatcher.ByteSource = dispatcher.ByteSource.uninitialized(),
     io_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     timer_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
@@ -1489,7 +1482,7 @@ const ReconnectInputDispatcherPoll = struct {
         self.io_task = dispatcher.initTask(ReconnectInputDispatcherPoll, self.control.state.allocator, self, runIo);
         self.io_task.setSourceReadiness(.any);
         try self.configureIoTask(d);
-        const has_io = self.io_task.sources.items.len != 0;
+        const has_io = self.io_task.hasSources();
         if (has_io) try self.io_task.schedule(d);
 
         if (timeout_ms >= 0) {
@@ -1514,7 +1507,7 @@ const ReconnectInputDispatcherPoll = struct {
         self.io_task.clearSources();
         if (self.control.interrupt) |local_interrupt| {
             if (local_interrupt.read_fd >= 0) {
-                self.interrupt_source = try d.fdSource(local_interrupt.read_fd, .{ .readable = true });
+                self.interrupt_source = try d.byteSource(local_interrupt.read_fd, interrupt_source_bytes);
                 try self.io_task.requireSource(self.interrupt_source);
             }
         }
@@ -1543,12 +1536,11 @@ const ReconnectInputDispatcherPoll = struct {
     ) !dispatch_io.DispatchTaskStatus {
         _ = d;
         _ = task;
-        if (self.interrupt_source.isInitialized()) {
-            if (self.interrupt_source.takeEvent() != null) {
-                if (self.control.interrupt) |local_interrupt| local_interrupt.consume();
-                self.finish(.interrupt);
-                return .done;
-            }
+        if (self.interrupt_source.isInitialized() and self.interrupt_source.hasReadyUnit()) {
+            discardReadyBytes(self.interrupt_source);
+            if (self.control.interrupt) |local_interrupt| local_interrupt.consume();
+            self.finish(.interrupt);
+            return .done;
         }
         if (self.input_source.isInitialized() and self.input_source.hasReadyUnit()) {
             self.finish(readReconnectInputSource(self.control.state, self.input_source, self.control.input_control));

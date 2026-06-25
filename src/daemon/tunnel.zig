@@ -235,7 +235,7 @@ pub const RegisterMuxConnectionOptions = struct {
 
 /// Take ownership of a daemon-to-daemon tunnel fd and start routing multiplexed
 /// mux envelopes. Any frames already read by the generic client router are
-/// processed before the fd watch is installed, preserving wire order.
+/// processed before the frame source is installed, preserving wire order.
 pub fn registerMuxConnectionFromDaemon(
     allocator: std.mem.Allocator,
     daemon_dispatcher: *dispatcher.Dispatcher,

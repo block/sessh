@@ -3,6 +3,7 @@ const c = std.c;
 const posix = std.posix;
 
 const dispatch_io = @import("dispatch_io.zig");
+const core_fds = @import("fds.zig");
 const core_io = @import("io.zig");
 const NonSuspendingTimer = @import("non_suspending_timer.zig").NonSuspendingTimer;
 const protocol = @import("../protocol/mod.zig");
@@ -10,11 +11,11 @@ const slot_holder = @import("slot_holder.zig");
 
 /// A small single-threaded event dispatcher built on `poll(2)`.
 ///
-/// The public scheduling primitive is `DispatchTask`. Sources describe what a
-/// task needs to read before it can run, sinks describe output queues that must
-/// be below their watermark, and task deadlines model timers. That keeps fd
-/// readiness, timer expiry, and backpressure as pieces of one scheduling model
-/// instead of separate callback APIs that can accidentally block each other.
+/// The public scheduling primitive is `DispatchTask`. Sources describe input
+/// work that can grow buffers, sinks describe output queues that must be below
+/// their watermark, and task deadlines model timers. That keeps fd readiness,
+/// timer expiry, and backpressure as pieces of one scheduling model instead of
+/// separate callback APIs that can accidentally block each other.
 ///
 /// Production entrypoints initialize the process-global Dispatcher before role
 /// code runs. Helpers use `dispatcher.get()` rather than creating nested event
@@ -24,45 +25,31 @@ pub const LoopExit = enum {
     implicit,
 };
 
-pub const FdEvents = struct {
-    readable: bool = false,
-    writable: bool = false,
-};
-
-pub const FdEvent = struct {
-    fd: c.fd_t,
-    readable: bool = false,
-    writable: bool = false,
-    hangup: bool = false,
-    error_event: bool = false,
-    invalid: bool = false,
-};
-
 pub const TimerEvent = struct {
     deadline_ms: u64,
     fired_at_ms: u64,
 };
 
-// Concrete input object owned by the Dispatcher for one fd. Byte and frame
-// sources buffer real input; fd sources only remember readiness events such as
-// hangup/error for code that needs direct fd control.
+// Concrete source object owned by the Dispatcher for one fd. Byte and frame
+// sources read from the fd and retain decoded input until a task consumes it.
+// Accept sources retain readiness events for listener fds; accepting the
+// connection stays in task code where ownership of the returned fd is explicit.
 const SourceStorage = union(enum) {
     byte: *dispatch_io.ByteSource,
     frame: *dispatch_io.FrameSource,
-    fd: FdSourceState,
+    accept: AcceptSourceState,
 
     fn sourceFd(self: *const SourceStorage) c.fd_t {
         return switch (self.*) {
             .byte => |source| source.fd,
             .frame => |source| source.fd,
-            .fd => |source| source.fd,
+            .accept => |source| source.fd,
         };
     }
 
     fn pollEvents(self: *const SourceStorage) i16 {
         return switch (self.*) {
-            .byte, .frame => posix.POLL.IN,
-            .fd => |source| fdEventsToPollEvents(source.events),
+            .byte, .frame, .accept => posix.POLL.IN,
         };
     }
 
@@ -70,7 +57,7 @@ const SourceStorage = union(enum) {
         return switch (self.*) {
             .byte => |source| source.readReady(),
             .frame => |source| source.readReady(),
-            .fd => |*source| source.readReady(revents),
+            .accept => |*source| source.readReady(revents),
         };
     }
 
@@ -78,7 +65,7 @@ const SourceStorage = union(enum) {
         return switch (self.*) {
             .byte => |source| source.hasReadyUnit(),
             .frame => |source| source.hasReadyUnit(),
-            .fd => |*source| source.hasReadyUnit(),
+            .accept => |*source| source.hasReadyUnit(),
         };
     }
 
@@ -86,7 +73,7 @@ const SourceStorage = union(enum) {
         return switch (self.*) {
             .byte => .byte,
             .frame => .frame,
-            .fd => .fd,
+            .accept => .accept,
         };
     }
 
@@ -100,7 +87,7 @@ const SourceStorage = union(enum) {
                 source.deinit();
                 allocator.destroy(source);
             },
-            .fd => {},
+            .accept => {},
         }
         self.* = undefined;
     }
@@ -109,32 +96,63 @@ const SourceStorage = union(enum) {
 const SourceKind = enum {
     byte,
     frame,
-    fd,
+    accept,
 };
 
-// Readiness-only source for fds whose owner performs its own IO. This is used
-// for cases like listener sockets and worker process sockets where the event
-// itself, not buffered bytes, is the thing the task needs to handle.
-const FdSourceState = struct {
+// Source for listener fds. Readiness means the owner can try accept(2), not
+// that the Dispatcher should read bytes from the fd.
+const AcceptSourceState = struct {
     fd: c.fd_t,
-    events: FdEvents,
-    ready_event: ?FdEvent = null,
+    ready: ?AcceptSourceReadiness = null,
 
-    fn readReady(self: *FdSourceState, revents: i16) dispatch_io.SourceReadStatus {
-        self.ready_event = fdEventFromRevents(self.fd, revents);
-        return .ready;
+    fn readReady(self: *AcceptSourceState, revents: i16) dispatch_io.SourceReadStatus {
+        if ((revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            self.ready = .failed;
+            return .ready;
+        }
+        if ((revents & posix.POLL.IN) != 0) {
+            self.ready = .readable;
+            return .ready;
+        }
+        if ((revents & posix.POLL.HUP) != 0) {
+            self.ready = .failed;
+            return .ready;
+        }
+        return .blocked;
     }
 
-    fn hasReadyUnit(self: *const FdSourceState) bool {
-        return self.ready_event != null;
+    fn hasReadyUnit(self: *const AcceptSourceState) bool {
+        return self.ready != null;
     }
 
-    fn takeEvent(self: *FdSourceState) ?FdEvent {
-        const event = self.ready_event orelse return null;
-        self.ready_event = null;
-        return event;
+    fn accept(self: *AcceptSourceState) !?c.fd_t {
+        const readiness = self.ready orelse return null;
+        self.ready = null;
+        return switch (readiness) {
+            .readable => acceptNonBlocking(self.fd),
+            .failed => error.AcceptSourceFailed,
+        };
     }
 };
+
+const AcceptSourceReadiness = enum {
+    readable,
+    failed,
+};
+
+fn acceptNonBlocking(fd: c.fd_t) !?c.fd_t {
+    var flags_guard = core_fds.StatusFlagsGuard.setNonBlocking(fd) catch return error.AcceptSourceFailed;
+    defer flags_guard.restore();
+    while (true) {
+        const accepted_fd = c.accept(fd, null, null);
+        if (accepted_fd >= 0) return accepted_fd;
+        switch (posix.errno(accepted_fd)) {
+            .AGAIN => return null,
+            .INTR => continue,
+            else => return error.AcceptSourceFailed,
+        }
+    }
+}
 
 const SourceSlots = slot_holder.SlotHolder(SourceStorage);
 
@@ -185,22 +203,6 @@ pub const Source = struct {
         };
     }
 
-    fn setFdEvents(self: Source, events: FdEvents) void {
-        const storage = sourceStorage(self) orelse @panic("uninitialized or stale fd Source");
-        switch (storage.*) {
-            .fd => |*source| source.events = events,
-            else => unreachable,
-        }
-    }
-
-    fn takeFdEvent(self: Source) ?FdEvent {
-        const storage = sourceStorage(self) orelse return null;
-        return switch (storage.*) {
-            .fd => |*source| source.takeEvent(),
-            else => null,
-        };
-    }
-
     fn fd(self: Source) ?c.fd_t {
         const storage = sourceStorage(self) orelse return null;
         return storage.sourceFd();
@@ -223,6 +225,14 @@ pub const Source = struct {
 
     pub fn descriptor(self: Source) ?c.fd_t {
         return self.fd();
+    }
+
+    fn accept(self: Source) !?c.fd_t {
+        const storage = sourceStorage(self) orelse return null;
+        return switch (storage.*) {
+            .accept => |*source| source.accept(),
+            else => unreachable,
+        };
     }
 };
 
@@ -316,43 +326,43 @@ pub const FrameSource = struct {
     }
 };
 
-pub const FdSource = struct {
+/// Source-side readiness for listener fds. Prefer ByteSource/FrameSource when
+/// the Dispatcher should read from the fd, and ByteSink/FrameSink for queued
+/// writes. AcceptSource is for listening sockets where readiness is consumed by
+/// `accept()`, which can create more buffered work.
+pub const AcceptSource = struct {
     source: Source = .{},
 
-    pub fn uninitialized() FdSource {
+    pub fn uninitialized() AcceptSource {
         return .{};
     }
 
-    pub fn asSource(self: FdSource) Source {
+    pub fn asSource(self: AcceptSource) Source {
         return self.source;
     }
 
-    pub fn isInitialized(self: FdSource) bool {
+    pub fn isInitialized(self: AcceptSource) bool {
         return self.source.isInitialized();
     }
 
-    pub fn eql(self: FdSource, other: FdSource) bool {
+    pub fn eql(self: AcceptSource, other: AcceptSource) bool {
         return self.source.eql(other.source);
     }
 
-    pub fn deinit(self: *FdSource) void {
+    pub fn deinit(self: *AcceptSource) void {
         self.source.deinit();
-        self.* = FdSource.uninitialized();
+        self.* = AcceptSource.uninitialized();
     }
 
-    pub fn setEvents(self: FdSource, events: FdEvents) void {
-        self.source.setFdEvents(events);
+    pub fn accept(self: AcceptSource) !?c.fd_t {
+        return self.source.accept();
     }
 
-    pub fn takeEvent(self: FdSource) ?FdEvent {
-        return self.source.takeFdEvent();
-    }
-
-    pub fn hasReadyUnit(self: FdSource) bool {
+    pub fn hasReadyUnit(self: AcceptSource) bool {
         return self.source.hasReadyUnit();
     }
 
-    pub fn descriptor(self: FdSource) ?c.fd_t {
+    pub fn descriptor(self: AcceptSource) ?c.fd_t {
         return self.source.descriptor();
     }
 };
@@ -360,8 +370,8 @@ pub const FdSource = struct {
 fn genericSource(source: anytype) Source {
     return switch (@TypeOf(source)) {
         Source => source,
-        ByteSource, FrameSource, FdSource => source.asSource(),
-        else => @compileError("expected dispatcher Source, ByteSource, FrameSource, or FdSource"),
+        ByteSource, FrameSource, AcceptSource => source.asSource(),
+        else => @compileError("expected dispatcher Source, ByteSource, FrameSource, or AcceptSource"),
     };
 }
 
@@ -774,10 +784,11 @@ const SinkDependency = struct {
 /// Unit of work scheduled by the Dispatcher.
 ///
 /// A task can require Sources, require Sinks for capacity/drain dependencies,
-/// and/or set a timer. Capacity dependencies hold back Source polling while the
-/// sink is over its low-watermark. Drain dependencies wake a task when queued
-/// output finishes. Terminal sink write errors implicitly wake any task that
-/// depends on that sink for either reason.
+/// and/or set a timer. AcceptSource is a Source dependency even though it does not
+/// read bytes: handling it can accept/create work and grow buffers. Capacity
+/// dependencies hold back source polling while the sink is over its low-watermark. Drain
+/// dependencies wake a task when queued output finishes. Terminal sink write
+/// errors implicitly wake any task that depends on that sink for either reason.
 ///
 /// The owner stores the DispatchTask field and controls its lifetime; deiniting
 /// the task cancels any pending schedule entry.
@@ -880,6 +891,11 @@ pub const DispatchTask = struct {
         self.sources.clearRetainingCapacity();
     }
 
+    pub fn hasSources(self: *const DispatchTask) bool {
+        self.requireInitialized();
+        return self.sources.items.len != 0;
+    }
+
     pub fn setSourceReadiness(self: *DispatchTask, readiness: SourceReadiness) void {
         self.requireInitialized();
         self.source_readiness = readiness;
@@ -931,27 +947,6 @@ pub fn initTask(
     return DispatchTask.init(allocator, ctx, Wrapper.callback);
 }
 
-/// Builds a typed task whose first required Source supplies an `FdEvent`.
-pub fn initFdTask(
-    comptime Context: type,
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    source: FdSource,
-    comptime run: fn (*Context, *Dispatcher, *DispatchTask, FdEvent) anyerror!dispatch_io.DispatchTaskStatus,
-) !DispatchTask {
-    const Wrapper = struct {
-        fn callback(raw_ctx: *anyopaque, d: *Dispatcher, task: *DispatchTask) anyerror!dispatch_io.DispatchTaskStatus {
-            const typed_ctx: *Context = @ptrCast(@alignCast(raw_ctx));
-            const event = (FdSource{ .source = task.sources.items[0] }).takeEvent() orelse return error.ExpectedFdEvent;
-            return run(typed_ctx, d, task, event);
-        }
-    };
-    var task = DispatchTask.init(allocator, ctx, Wrapper.callback);
-    errdefer task.deinit();
-    try task.requireSource(source);
-    return task;
-}
-
 /// Builds a typed task that runs after `DispatchTask.setTimerAt/After`.
 pub fn initTimerTask(
     comptime Context: type,
@@ -1001,8 +996,8 @@ pub fn deinitGlobal() void {
 
 /// Process-global, single-threaded scheduler.
 ///
-/// `loop()` builds a poll set from Sources and Sinks required by ready tasks,
-/// waits for fd readiness or the next timer, then runs tasks round-robin. The
+/// `loop()` builds a poll set from Sources and Sinks required by
+/// ready tasks, waits for fd readiness or the next timer, then runs tasks round-robin. The
 /// round-robin index matters for fairness: a busy fd should not repeatedly run
 /// before other ready tasks get a chance to make progress.
 pub const Dispatcher = struct {
@@ -1051,16 +1046,13 @@ pub const Dispatcher = struct {
         return @intCast(self.clock.read() / std.time.ns_per_ms);
     }
 
-    pub fn fdSource(self: *Dispatcher, fd: c.fd_t, events: FdEvents) !FdSource {
-        // Raw fd sources only poll readiness. They do not perform IO and do not
-        // imply ownership of the fd's status flags.
+    pub fn acceptSource(self: *Dispatcher, fd: c.fd_t) !AcceptSource {
         if (self.sourceHandleForFd(fd)) |source| {
             const storage = sourceStorage(source).?;
-            if (storage.sourceKind() != .fd) @panic("fd already registered as non-fd Source");
-            (FdSource{ .source = source }).setEvents(events);
+            if (storage.sourceKind() != .accept) @panic("fd already registered as non-accept Source");
             return .{ .source = source };
         }
-        const handle = try self.source_slots.add(.{ .fd = .{ .fd = fd, .events = events } });
+        const handle = try self.source_slots.add(.{ .accept = .{ .fd = fd } });
         return .{ .source = .{ .handle = handle } };
     }
 
@@ -1409,7 +1401,7 @@ fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
             for (task.sources.items) |source| {
                 if (!source.hasReadyUnit()) return false;
             }
-            if (task.sources.items.len == 0) {
+            if (!task.hasSources()) {
                 if (taskHasDrainDependency(task)) return taskHasReadySinkDrain(task);
                 return task.sinks.items.len == 0;
             }
@@ -1420,28 +1412,10 @@ fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
                 if (source.hasReadyUnit()) return true;
             }
             if (taskHasReadySinkDrain(task)) return true;
-            if (task.sources.items.len == 0 and task.sinks.items.len == 0) return true;
+            if (!task.hasSources() and task.sinks.items.len == 0) return true;
             return false;
         },
     }
-}
-
-fn fdEventsToPollEvents(events: FdEvents) i16 {
-    var result: i16 = 0;
-    if (events.readable) result |= posix.POLL.IN;
-    if (events.writable) result |= posix.POLL.OUT;
-    return result;
-}
-
-fn fdEventFromRevents(fd: c.fd_t, revents: i16) FdEvent {
-    return .{
-        .fd = fd,
-        .readable = (revents & posix.POLL.IN) != 0,
-        .writable = (revents & posix.POLL.OUT) != 0,
-        .hangup = (revents & posix.POLL.HUP) != 0,
-        .error_event = (revents & posix.POLL.ERR) != 0,
-        .invalid = (revents & posix.POLL.NVAL) != 0,
-    };
 }
 
 fn pollTimeoutMs(now_ms: u64, nearest_deadline: ?u64) i32 {
@@ -1517,42 +1491,50 @@ test "dispatcher runs task when byte source has bytes" {
     try std.testing.expectEqualStrings("x", context.value);
 }
 
-test "dispatcher dispatches fd source readability" {
+test "dispatcher dispatches accept source listener readability" {
     const Context = struct {
-        source: FdSource,
-        fd: c.fd_t,
-        read_byte: u8 = 0,
+        source: AcceptSource,
+        accepted_fd: c.fd_t = -1,
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = task;
-            const event = self.source.takeEvent() orelse return error.ExpectedFdEvent;
-            if (!event.readable) return error.ExpectedReadable;
-            var buf: [1]u8 = undefined;
-            const n = c.read(self.fd, &buf, 1);
-            if (n != 1) return error.ReadFailed;
-            self.read_byte = buf[0];
+            self.accepted_fd = (try self.source.accept()) orelse return error.ExpectedAcceptedFd;
             d.stop();
             return .done;
         }
     };
 
-    const fds = try posix.pipe();
-    defer posix.close(fds[0]);
-    defer posix.close(fds[1]);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const socket_path = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "source.sock" });
+    defer std.testing.allocator.free(socket_path);
+    defer std.fs.deleteFileAbsolute(socket_path) catch {};
+
+    const listen_fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer posix.close(listen_fd);
+    var addr = try std.net.Address.initUnix(socket_path);
+    try posix.bind(listen_fd, &addr.any, addr.getOsSockLen());
+    try posix.listen(listen_fd, 1);
 
     var d = try Dispatcher.init(std.testing.allocator);
     defer d.deinit();
-    var source = try d.fdSource(fds[0], .{ .readable = true });
+    var source = try d.acceptSource(listen_fd);
     defer source.deinit();
-    var context = Context{ .source = source, .fd = fds[0] };
+    var context = Context{ .source = source };
+    defer if (context.accepted_fd >= 0) posix.close(context.accepted_fd);
     var task = initTask(Context, std.testing.allocator, &context, Context.run);
     defer task.deinit();
     try task.requireSource(source);
     try task.schedule(&d);
 
-    try std.testing.expectEqual(@as(usize, 1), try posix.write(fds[1], "x"));
+    const client_fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer posix.close(client_fd);
+    try posix.connect(client_fd, &addr.any, addr.getOsSockLen());
+
     _ = try d.loopForBlocking();
-    try std.testing.expectEqual(@as(u8, 'x'), context.read_byte);
+    try std.testing.expect(context.accepted_fd >= 0);
 }
 
 test "dispatcher wakes any-ready task after sink drains" {
@@ -1706,7 +1688,8 @@ test "sink write error wakes owner without granting capacity" {
 
 test "dispatcher rotates ready task order" {
     const Context = struct {
-        sources: [3]FdSource,
+        sources: [3]AcceptSource,
+        accepted_fds: [3]c.fd_t,
         seen: std.ArrayList(u8) = .empty,
 
         fn run0(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
@@ -1723,31 +1706,51 @@ test "dispatcher rotates ready task order" {
 
         fn runIndex(self: *@This(), d: *Dispatcher, task: *DispatchTask, index: u8) !dispatch_io.DispatchTaskStatus {
             _ = task;
-            _ = self.sources[index].takeEvent() orelse return error.ExpectedFdEvent;
+            self.accepted_fds[index] = (try self.sources[index].accept()) orelse return error.ExpectedAcceptedFd;
             try self.seen.append(std.testing.allocator, index);
             if (self.seen.items.len == 3) d.stop();
             return .pending;
         }
     };
 
-    var pipes: [3][2]c.fd_t = undefined;
-    for (&pipes) |*fds| fds.* = try posix.pipe();
-    defer for (pipes) |fds| {
-        posix.close(fds[0]);
-        posix.close(fds[1]);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+
+    var listen_fds = [_]c.fd_t{-1} ** 3;
+    defer for (listen_fds) |fd| {
+        if (fd >= 0) posix.close(fd);
+    };
+    var client_fds = [_]c.fd_t{-1} ** 3;
+    defer for (client_fds) |fd| {
+        if (fd >= 0) posix.close(fd);
     };
 
     var d = try Dispatcher.init(std.testing.allocator);
     defer d.deinit();
-    var sources = [_]FdSource{
-        try d.fdSource(pipes[0][0], .{ .readable = true }),
-        try d.fdSource(pipes[1][0], .{ .readable = true }),
-        try d.fdSource(pipes[2][0], .{ .readable = true }),
-    };
+
+    var sources: [3]AcceptSource = undefined;
+    for (&sources, 0..) |*source, index| {
+        const socket_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/source-{}.sock", .{ tmp_path, index });
+        defer std.testing.allocator.free(socket_path);
+
+        listen_fds[index] = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+        var addr = try std.net.Address.initUnix(socket_path);
+        try posix.bind(listen_fds[index], &addr.any, addr.getOsSockLen());
+        try posix.listen(listen_fds[index], 1);
+        source.* = try d.acceptSource(listen_fds[index]);
+    }
     defer for (&sources) |*source| source.deinit();
 
-    var context = Context{ .sources = sources };
+    var context = Context{
+        .sources = sources,
+        .accepted_fds = [_]c.fd_t{-1} ** 3,
+    };
     defer context.seen.deinit(std.testing.allocator);
+    defer for (context.accepted_fds) |fd| {
+        if (fd >= 0) posix.close(fd);
+    };
 
     var tasks = [_]DispatchTask{
         initTask(Context, std.testing.allocator, &context, Context.run0),
@@ -1760,7 +1763,13 @@ test "dispatcher rotates ready task order" {
         try task.schedule(&d);
     }
 
-    for (pipes) |fds| try std.testing.expectEqual(@as(usize, 1), try posix.write(fds[1], "x"));
+    for (&client_fds, 0..) |*client_fd, index| {
+        const socket_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/source-{}.sock", .{ tmp_path, index });
+        defer std.testing.allocator.free(socket_path);
+        var addr = try std.net.Address.initUnix(socket_path);
+        client_fd.* = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+        try posix.connect(client_fd.*, &addr.any, addr.getOsSockLen());
+    }
     _ = try d.loopForBlocking();
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2 }, context.seen.items);
 }

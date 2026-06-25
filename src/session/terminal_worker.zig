@@ -40,7 +40,7 @@ const pb = protocol.pb;
 const Session = terminal_worker_state.Session;
 const VisibleClient = visible_client_router.VisibleClient;
 const PendingWorkerClient = visible_client_router.PendingWorkerClient;
-const WorkerFdWatch = visible_client_router.WorkerFdWatch;
+const WorkerAcceptSource = visible_client_router.WorkerAcceptSource;
 const WindowSize = terminal.WindowSize;
 
 // In-memory terminal session worker. It owns the remote PTY process, the
@@ -129,17 +129,15 @@ pub const TerminalWorkerHandle = struct {
 };
 
 // Dispatcher-owned terminal worker for process-mode/shared-daemon placement.
-// Its fd task watches the PTY, visible client, pending handoff client, and
+// Its fd task covers the PTY, visible client, pending handoff client, and
 // optional listener socket; its timer task handles delayed maintenance such as
 // synchronized-output flush and PTY EOF grace.
 const DispatcherTerminalWorker = struct {
     allocator: std.mem.Allocator,
     control: ?*TerminalWorkerHandle = null,
     terminal_worker: TerminalWorker,
-    listen_watch: WorkerFdWatch = .{},
+    listen_source: WorkerAcceptSource = .{},
     session_watch: PtyOutputWatch = .{},
-    visible_watch: WorkerFdWatch = .{},
-    pending_watch: WorkerFdWatch = .{},
     fd_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
     timer_task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
@@ -147,10 +145,8 @@ const DispatcherTerminalWorker = struct {
         if (daemon_dispatcher) |d| {
             self.fd_task.deinit();
             self.timer_task.deinit();
-            self.listen_watch.cancel(d);
+            self.listen_source.cancel(d);
             self.session_watch.cancel(d);
-            self.visible_watch.cancel(d);
-            self.pending_watch.cancel(d);
         }
         closeTerminalWorker(&self.terminal_worker);
         self.* = undefined;
@@ -210,41 +206,32 @@ const DispatcherTerminalWorker = struct {
             self.session_watch.cancel(daemon_dispatcher);
         }
 
-        self.pending_watch.cancel(daemon_dispatcher);
-
-        const visible_client = &self.terminal_worker.visible_client;
-        if (!visible_client.active) self.visible_watch.cancel(daemon_dispatcher);
-
         try self.refreshFdTask(daemon_dispatcher);
         try self.updateTimer(daemon_dispatcher, clock);
     }
 
-    const EnsureWatchOptions = struct {
+    const EnsureAcceptSourceOptions = struct {
         daemon_dispatcher: *dispatcher.Dispatcher,
-        watch: *WorkerFdWatch,
+        source: *WorkerAcceptSource,
         fd: c.fd_t,
-        events: dispatcher.FdEvents,
         token: u64 = 0,
     };
 
-    fn ensureWatch(self: *DispatcherTerminalWorker, options: EnsureWatchOptions) !void {
+    fn ensureAcceptSource(self: *DispatcherTerminalWorker, options: EnsureAcceptSourceOptions) !void {
         _ = self;
-        // Worker fds can change when clients reconnect. Reuse an existing watch
+        // Worker fds can change when clients reconnect. Reuse an existing source
         // only while it still points at the same fd; otherwise cancel and
         // register a fresh dispatcher slot.
         const daemon_dispatcher = options.daemon_dispatcher;
-        const watch = options.watch;
+        const source = options.source;
         const fd = options.fd;
-        const events = options.events;
-        if (watch.active() and (watch.fd != fd or watch.token != options.token)) {
-            watch.cancel(daemon_dispatcher);
+        if (source.active() and (source.fd != fd or source.token != options.token)) {
+            source.cancel(daemon_dispatcher);
         }
-        if (watch.active()) {
-            watch.source.setEvents(events);
-        } else {
-            watch.source = try daemon_dispatcher.fdSource(fd, events);
-            watch.fd = fd;
-            watch.token = options.token;
+        if (!source.active()) {
+            source.accept_source = try daemon_dispatcher.acceptSource(fd);
+            source.fd = fd;
+            source.token = options.token;
         }
     }
 
@@ -290,7 +277,7 @@ const DispatcherTerminalWorker = struct {
             try self.fd_task.requireSinkCapacity(session.pty_sink);
             try self.fd_task.requireSinkDrain(session.pty_sink);
         }
-        if (self.listen_watch.active()) try self.fd_task.requireSource(self.listen_watch.source);
+        if (self.listen_source.active()) try self.fd_task.requireSource(self.listen_source.accept_source);
         const visible_client = &self.terminal_worker.visible_client;
         if (visible_client.active) {
             if (!visible_client.close_after_flush) try self.fd_task.requireSource(visible_client.source);
@@ -309,7 +296,7 @@ const DispatcherTerminalWorker = struct {
                 try self.fd_task.requireSinkCapacity(pending_client.sink);
             }
         }
-        if (self.fd_task.sources.items.len == 0 and self.fd_task.sinks.items.len == 0) {
+        if (!self.fd_task.hasSources() and self.fd_task.sinks.items.len == 0) {
             self.fd_task.cancel();
         } else {
             try self.fd_task.schedule(daemon_dispatcher);
@@ -340,7 +327,7 @@ const DispatcherTerminalWorker = struct {
 
     fn runMaintenance(self: *DispatcherTerminalWorker) void {
         runTerminalWorkerMaintenance(&self.terminal_worker);
-        const waiting_for_initial_process_client = self.listen_watch.active() and !self.terminal_worker.started_session;
+        const waiting_for_initial_process_client = self.listen_source.active() and !self.terminal_worker.started_session;
         if (!waiting_for_initial_process_client and
             !self.terminal_worker.started_session and
             !self.terminal_worker.pending_client.active and
@@ -351,12 +338,11 @@ const DispatcherTerminalWorker = struct {
         }
     }
 
-    fn watchListenFd(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher, listen_fd: c.fd_t) !void {
-        try self.ensureWatch(.{
+    fn sourceListenFd(self: *DispatcherTerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher, listen_fd: c.fd_t) !void {
+        try self.ensureAcceptSource(.{
             .daemon_dispatcher = daemon_dispatcher,
-            .watch = &self.listen_watch,
+            .source = &self.listen_source,
             .fd = listen_fd,
-            .events = .{ .readable = true },
         });
     }
 };
@@ -420,7 +406,7 @@ pub fn runTerminalWorkerLoop(blocking: core_blocking.Blocking, session_guid: []c
     const worker_dispatcher = dispatcher.get();
     defer worker.deinit(worker_dispatcher);
 
-    try worker.watchListenFd(worker_dispatcher, listen_fd);
+    try worker.sourceListenFd(worker_dispatcher, listen_fd);
     try worker.updateWatches(worker_dispatcher);
     try blocking.runLoop();
 }
@@ -664,8 +650,8 @@ fn handleDispatcherTerminalWorkerFd(
     }
     handleVisibleClientReady(&worker.terminal_worker);
     handlePendingWorkerClientReady(&worker.terminal_worker);
-    if (worker.listen_watch.takeEvent()) |event| {
-        if (event.readable) handleWorkerHandoffEvent(&worker.terminal_worker, daemon_dispatcher, event.fd);
+    if (try worker.listen_source.accept()) |client_fd| {
+        handleWorkerHandoffClient(&worker.terminal_worker, daemon_dispatcher, client_fd);
     }
 
     try finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
@@ -764,25 +750,16 @@ fn handleVisibleClientReady(terminal_worker: *TerminalWorker) void {
     }
 }
 
-fn handleWorkerHandoffEvent(terminal_worker: *TerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher, listen_fd: c.fd_t) void {
-    const client_fd = c.accept(listen_fd, null, null);
-    if (client_fd < 0) return;
-    socket_transport.setCloseOnExec(client_fd) catch {
-        _ = c.close(client_fd);
-        return;
-    };
-    core_fds.setNonBlocking(client_fd) catch {
-        _ = c.close(client_fd);
-        return;
-    };
+fn handleWorkerHandoffClient(terminal_worker: *TerminalWorker, daemon_dispatcher: *dispatcher.Dispatcher, client_fd: c.fd_t) void {
+    var owned_client_fd = core_fds.OwnedFd.init(client_fd);
+    defer owned_client_fd.deinit();
+    socket_transport.setCloseOnExec(owned_client_fd.get()) catch return;
+    core_fds.setNonBlocking(owned_client_fd.get()) catch return;
     if (terminal_worker.pending_client.active) {
-        _ = c.close(client_fd);
         return;
     }
-    terminal_worker.pending_client.start(daemon_dispatcher, client_fd) catch {
-        _ = c.close(client_fd);
-        return;
-    };
+    terminal_worker.pending_client.start(daemon_dispatcher, owned_client_fd.get()) catch return;
+    _ = owned_client_fd.take();
     drainPendingWorkerClient(terminal_worker);
 }
 
