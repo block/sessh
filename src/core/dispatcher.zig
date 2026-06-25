@@ -30,75 +30,6 @@ pub const TimerEvent = struct {
     fired_at_ms: u64,
 };
 
-// Concrete source object owned by the Dispatcher for one fd. Byte and frame
-// sources read from the fd and retain decoded input until a task consumes it.
-// Accept sources retain readiness events for listener fds; accepting the
-// connection stays in task code where ownership of the returned fd is explicit.
-const SourceStorage = union(enum) {
-    byte: *dispatch_io.ByteSourceState,
-    frame: *dispatch_io.FrameSourceState,
-    accept: AcceptSourceState,
-
-    fn sourceFd(self: *const SourceStorage) c.fd_t {
-        return switch (self.*) {
-            .byte => |source| source.fd,
-            .frame => |source| source.fd,
-            .accept => |source| source.fd,
-        };
-    }
-
-    fn pollEvents(self: *const SourceStorage) i16 {
-        return switch (self.*) {
-            .byte, .frame, .accept => posix.POLL.IN,
-        };
-    }
-
-    fn readReady(self: *SourceStorage, revents: i16) !dispatch_io.SourceReadStatus {
-        return switch (self.*) {
-            .byte => |source| source.readReady(),
-            .frame => |source| source.readReady(),
-            .accept => |*source| source.readReady(revents),
-        };
-    }
-
-    fn hasReadyUnit(self: *const SourceStorage) bool {
-        return switch (self.*) {
-            .byte => |source| source.hasReadyUnit(),
-            .frame => |source| source.hasReadyUnit(),
-            .accept => |*source| source.hasReadyUnit(),
-        };
-    }
-
-    fn sourceKind(self: *const SourceStorage) SourceKind {
-        return switch (self.*) {
-            .byte => .byte,
-            .frame => .frame,
-            .accept => .accept,
-        };
-    }
-
-    fn deinit(self: *SourceStorage, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .byte => |source| {
-                source.deinit();
-                allocator.destroy(source);
-            },
-            .frame => |source| {
-                source.deinit();
-                allocator.destroy(source);
-            },
-            .accept => {},
-        }
-        self.* = undefined;
-    }
-};
-
-const SourceKind = enum {
-    byte,
-    frame,
-    accept,
-};
-
 // Source for listener fds. Readiness means the owner can try accept(2), not
 // that the Dispatcher should read bytes from the fd.
 const AcceptSourceState = struct {
@@ -154,155 +85,262 @@ fn acceptNonBlocking(fd: c.fd_t) !?c.fd_t {
     }
 }
 
-const SourceSlots = slot_holder.SlotHolder(SourceStorage);
+const SourceKind = enum {
+    byte,
+    frame,
+    accept,
+};
 
-/// Stable handle to one Dispatcher-owned input object.
-///
-/// Callers do not construct Sources directly. They ask the Dispatcher for the
-/// source for a fd, and the Dispatcher enforces "at most one source per fd".
-/// Internally this is a generation-checked slot handle, so stale copies become
-/// inert after `deinit()` instead of accidentally pointing at a reused fd slot.
-pub const Source = struct {
-    handle: ?SourceSlots.Handle = null,
+// Concrete source object owned by the Dispatcher for one fd. Byte and frame
+// sources read from the fd and retain decoded input until a task consumes it.
+// Accept sources retain readiness events for listener fds; accepting the
+// connection stays in task code where ownership of the returned fd is explicit.
+const SourceStorage = union(SourceKind) {
+    byte: dispatch_io.ByteSourceState,
+    frame: dispatch_io.FrameSourceState,
+    accept: AcceptSourceState,
 
-    pub fn uninitialized() Source {
-        return .{};
-    }
-
-    pub fn isInitialized(self: Source) bool {
-        const handle = self.handle orelse return false;
-        return handle.get() != null;
-    }
-
-    pub fn eql(self: Source, other: Source) bool {
-        const lhs = self.handle orelse return false;
-        const rhs = other.handle orelse return false;
-        return lhs.eql(rhs);
-    }
-
-    pub fn deinit(self: *Source) void {
-        const handle = self.handle orelse return;
-        if (handle.get()) |storage| storage.deinit(handle.holder.allocator);
-        handle.release();
-        self.* = Source.uninitialized();
-    }
-
-    fn byteSource(self: Source) *dispatch_io.ByteSourceState {
-        const storage = sourceStorage(self) orelse @panic("uninitialized or stale ByteSource");
-        return switch (storage.*) {
-            .byte => |source| source,
-            else => unreachable,
+    fn sourceFd(self: *const SourceStorage) c.fd_t {
+        return switch (self.*) {
+            .byte => |*source| source.fd,
+            .frame => |*source| source.fd,
+            .accept => |*source| source.fd,
         };
     }
 
-    fn frameSource(self: Source) *dispatch_io.FrameSourceState {
-        const storage = sourceStorage(self) orelse @panic("uninitialized or stale FrameSource");
-        return switch (storage.*) {
+    fn deinit(self: *SourceStorage) void {
+        switch (self.*) {
+            .byte => |*source| source.deinit(),
+            .frame => |*source| source.deinit(),
+            .accept => {},
+        }
+        self.* = undefined;
+    }
+};
+
+const SourceSlots = slot_holder.SlotHolder(SourceStorage);
+
+/// Scheduler-facing handle to one Dispatcher-owned input object.
+///
+/// Callers do not construct Sources directly. They ask the Dispatcher for the
+/// source for a fd, and the Dispatcher enforces "at most one source per fd".
+/// The concrete typed handles below carry generation-checked typed slot handles;
+/// this union exists only so scheduling code can store heterogeneous sources.
+pub const Source = union(enum) {
+    none,
+    byte: ByteSource,
+    frame: FrameSource,
+    accept: AcceptSource,
+
+    pub fn uninitialized() Source {
+        return .none;
+    }
+
+    pub fn isInitialized(self: Source) bool {
+        return switch (self) {
+            .none => false,
+            .byte => |source| source.isInitialized(),
+            .frame => |source| source.isInitialized(),
+            .accept => |source| source.isInitialized(),
+        };
+    }
+
+    pub fn eql(self: Source, other: Source) bool {
+        return switch (self) {
+            .none => false,
+            .byte => |source| switch (other) {
+                .byte => |other_source| source.eql(other_source),
+                else => false,
+            },
+            .frame => |source| switch (other) {
+                .frame => |other_source| source.eql(other_source),
+                else => false,
+            },
+            .accept => |source| switch (other) {
+                .accept => |other_source| source.eql(other_source),
+                else => false,
+            },
+        };
+    }
+
+    pub fn deinit(self: *Source) void {
+        switch (self.*) {
+            .none => {},
+            .byte => |*source| source.deinit(),
+            .frame => |*source| source.deinit(),
+            .accept => |*source| source.deinit(),
+        }
+        self.* = .none;
+    }
+
+    pub fn asByteSource(self: Source) ?ByteSource {
+        return switch (self) {
+            .byte => |source| source,
+            else => null,
+        };
+    }
+
+    pub fn asFrameSource(self: Source) ?FrameSource {
+        return switch (self) {
             .frame => |source| source,
-            else => unreachable,
+            else => null,
         };
     }
 
     fn fd(self: Source) ?c.fd_t {
-        const storage = sourceStorage(self) orelse return null;
-        return storage.sourceFd();
+        return switch (self) {
+            .none => null,
+            .byte => |source| source.descriptor(),
+            .frame => |source| source.descriptor(),
+            .accept => |source| source.descriptor(),
+        };
     }
 
     fn pollEvents(self: Source) ?i16 {
-        const storage = sourceStorage(self) orelse return null;
-        return storage.pollEvents();
+        return switch (self) {
+            .none => null,
+            .byte, .frame, .accept => posix.POLL.IN,
+        };
     }
 
     fn readReady(self: Source, revents: i16) !dispatch_io.SourceReadStatus {
-        const storage = sourceStorage(self) orelse return .blocked;
-        return storage.readReady(revents);
+        return switch (self) {
+            .none => .blocked,
+            .byte => |source| source.readReady(),
+            .frame => |source| source.readReady(),
+            .accept => |source| source.readReady(revents),
+        };
     }
 
     pub fn hasReadyUnit(self: Source) bool {
-        const storage = sourceStorage(self) orelse return false;
-        return storage.hasReadyUnit();
+        return switch (self) {
+            .none => false,
+            .byte => |source| source.hasReadyUnit(),
+            .frame => |source| source.hasReadyUnit(),
+            .accept => |source| source.hasReadyUnit(),
+        };
     }
 
     pub fn descriptor(self: Source) ?c.fd_t {
         return self.fd();
     }
-
-    fn accept(self: Source) !?c.fd_t {
-        const storage = sourceStorage(self) orelse return null;
-        return switch (storage.*) {
-            .accept => |*source| source.accept(),
-            else => unreachable,
-        };
-    }
 };
 
 pub const ByteSource = struct {
-    source: Source = .{},
+    handle: ?SourceSlots.Handle(.byte) = null,
 
     pub fn uninitialized() ByteSource {
         return .{};
     }
 
     pub fn asSource(self: ByteSource) Source {
-        return self.source;
+        return .{ .byte = self };
     }
 
     pub fn isInitialized(self: ByteSource) bool {
-        return self.source.isInitialized();
+        return self.ptrOrNull() != null;
     }
 
     pub fn eql(self: ByteSource, other: ByteSource) bool {
-        return self.source.eql(other.source);
+        const lhs = self.handle orelse return false;
+        const rhs = other.handle orelse return false;
+        return lhs.eql(rhs);
     }
 
     pub fn deinit(self: *ByteSource) void {
-        self.source.deinit();
+        const handle = self.handle orelse return;
+        if (handle.get()) |source| {
+            source.deinit();
+            handle.release();
+        }
         self.* = ByteSource.uninitialized();
     }
 
     pub fn read(self: ByteSource) ?dispatch_io.ByteSourceState.Read {
-        return self.source.byteSource().read();
+        return self.ptr().read();
     }
 
     pub fn readReady(self: ByteSource) !dispatch_io.SourceReadStatus {
-        return self.source.byteSource().readReady();
+        const source = self.ptrOrNull() orelse return .blocked;
+        return source.readReady();
     }
 
     pub fn hasReadyUnit(self: ByteSource) bool {
-        return self.source.hasReadyUnit();
+        const source = self.ptrOrNull() orelse return false;
+        return source.hasReadyUnit();
     }
 
     pub fn descriptor(self: ByteSource) ?c.fd_t {
-        return self.source.descriptor();
+        const source = self.ptrOrNull() orelse return null;
+        return source.fd;
+    }
+
+    fn ptr(self: ByteSource) *dispatch_io.ByteSourceState {
+        return self.ptrOrNull() orelse @panic("uninitialized or stale ByteSource");
+    }
+
+    fn ptrOrNull(self: ByteSource) ?*dispatch_io.ByteSourceState {
+        const handle = self.handle orelse return null;
+        return handle.get();
     }
 };
 
 pub const FrameSource = struct {
-    source: Source = .{},
+    handle: ?SourceSlots.Handle(.frame) = null,
 
     pub fn uninitialized() FrameSource {
         return .{};
     }
 
     pub fn asSource(self: FrameSource) Source {
-        return self.source;
+        return .{ .frame = self };
     }
 
     pub fn isInitialized(self: FrameSource) bool {
-        return self.source.isInitialized();
+        return self.ptrOrNull() != null;
     }
 
     pub fn eql(self: FrameSource, other: FrameSource) bool {
-        return self.source.eql(other.source);
+        const lhs = self.handle orelse return false;
+        const rhs = other.handle orelse return false;
+        return lhs.eql(rhs);
     }
 
     pub fn deinit(self: *FrameSource) void {
-        self.source.deinit();
+        const handle = self.handle orelse return;
+        if (handle.get()) |source| {
+            source.deinit();
+            handle.release();
+        }
         self.* = FrameSource.uninitialized();
     }
 
     pub fn readFrame(self: FrameSource) !dispatch_io.FrameSourceState.Read {
-        return self.source.frameSource().readFrame();
+        return self.ptr().readFrame();
+    }
+
+    fn readReady(self: FrameSource) !dispatch_io.SourceReadStatus {
+        const source = self.ptrOrNull() orelse return .blocked;
+        return source.readReady();
+    }
+
+    pub fn hasReadyUnit(self: FrameSource) bool {
+        const source = self.ptrOrNull() orelse return false;
+        return source.hasReadyUnit();
+    }
+
+    pub fn descriptor(self: FrameSource) ?c.fd_t {
+        const source = self.ptrOrNull() orelse return null;
+        return source.fd;
+    }
+
+    fn ptr(self: FrameSource) *dispatch_io.FrameSourceState {
+        return self.ptrOrNull() orelse @panic("uninitialized or stale FrameSource");
+    }
+
+    fn ptrOrNull(self: FrameSource) ?*dispatch_io.FrameSourceState {
+        const handle = self.handle orelse return null;
+        return handle.get();
     }
 };
 
@@ -311,39 +349,55 @@ pub const FrameSource = struct {
 /// writes. AcceptSource is for listening sockets where readiness is consumed by
 /// `accept()`, which can create more buffered work.
 pub const AcceptSource = struct {
-    source: Source = .{},
+    handle: ?SourceSlots.Handle(.accept) = null,
 
     pub fn uninitialized() AcceptSource {
         return .{};
     }
 
     pub fn asSource(self: AcceptSource) Source {
-        return self.source;
+        return .{ .accept = self };
     }
 
     pub fn isInitialized(self: AcceptSource) bool {
-        return self.source.isInitialized();
+        return self.ptrOrNull() != null;
     }
 
     pub fn eql(self: AcceptSource, other: AcceptSource) bool {
-        return self.source.eql(other.source);
+        const lhs = self.handle orelse return false;
+        const rhs = other.handle orelse return false;
+        return lhs.eql(rhs);
     }
 
     pub fn deinit(self: *AcceptSource) void {
-        self.source.deinit();
+        const handle = self.handle orelse return;
+        handle.release();
         self.* = AcceptSource.uninitialized();
     }
 
     pub fn accept(self: AcceptSource) !?c.fd_t {
-        return self.source.accept();
+        const source = self.ptrOrNull() orelse return null;
+        return source.accept();
+    }
+
+    fn readReady(self: AcceptSource, revents: i16) dispatch_io.SourceReadStatus {
+        const source = self.ptrOrNull() orelse return .blocked;
+        return source.readReady(revents);
     }
 
     pub fn hasReadyUnit(self: AcceptSource) bool {
-        return self.source.hasReadyUnit();
+        const source = self.ptrOrNull() orelse return false;
+        return source.hasReadyUnit();
     }
 
     pub fn descriptor(self: AcceptSource) ?c.fd_t {
-        return self.source.descriptor();
+        const source = self.ptrOrNull() orelse return null;
+        return source.fd;
+    }
+
+    fn ptrOrNull(self: AcceptSource) ?*AcceptSourceState {
+        const handle = self.handle orelse return null;
+        return handle.get();
     }
 };
 
@@ -355,92 +409,32 @@ fn genericSource(source: anytype) Source {
     };
 }
 
-fn sourceStorage(source: Source) ?*SourceStorage {
-    const handle = source.handle orelse return null;
-    return handle.get();
-}
-
-// Concrete output object owned by the Dispatcher for one fd. The Dispatcher
-// treats byte and frame sinks uniformly for scheduling, but the sink itself
-// owns the protocol-specific write state.
-const SinkStorage = union(enum) {
-    byte: *dispatch_io.ByteSinkState,
-    frame: *dispatch_io.FrameSinkState,
-
-    fn sinkFd(self: *const SinkStorage) c.fd_t {
-        return switch (self.*) {
-            .byte => |sink| sink.fd,
-            .frame => |sink| sink.fd,
-        };
-    }
-
-    fn writeReady(self: *SinkStorage) !dispatch_io.SinkWriteStatus {
-        return switch (self.*) {
-            .byte => |sink| sink.writeReady(),
-            .frame => |sink| sink.writeReady(),
-        };
-    }
-
-    fn markWriteError(self: *SinkStorage, err: anyerror) void {
-        switch (self.*) {
-            .byte => |sink| sink.markWriteError(err),
-            .frame => |sink| sink.markWriteError(err),
-        }
-    }
-
-    fn hasPendingWrite(self: *const SinkStorage) bool {
-        return switch (self.*) {
-            .byte => |sink| sink.hasPendingWrite(),
-            .frame => |sink| sink.hasPendingWrite(),
-        };
-    }
-
-    fn belowWatermark(self: *const SinkStorage) bool {
-        return switch (self.*) {
-            .byte => |sink| sink.belowWatermark(),
-            .frame => |sink| sink.belowWatermark(),
-        };
-    }
-
-    fn hasWriteError(self: *const SinkStorage) bool {
-        return switch (self.*) {
-            .byte => |sink| sink.hasWriteError(),
-            .frame => |sink| sink.hasWriteError(),
-        };
-    }
-
-    fn takeWriteError(self: *SinkStorage) ?anyerror {
-        return switch (self.*) {
-            .byte => |sink| sink.takeWriteError(),
-            .frame => |sink| sink.takeWriteError(),
-        };
-    }
-
-    fn sinkKind(self: *const SinkStorage) SinkKind {
-        return switch (self.*) {
-            .byte => .byte,
-            .frame => .frame,
-        };
-    }
-
-    fn deinit(self: *SinkStorage, allocator: std.mem.Allocator) void {
-        switch (self.*) {
-            .byte => |sink| {
-                sink.deinit();
-                allocator.destroy(sink);
-            },
-            .frame => |sink| {
-                sink.deinit();
-                allocator.destroy(sink);
-            },
-        }
-        self.* = undefined;
-    }
-};
-
 const SinkKind = enum {
     byte,
     frame,
+};
+
+// Concrete output object owned by the Dispatcher for one fd. The Dispatcher
+// treats byte and frame sinks uniformly for scheduling, but the sink itself
+// owns the write queue and progress state for its representation.
+const SinkStorage = union(SinkKind) {
+    byte: dispatch_io.ByteSinkState,
+    frame: dispatch_io.FrameSinkState,
+
+    fn sinkFd(self: *const SinkStorage) c.fd_t {
+        return switch (self.*) {
+            .byte => |*sink| sink.fd,
+            .frame => |*sink| sink.fd,
+        };
+    }
+
+    fn deinit(self: *SinkStorage) void {
+        switch (self.*) {
+            .byte => |*sink| sink.deinit(),
+            .frame => |*sink| sink.deinit(),
+        }
+        self.* = undefined;
+    }
 };
 
 const SinkSlots = slot_holder.SlotHolder(SinkStorage);
@@ -450,49 +444,76 @@ const SinkSlots = slot_holder.SlotHolder(SinkStorage);
 /// As with Source, callers get sinks from the Dispatcher rather than building
 /// them by hand. That keeps each fd's write side serialized through exactly one
 /// object, which prevents byte/frame writes from interleaving accidentally.
-pub const Sink = struct {
-    handle: ?SinkSlots.Handle = null,
+pub const Sink = union(enum) {
+    none,
+    byte: ByteSink,
+    frame: FrameSink,
 
     pub fn uninitialized() Sink {
-        return .{};
+        return .none;
     }
 
     pub fn isInitialized(self: Sink) bool {
-        const handle = self.handle orelse return false;
-        return handle.get() != null;
+        return switch (self) {
+            .none => false,
+            .byte => |sink| sink.isInitialized(),
+            .frame => |sink| sink.isInitialized(),
+        };
     }
 
     pub fn eql(self: Sink, other: Sink) bool {
-        const lhs = self.handle orelse return false;
-        const rhs = other.handle orelse return false;
-        return lhs.eql(rhs);
+        return switch (self) {
+            .none => false,
+            .byte => |sink| switch (other) {
+                .byte => |other_sink| sink.eql(other_sink),
+                else => false,
+            },
+            .frame => |sink| switch (other) {
+                .frame => |other_sink| sink.eql(other_sink),
+                else => false,
+            },
+        };
     }
 
     pub fn deinit(self: *Sink) void {
-        const handle = self.handle orelse return;
-        if (handle.get()) |storage| storage.deinit(handle.holder.allocator);
-        handle.release();
-        self.* = Sink.uninitialized();
+        switch (self.*) {
+            .none => {},
+            .byte => |*sink| sink.deinit(),
+            .frame => |*sink| sink.deinit(),
+        }
+        self.* = .none;
     }
 
     pub fn hasPendingWrite(self: Sink) bool {
-        const storage = sinkStorage(self) orelse return false;
-        return storage.hasPendingWrite();
+        return switch (self) {
+            .none => false,
+            .byte => |sink| sink.hasPendingWrite(),
+            .frame => |sink| sink.hasPendingWrite(),
+        };
     }
 
     pub fn belowWatermark(self: Sink) bool {
-        const storage = sinkStorage(self) orelse return false;
-        return storage.belowWatermark();
+        return switch (self) {
+            .none => false,
+            .byte => |sink| sink.belowWatermark(),
+            .frame => |sink| sink.belowWatermark(),
+        };
     }
 
     pub fn hasWriteError(self: Sink) bool {
-        const storage = sinkStorage(self) orelse return false;
-        return storage.hasWriteError();
+        return switch (self) {
+            .none => false,
+            .byte => |sink| sink.hasWriteError(),
+            .frame => |sink| sink.hasWriteError(),
+        };
     }
 
     pub fn takeWriteError(self: Sink) ?anyerror {
-        const storage = sinkStorage(self) orelse return null;
-        return storage.takeWriteError();
+        return switch (self) {
+            .none => null,
+            .byte => |sink| sink.takeWriteError(),
+            .frame => |sink| sink.takeWriteError(),
+        };
     }
 
     pub fn descriptor(self: Sink) ?c.fd_t {
@@ -500,42 +521,57 @@ pub const Sink = struct {
     }
 
     fn fd(self: Sink) ?c.fd_t {
-        const storage = sinkStorage(self) orelse return null;
-        return storage.sinkFd();
+        return switch (self) {
+            .none => null,
+            .byte => |sink| sink.descriptor(),
+            .frame => |sink| sink.descriptor(),
+        };
     }
 
     fn writeReady(self: Sink) !dispatch_io.SinkWriteStatus {
-        const storage = sinkStorage(self) orelse return .drained;
-        return storage.writeReady();
+        return switch (self) {
+            .none => .drained,
+            .byte => |sink| sink.writeReady(),
+            .frame => |sink| sink.writeReady(),
+        };
     }
 
     fn markWriteError(self: Sink, err: anyerror) void {
-        const storage = sinkStorage(self) orelse return;
-        storage.markWriteError(err);
+        switch (self) {
+            .none => {},
+            .byte => |sink| sink.markWriteError(err),
+            .frame => |sink| sink.markWriteError(err),
+        }
     }
 };
 
 pub const ByteSink = struct {
-    sink: Sink = .{},
+    handle: ?SinkSlots.Handle(.byte) = null,
 
     pub fn uninitialized() ByteSink {
         return .{};
     }
 
     pub fn asSink(self: ByteSink) Sink {
-        return self.sink;
+        return .{ .byte = self };
     }
 
     pub fn isInitialized(self: ByteSink) bool {
-        return self.sink.isInitialized();
+        return self.ptrOrNull() != null;
     }
 
     pub fn eql(self: ByteSink, other: ByteSink) bool {
-        return self.sink.eql(other.sink);
+        const lhs = self.handle orelse return false;
+        const rhs = other.handle orelse return false;
+        return lhs.eql(rhs);
     }
 
     pub fn deinit(self: *ByteSink) void {
-        self.sink.deinit();
+        const handle = self.handle orelse return;
+        if (handle.get()) |sink| {
+            sink.deinit();
+            handle.release();
+        }
         self.* = ByteSink.uninitialized();
     }
 
@@ -557,59 +593,72 @@ pub const ByteSink = struct {
     }
 
     pub fn hasPendingWrite(self: ByteSink) bool {
-        return self.sink.hasPendingWrite();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.hasPendingWrite();
     }
 
     pub fn belowWatermark(self: ByteSink) bool {
-        return self.sink.belowWatermark();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.belowWatermark();
     }
 
     pub fn hasWriteError(self: ByteSink) bool {
-        return self.sink.hasWriteError();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.hasWriteError();
     }
 
     pub fn takeWriteError(self: ByteSink) ?anyerror {
-        return self.ptr().takeWriteError();
+        const sink = self.ptrOrNull() orelse return null;
+        return sink.takeWriteError();
     }
 
     pub fn descriptor(self: ByteSink) ?c.fd_t {
-        return self.sink.descriptor();
+        const sink = self.ptrOrNull() orelse return null;
+        return sink.fd;
     }
 
     fn markWriteError(self: ByteSink, err: anyerror) void {
-        self.sink.markWriteError(err);
+        const sink = self.ptrOrNull() orelse return;
+        sink.markWriteError(err);
     }
 
     fn ptr(self: ByteSink) *dispatch_io.ByteSinkState {
-        const storage = sinkStorage(self.sink) orelse @panic("uninitialized or stale ByteSink");
-        return switch (storage.*) {
-            .byte => |sink| sink,
-            else => unreachable,
-        };
+        return self.ptrOrNull() orelse @panic("uninitialized or stale ByteSink");
+    }
+
+    fn ptrOrNull(self: ByteSink) ?*dispatch_io.ByteSinkState {
+        const handle = self.handle orelse return null;
+        return handle.get();
     }
 };
 
 pub const FrameSink = struct {
-    sink: Sink = .{},
+    handle: ?SinkSlots.Handle(.frame) = null,
 
     pub fn uninitialized() FrameSink {
         return .{};
     }
 
     pub fn asSink(self: FrameSink) Sink {
-        return self.sink;
+        return .{ .frame = self };
     }
 
     pub fn isInitialized(self: FrameSink) bool {
-        return self.sink.isInitialized();
+        return self.ptrOrNull() != null;
     }
 
     pub fn eql(self: FrameSink, other: FrameSink) bool {
-        return self.sink.eql(other.sink);
+        const lhs = self.handle orelse return false;
+        const rhs = other.handle orelse return false;
+        return lhs.eql(rhs);
     }
 
     pub fn deinit(self: *FrameSink) void {
-        self.sink.deinit();
+        const handle = self.handle orelse return;
+        if (handle.get()) |sink| {
+            sink.deinit();
+            handle.release();
+        }
         self.* = FrameSink.uninitialized();
     }
 
@@ -702,35 +751,42 @@ pub const FrameSink = struct {
     }
 
     pub fn hasPendingWrite(self: FrameSink) bool {
-        return self.sink.hasPendingWrite();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.hasPendingWrite();
     }
 
     pub fn belowWatermark(self: FrameSink) bool {
-        return self.sink.belowWatermark();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.belowWatermark();
     }
 
     pub fn hasWriteError(self: FrameSink) bool {
-        return self.sink.hasWriteError();
+        const sink = self.ptrOrNull() orelse return false;
+        return sink.hasWriteError();
     }
 
     pub fn takeWriteError(self: FrameSink) ?anyerror {
-        return self.ptr().takeWriteError();
+        const sink = self.ptrOrNull() orelse return null;
+        return sink.takeWriteError();
     }
 
     pub fn descriptor(self: FrameSink) ?c.fd_t {
-        return self.sink.descriptor();
+        const sink = self.ptrOrNull() orelse return null;
+        return sink.fd;
     }
 
     fn markWriteError(self: FrameSink, err: anyerror) void {
-        self.sink.markWriteError(err);
+        const sink = self.ptrOrNull() orelse return;
+        sink.markWriteError(err);
     }
 
     fn ptr(self: FrameSink) *dispatch_io.FrameSinkState {
-        const storage = sinkStorage(self.sink) orelse @panic("uninitialized or stale FrameSink");
-        return switch (storage.*) {
-            .frame => |sink| sink,
-            else => unreachable,
-        };
+        return self.ptrOrNull() orelse @panic("uninitialized or stale FrameSink");
+    }
+
+    fn ptrOrNull(self: FrameSink) ?*dispatch_io.FrameSinkState {
+        const handle = self.handle orelse return null;
+        return handle.get();
     }
 };
 
@@ -740,11 +796,6 @@ fn genericSink(sink: anytype) Sink {
         ByteSink, FrameSink => sink.asSink(),
         else => @compileError("expected dispatcher Sink, ByteSink, or FrameSink"),
     };
-}
-
-fn sinkStorage(sink: Sink) ?*SinkStorage {
-    const handle = sink.handle orelse return null;
-    return handle.get();
 }
 
 const SinkDependency = struct {
@@ -996,11 +1047,11 @@ pub const Dispatcher = struct {
     pub fn deinit(self: *Dispatcher) void {
         var sink_index: usize = 0;
         while (sink_index < self.sink_slots.len()) : (sink_index += 1) {
-            if (self.sink_slots.valueAt(sink_index)) |storage| storage.deinit(self.allocator);
+            if (self.sink_slots.valueAt(sink_index)) |sink| sink.deinit();
         }
         var source_index: usize = 0;
         while (source_index < self.source_slots.len()) : (source_index += 1) {
-            if (self.source_slots.valueAt(source_index)) |storage| storage.deinit(self.allocator);
+            if (self.source_slots.valueAt(source_index)) |source| source.deinit();
         }
         for (self.dispatch_tasks.items) |task| {
             task.scheduled_dispatcher = null;
@@ -1019,13 +1070,14 @@ pub const Dispatcher = struct {
     }
 
     pub fn acceptSource(self: *Dispatcher, fd: c.fd_t) !AcceptSource {
-        if (self.sourceHandleForFd(fd)) |source| {
-            const storage = sourceStorage(source).?;
-            if (storage.sourceKind() != .accept) @panic("fd already registered as non-accept Source");
-            return .{ .source = source };
+        if (self.sourceForFd(fd)) |source| {
+            return switch (source) {
+                .accept => |accept_source| accept_source,
+                else => @panic("fd already registered as non-accept Source"),
+            };
         }
-        const handle = try self.source_slots.add(.{ .accept = .{ .fd = fd } });
-        return .{ .source = .{ .handle = handle } };
+        const handle = try self.source_slots.add(.accept, .{ .fd = fd });
+        return .{ .handle = handle };
     }
 
     pub fn byteSource(self: *Dispatcher, fd: c.fd_t, capacity: usize) !ByteSource {
@@ -1046,14 +1098,13 @@ pub const Dispatcher = struct {
         // internally; callers do not need to persistently mutate O_NONBLOCK
         // unless they own the fd mode outside the Dispatcher too.
         const fd = options.fd;
-        if (self.sourceHandleForFd(fd)) |source| {
-            const storage = sourceStorage(source).?;
-            if (storage.sourceKind() != .byte) @panic("fd already registered as non-byte Source");
-            return .{ .source = source };
+        if (self.sourceForFd(fd)) |source| {
+            return switch (source) {
+                .byte => |byte_source| byte_source,
+                else => @panic("fd already registered as non-byte Source"),
+            };
         }
-        const source = try self.allocator.create(dispatch_io.ByteSourceState);
-        errdefer self.allocator.destroy(source);
-        source.* = try dispatch_io.ByteSourceState.initWithOptions(.{
+        var source = try dispatch_io.ByteSourceState.initWithOptions(.{
             .allocator = self.allocator,
             .fd = fd,
             .capacity = options.capacity,
@@ -1061,60 +1112,57 @@ pub const Dispatcher = struct {
         });
         errdefer source.deinit();
 
-        const handle = try self.source_slots.add(.{ .byte = source });
-        return .{ .source = .{ .handle = handle } };
+        const handle = try self.source_slots.add(.byte, source);
+        return .{ .handle = handle };
     }
 
     pub fn frameSource(self: *Dispatcher, fd: c.fd_t) !FrameSource {
         // See byteSourceWithOptions: registering a dispatcher frame source
         // owns buffered read state, not persistent fd status flags.
-        if (self.sourceHandleForFd(fd)) |source| {
-            const storage = sourceStorage(source).?;
-            if (storage.sourceKind() != .frame) @panic("fd already registered as non-frame Source");
-            return .{ .source = source };
+        if (self.sourceForFd(fd)) |source| {
+            return switch (source) {
+                .frame => |frame_source| frame_source,
+                else => @panic("fd already registered as non-frame Source"),
+            };
         }
-        const source = try self.allocator.create(dispatch_io.FrameSourceState);
-        errdefer self.allocator.destroy(source);
-        source.* = dispatch_io.FrameSourceState.init(self.allocator, fd);
+        var source = dispatch_io.FrameSourceState.init(self.allocator, fd);
         errdefer source.deinit();
 
-        const handle = try self.source_slots.add(.{ .frame = source });
-        return .{ .source = .{ .handle = handle } };
+        const handle = try self.source_slots.add(.frame, source);
+        return .{ .handle = handle };
     }
 
     pub fn byteSink(self: *Dispatcher, options: dispatch_io.ByteSinkOptions) !ByteSink {
         // Dispatcher sinks own queued write state. Low-level write helpers
         // decide temporary would-block versus terminal failure without requiring
         // persistent non-blocking mode on borrowed fds.
-        if (self.sinkHandleForFd(options.fd)) |sink| {
-            const storage = sinkStorage(sink).?;
-            if (storage.sinkKind() != .byte) @panic("fd already registered as non-byte Sink");
-            return .{ .sink = sink };
+        if (self.sinkForFd(options.fd)) |sink| {
+            return switch (sink) {
+                .byte => |byte_sink| byte_sink,
+                else => @panic("fd already registered as non-byte Sink"),
+            };
         }
-        const sink = try self.allocator.create(dispatch_io.ByteSinkState);
-        errdefer self.allocator.destroy(sink);
-        sink.* = dispatch_io.ByteSinkState.init(options);
+        var sink = dispatch_io.ByteSinkState.init(options);
         errdefer sink.deinit();
 
-        const handle = try self.sink_slots.add(.{ .byte = sink });
-        return .{ .sink = .{ .handle = handle } };
+        const handle = try self.sink_slots.add(.byte, sink);
+        return .{ .handle = handle };
     }
 
     pub fn frameSink(self: *Dispatcher, options: dispatch_io.FrameSinkOptions) !FrameSink {
         // See byteSink: frame sinks serialize protocol writes without taking
         // ownership of fd status flags.
-        if (self.sinkHandleForFd(options.fd)) |sink| {
-            const storage = sinkStorage(sink).?;
-            if (storage.sinkKind() != .frame) @panic("fd already registered as non-frame Sink");
-            return .{ .sink = sink };
+        if (self.sinkForFd(options.fd)) |sink| {
+            return switch (sink) {
+                .frame => |frame_sink| frame_sink,
+                else => @panic("fd already registered as non-frame Sink"),
+            };
         }
-        const sink = try self.allocator.create(dispatch_io.FrameSinkState);
-        errdefer self.allocator.destroy(sink);
-        sink.* = dispatch_io.FrameSinkState.init(options);
+        var sink = dispatch_io.FrameSinkState.init(options);
         errdefer sink.deinit();
 
-        const handle = try self.sink_slots.add(.{ .frame = sink });
-        return .{ .sink = .{ .handle = handle } };
+        const handle = try self.sink_slots.add(.frame, sink);
+        return .{ .handle = handle };
     }
 
     pub fn stop(self: *Dispatcher) void {
@@ -1157,32 +1205,31 @@ pub const Dispatcher = struct {
         return try self.dispatchReadyTasks(now_after_poll);
     }
 
-    fn sourceHandleForFd(self: *Dispatcher, fd: c.fd_t) ?Source {
+    fn sourceForFd(self: *Dispatcher, fd: c.fd_t) ?Source {
         if (fd < 0) return null;
         var index: usize = 0;
         while (index < self.source_slots.len()) : (index += 1) {
-            const storage = self.source_slots.valueAt(index) orelse continue;
-            if (storage.sourceFd() != fd) continue;
-            return .{ .handle = .{
-                .holder = &self.source_slots,
-                .index = index,
-                .generation = self.source_slots.slots.items[index].generation,
-            } };
+            const source = self.source_slots.valueAt(index) orelse continue;
+            if (source.sourceFd() != fd) continue;
+            return switch (source.*) {
+                .byte => .{ .byte = .{ .handle = self.source_slots.handleAt(.byte, index).? } },
+                .frame => .{ .frame = .{ .handle = self.source_slots.handleAt(.frame, index).? } },
+                .accept => .{ .accept = .{ .handle = self.source_slots.handleAt(.accept, index).? } },
+            };
         }
         return null;
     }
 
-    fn sinkHandleForFd(self: *Dispatcher, fd: c.fd_t) ?Sink {
+    fn sinkForFd(self: *Dispatcher, fd: c.fd_t) ?Sink {
         if (fd < 0) return null;
         var index: usize = 0;
         while (index < self.sink_slots.len()) : (index += 1) {
-            const storage = self.sink_slots.valueAt(index) orelse continue;
-            if (storage.sinkFd() != fd) continue;
-            return .{ .handle = .{
-                .holder = &self.sink_slots,
-                .index = index,
-                .generation = self.sink_slots.slots.items[index].generation,
-            } };
+            const sink = self.sink_slots.valueAt(index) orelse continue;
+            if (sink.sinkFd() != fd) continue;
+            return switch (sink.*) {
+                .byte => .{ .byte = .{ .handle = self.sink_slots.handleAt(.byte, index).? } },
+                .frame => .{ .frame = .{ .handle = self.sink_slots.handleAt(.frame, index).? } },
+            };
         }
         return null;
     }

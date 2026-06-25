@@ -6,36 +6,38 @@ const std = @import("std");
 /// while the owning fd can be cancelled and a later fd may reuse the same slot.
 /// Each slot carries a generation counter; releasing a handle increments that
 /// generation, so old handles become harmlessly stale instead of accidentally
-/// mutating a newly-created source or sink.
+/// mutating a newly-created source or sink. Slots can be reused for different
+/// variants of the same tagged storage union. Handles are typed by the union tag
+/// they were created for, so e.g. a byte-source wrapper cannot hold a frame-source
+/// handle without a compile-time type mismatch.
 pub fn SlotHolder(comptime T: type) type {
     return struct {
         const Self = @This();
+        const Kind = std.meta.Tag(T);
 
-        /// A non-owning reference to one active slot.
-        ///
-        /// `get()` returns null after the slot is released or reused with a new
-        /// generation. That lets higher-level handle wrappers make `deinit()`
-        /// idempotent without adding separate `*_initialized` booleans.
-        pub const Handle = struct {
-            holder: *Self,
-            index: usize,
-            generation: u64,
+        pub fn Handle(comptime kind: Kind) type {
+            return struct {
+                holder: *Self,
+                index: usize,
+                generation: u64,
 
-            pub fn get(self: Handle) ?*T {
-                const slot = self.holder.slotForHandle(self) orelse return null;
-                return &slot.value;
-            }
+                pub fn get(self: @This()) ?*std.meta.TagPayload(T, kind) {
+                    const slot = self.holder.slotForHandle(self.index, self.generation) orelse return null;
+                    if (std.meta.activeTag(slot.value) != kind) @panic("slot handle kind mismatch");
+                    return &@field(slot.value, @tagName(kind));
+                }
 
-            pub fn release(self: Handle) void {
-                self.holder.release(self);
-            }
+                pub fn release(self: @This()) void {
+                    self.holder.release(self.index, self.generation);
+                }
 
-            pub fn eql(self: Handle, other: Handle) bool {
-                return self.holder == other.holder and
-                    self.index == other.index and
-                    self.generation == other.generation;
-            }
-        };
+                pub fn eql(self: @This(), other: @This()) bool {
+                    return self.holder == other.holder and
+                        self.index == other.index and
+                        self.generation == other.generation;
+                }
+            };
+        }
 
         const Slot = struct {
             generation: u64 = 0,
@@ -57,7 +59,11 @@ pub fn SlotHolder(comptime T: type) type {
             self.* = undefined;
         }
 
-        pub fn add(self: *Self, value: T) !Handle {
+        pub fn add(
+            self: *Self,
+            comptime kind: Kind,
+            value: std.meta.TagPayload(T, kind),
+        ) !Handle(kind) {
             const reused = self.free.items.len != 0;
             const index = if (reused) self.free.items[self.free.items.len - 1] else self.slots.items.len;
             if (!reused) {
@@ -71,7 +77,7 @@ pub fn SlotHolder(comptime T: type) type {
             self.slots.items[index] = .{
                 .generation = self.slots.items[index].generation,
                 .active = true,
-                .value = value,
+                .value = @unionInit(T, @tagName(kind), value),
             };
             return .{
                 .holder = self,
@@ -80,11 +86,11 @@ pub fn SlotHolder(comptime T: type) type {
             };
         }
 
-        pub fn release(self: *Self, handle: Handle) void {
-            const slot = self.slotForHandle(handle) orelse return;
+        fn release(self: *Self, index: usize, generation: u64) void {
+            const slot = self.slotForHandle(index, generation) orelse return;
             slot.active = false;
             slot.generation +%= 1;
-            self.free.appendAssumeCapacity(handle.index);
+            self.free.appendAssumeCapacity(index);
         }
 
         pub fn len(self: *const Self) usize {
@@ -98,27 +104,47 @@ pub fn SlotHolder(comptime T: type) type {
             return &slot.value;
         }
 
-        pub fn slotForHandle(self: *Self, handle: Handle) ?*Slot {
-            if (handle.holder != self) return null;
-            if (handle.index >= self.slots.items.len) return null;
-            const slot = &self.slots.items[handle.index];
+        pub fn handleAt(self: *Self, comptime kind: Kind, index: usize) ?Handle(kind) {
+            if (index >= self.slots.items.len) return null;
+            const slot = &self.slots.items[index];
             if (!slot.active) return null;
-            if (slot.generation != handle.generation) return null;
+            if (std.meta.activeTag(slot.value) != kind) return null;
+            return .{
+                .holder = self,
+                .index = index,
+                .generation = slot.generation,
+            };
+        }
+
+        fn slotForHandle(self: *Self, index: usize, generation: u64) ?*Slot {
+            if (index >= self.slots.items.len) return null;
+            const slot = &self.slots.items[index];
+            if (!slot.active) return null;
+            if (slot.generation != generation) return null;
             return slot;
         }
     };
 }
 
-test "slot holder rejects stale handles after reuse" {
-    var holder = SlotHolder(u8).init(std.testing.allocator);
+test "slot holder rejects stale handles after cross-kind reuse" {
+    const Kind = enum { byte, frame };
+    const Storage = union(Kind) {
+        byte: u8,
+        frame: u16,
+    };
+
+    var holder = SlotHolder(Storage).init(std.testing.allocator);
     defer holder.deinit();
 
-    const old = try holder.add(1);
+    const old = try holder.add(.byte, 1);
     old.release();
-    const new = try holder.add(2);
+    const new = try holder.add(.frame, 7);
 
     try std.testing.expectEqual(old.index, new.index);
     try std.testing.expect(old.generation != new.generation);
     try std.testing.expect(old.get() == null);
-    try std.testing.expectEqual(@as(u8, 2), new.get().?.*);
+    try std.testing.expectEqual(@as(u16, 7), new.get().?.*);
+
+    new.release();
+    try std.testing.expect(new.get() == null);
 }

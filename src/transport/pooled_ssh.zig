@@ -472,7 +472,8 @@ fn readPooledSshTransportRemoteInner(
     }
 
     if (transport.remote_read_paused) return;
-    switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
+    const source = transport.remote_source.asFrameSource() orelse return error.ExpectedFrameSource;
+    switch (source.readFrame() catch |err| switch (err) {
         error.TruncatedFrame => {
             notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
             return;
@@ -501,8 +502,9 @@ fn readPooledSshTransportBootstrapLine(
     // The remote bootstrapper emits line-oriented progress before the sessh
     // framed tunnel exists. Accumulate one bounded line at a time from SSH
     // stdout, then feed it to the bootstrap state machine.
+    const source = transport.remote_source.asByteSource() orelse return error.ExpectedByteSource;
     while (transport.bootstrap_line.items.len < 4096) {
-        const read = (dispatcher.ByteSource{ .source = transport.remote_source }).read() orelse return;
+        const read = source.read() orelse return;
         switch (read) {
             .eof => {
                 failPooledSshTransportBootstrapRead(daemon_dispatcher, transport, error.EndOfStream);
@@ -648,7 +650,8 @@ fn readPooledSshTransportHandshake(
     // Once bootstrap has exec'd the remote bridge, stdout becomes framed sessh
     // protocol. Consume one hello/control frame per dispatcher callback before
     // activating queued logical clients on the pooled transport.
-    switch ((dispatcher.FrameSource{ .source = transport.remote_source }).readFrame() catch |err| switch (err) {
+    const source = transport.remote_source.asFrameSource() orelse return error.ExpectedFrameSource;
+    switch (source.readFrame() catch |err| switch (err) {
         error.TruncatedFrame => {
             failPooledSshTransportStartup(daemon_dispatcher, transport, .{ .err = error.EndOfStream });
             return;
