@@ -114,11 +114,11 @@ fn writeSubscriber(
     // Log subscribers are best-effort observers. The dispatcher-owned FrameSink
     // serializes frames and reports write failure as a ready condition; on
     // failure we drop only this subscriber, never the daemon.
-    if (subscriber.sink.takeWriteError()) |_| {
+    if (subscriber.sink.sinkError()) |_| {
         destroySubscriber(subscriber.daemon_dispatcher.allocator, subscriber);
         return .done;
     }
-    return if (subscriber.sink.hasPendingWrite()) .pending else .done;
+    return if (subscriber.sink.hasPendingWrite()) .reschedule else .done;
 }
 
 fn ensureWriteWatch(subscriber: *Subscriber) !void {

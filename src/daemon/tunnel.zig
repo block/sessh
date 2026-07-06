@@ -94,9 +94,9 @@ const RemoteStreamView = struct {
         return null;
     }
 
-    fn takeSinkWriteError(self: RemoteStreamView) ?anyerror {
+    fn sinkError(self: RemoteStreamView) ?anyerror {
         if (!self.endpoint.sink.isInitialized()) return null;
-        return self.endpoint.sink.takeWriteError();
+        return self.endpoint.sink.sinkError();
     }
 
     fn noteCleanupRecorded(self: RemoteStreamView) void {
@@ -153,11 +153,11 @@ const MuxRemoteStreams = struct {
         }
         return null;
     }
-    fn takeSinkWriteError(self: *MuxRemoteStreams) ?anyerror {
+    fn sinkError(self: *MuxRemoteStreams) ?anyerror {
         var ordinal: usize = 0;
         while (ordinal < self.streamCount()) : (ordinal += 1) {
             const view = self.viewAtOrdinal(ordinal);
-            if (view.takeSinkWriteError()) |err| return err;
+            if (view.sinkError()) |err| return err;
         }
         return null;
     }
@@ -287,7 +287,7 @@ fn runMuxConnectionTask(
     // frames/events from worker processes. Both directions can enqueue writes
     // to `mux_sink`; requiring that Sink on the task lets Dispatcher apply
     // backpressure before scheduling more reads.
-    if (connection.mux_sink.takeWriteError() != null or connection.remote_streams.takeSinkWriteError() != null) {
+    if (connection.mux_sink.sinkError() != null or connection.remote_streams.sinkError() != null) {
         connection.deinit(daemon_dispatcher);
         return .done;
     }
@@ -312,7 +312,7 @@ fn runMuxConnectionTask(
     }
 
     try refreshMuxConnectionTask(connection, daemon_dispatcher);
-    return .pending;
+    return .reschedule;
 }
 
 // Event-loop body for the daemon tunnel fd. The dispatcher-owned FrameSink
@@ -443,7 +443,7 @@ fn handleMuxEnvelopeFrame(
                 .proxy => try dispatchProxyMuxEnvelope(connection, daemon_dispatcher, mux_frame, frame),
             }
         },
-        .content, .open_ok, .window_update, .eof, .reset => {
+        .content, .open_ok, .capacity, .eof, .reset => {
             var owned = mux_frame;
             owned.deinit(connection.allocator);
             return error.UnexpectedDaemonMuxFrame;
@@ -642,7 +642,7 @@ test "mux remote stream readiness is round robin across terminal and proxy strea
             _: *dispatcher.Dispatcher,
             _: *dispatcher.DispatchTask,
         ) !dispatch_io.DispatchTaskStatus {
-            return .pending;
+            return .reschedule;
         }
     };
     var ready_probe = ReadyProbe{};
@@ -703,7 +703,7 @@ test "mux remote stream readiness reports worker eof" {
             _: *dispatcher.Dispatcher,
             _: *dispatcher.DispatchTask,
         ) !dispatch_io.DispatchTaskStatus {
-            return .pending;
+            return .reschedule;
         }
     };
     var ready_probe = ReadyProbe{};

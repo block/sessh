@@ -114,7 +114,7 @@ fn readVisibleConnection(
         connection.deinit(daemon_dispatcher);
         return .done;
     };
-    return .pending;
+    return .reschedule;
 }
 
 fn readVisibleConnectionInner(
@@ -124,11 +124,7 @@ fn readVisibleConnectionInner(
     // Diagnostics clients are optional side channels for visible proxy UI. They
     // receive connection events from the daemon but must never be allowed to
     // block the daemon's pooled SSH transport or proxy streams.
-    if (connection.sink.takeWriteError() != null) {
-        connection.deinit(daemon_dispatcher);
-        return;
-    }
-    if (connection.source.eof()) {
+    if (connection.sink.sinkError() != null or connection.source.eof()) {
         connection.deinit(daemon_dispatcher);
         return;
     }

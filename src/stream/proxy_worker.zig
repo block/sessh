@@ -154,7 +154,6 @@ const StreamActiveClient = struct {
     liveness: StreamLiveness,
     interrupt_fd: c.fd_t = -1,
     pending_sink_delivery_len: usize = 0,
-    outbound_item_next: u64 = 0,
     transport_write_shutdown_requested: bool = false,
 
     fn init(
@@ -227,12 +226,7 @@ const StreamActiveClient = struct {
 
     fn writeProxyStreamItem(self: *StreamActiveClient, item: pb.ProxyStreamItem) !void {
         self.ensureTransportWriter();
-        const frame = protocol.clientRemoteItemPayload(
-            self.outbound_item_next,
-            .{ .proxy = item },
-        );
-        try frame_sink_writer.writeClientRemoteItem(self.transport_writer, frame);
-        self.outbound_item_next +|= 1;
+        try frame_sink_writer.writeClientRemotePayload(self.transport_writer, .{ .proxy = item });
     }
 
     fn writeProxyOpen(self: *StreamActiveClient) !void {
@@ -241,6 +235,7 @@ const StreamActiveClient = struct {
             .proxy_guid = self.state.guid,
             .proxy_host = self.state.proxy_host,
             .proxy_port = self.state.proxy_port,
+            .recv_next_byte = self.state.inbound.recv_next_index,
         });
         const envelope = if (self.options.transport) |transport|
             protocol.clientRemoteEnvelopeOpenWithTransport(transport, request)
@@ -256,7 +251,7 @@ const StreamActiveClient = struct {
     }
 
     fn queueData(self: *StreamActiveClient, payload: ProxyDataPayload) !void {
-        try self.writeProxyStreamItem(protocol.proxyStreamDataItem(payload.offset, payload.data));
+        try frame_sink_writer.writeClientRemoteProxyData(self.transport_writer, payload.offset, payload.data);
     }
 
     fn queueEof(self: *StreamActiveClient) !void {
@@ -475,7 +470,7 @@ const StreamActiveClient = struct {
     }
 
     fn handleStepReady(self: *StreamActiveClient) !StreamStepOutcome {
-        if (self.terminalWriteErrorOutcome()) |outcome| return outcome;
+        if (self.sinkErrorOutcome()) |outcome| return outcome;
         if (try self.handleReadyControlSources()) |outcome| return outcome;
 
         var made_progress = false;
@@ -491,9 +486,9 @@ const StreamActiveClient = struct {
         return if (made_progress) .progress else .idle;
     }
 
-    fn terminalWriteErrorOutcome(self: *StreamActiveClient) ?StreamStepOutcome {
-        if (self.transport_writer.takeWriteError() != null) return .transport_closed;
-        if (self.local_sink.isInitialized() and self.local_sink.takeWriteError() != null) return .complete;
+    fn sinkErrorOutcome(self: *StreamActiveClient) ?StreamStepOutcome {
+        if (self.transport_writer.sinkError() != null) return .transport_closed;
+        if (self.local_sink.isInitialized() and self.local_sink.sinkError() != null) return .complete;
         return null;
     }
 
@@ -1171,27 +1166,37 @@ fn handleTransportFrame(
     if (try handleTransportControlFrame(active_client, mutable.message_type, mutable.payload)) return;
 
     switch (mutable.message_type) {
+        .client_remote_item => {
+            var content = try protocol.decodeClientRemoteContent(active_client.state.allocator, &mutable);
+            defer content.deinit(active_client.state.allocator);
+            const proxy = switch (content.item.item orelse return error.StreamUnexpectedFrame) {
+                .proxy => |proxy_item| proxy_item,
+                else => return error.StreamUnexpectedFrame,
+            };
+            try handleProxyStreamPayload(.{
+                .active_client = active_client,
+                .options = options,
+                .item = proxy,
+                .attached_bytes = content.attached_bytes,
+            });
+        },
         .client_remote => {
             var envelope = try protocol.decodeClientRemoteEnvelope(active_client.state.allocator, mutable.payload);
             defer envelope.deinit(active_client.state.allocator);
             switch (envelope.message orelse return error.StreamUnexpectedFrame) {
                 .content => {
-                    var stream_frame = try protocol.decodeClientRemoteItem(active_client.state.allocator, mutable.attached_bytes);
-                    defer stream_frame.deinit(active_client.state.allocator);
-                    switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
-                        .payload => |payload| {
-                            const proxy = switch (payload.item orelse return error.StreamUnexpectedFrame) {
-                                .proxy => |proxy_item| proxy_item,
-                                else => return error.StreamUnexpectedFrame,
-                            };
-                            try handleProxyStreamPayload(.{
-                                .active_client = active_client,
-                                .options = options,
-                                .item = proxy,
-                            });
-                        },
-                        .@"resume", .resume_ok, .ack => {},
-                    }
+                    var content = try protocol.decodeClientRemoteContent(active_client.state.allocator, &mutable);
+                    defer content.deinit(active_client.state.allocator);
+                    const proxy = switch (content.item.item orelse return error.StreamUnexpectedFrame) {
+                        .proxy => |proxy_item| proxy_item,
+                        else => return error.StreamUnexpectedFrame,
+                    };
+                    try handleProxyStreamPayload(.{
+                        .active_client = active_client,
+                        .options = options,
+                        .item = proxy,
+                        .attached_bytes = content.attached_bytes,
+                    });
                 },
                 .eof => {
                     try handleInboundEof(active_client, active_client.state.inboundQueuedNext());
@@ -1249,6 +1254,7 @@ const ProxyStreamPayloadContext = struct {
     active_client: *StreamActiveClient,
     options: *const StreamActiveClientOptions,
     item: pb.ProxyStreamItem,
+    attached_bytes: []const u8,
 };
 
 const InboundProxyDataContext = struct {
@@ -1265,7 +1271,7 @@ fn handleProxyStreamPayload(context: ProxyStreamPayloadContext) !void {
             .active_client = context.active_client,
             .options = context.options,
             .offset = data.offset,
-            .data = data.chunk,
+            .data = context.attached_bytes,
         }),
         .ack => |ack| try context.active_client.state.ackOutbound(ack.recv_next_byte),
     }
@@ -1307,22 +1313,24 @@ const test_frames = if (builtin.is_test) struct {
     };
 
     fn sendData(request: SendDataRequest) !void {
+        const content_frame = try protocol.encodeClientRemoteItemFrame(
+            request.state.allocator,
+            protocol.clientRemoteItem(.{
+                .proxy = protocol.proxyStreamDataItem(request.payload.offset),
+            }),
+            request.payload.data,
+        );
+        defer request.state.allocator.free(content_frame);
         const envelope = try protocol.encodeClientRemoteEnvelopePayload(
             request.state.allocator,
             protocol.clientRemoteEnvelopeContent(),
         );
         defer request.state.allocator.free(envelope);
-        const attached = try protocol.encodeClientRemoteItemPayload(
-            request.state.allocator,
-            protocol.clientRemoteItemPayload(0, .{
-                .proxy = protocol.proxyStreamDataItem(request.payload.offset, request.payload.data),
-            }),
-        );
-        defer request.state.allocator.free(attached);
-        try protocol_test_helpers.sendFrameWithAttachedKindAndBytesBlocking(request.fd, .{
+        try protocol_test_helpers.sendFrameWithAttachmentBlocking(request.fd, .{
             .message_type = .client_remote,
             .payload = envelope,
-            .attached_bytes = attached,
+            .attachment_kind = .FRAME,
+            .attached_bytes = content_frame,
         });
     }
 
@@ -1706,11 +1714,15 @@ const test_support = if (builtin.is_test) struct {
         var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fd);
         defer frame.deinit(std.testing.allocator);
         try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
-        var item = try protocol.decodeClientRemoteProxyStreamItemFrame(std.testing.allocator, &frame);
-        defer item.deinit(std.testing.allocator);
+        var content = try protocol.decodeClientRemoteContent(std.testing.allocator, &frame);
+        defer content.deinit(std.testing.allocator);
+        const item = switch (content.item.item orelse return error.UnexpectedProxyFrame) {
+            .proxy => |proxy| proxy,
+            else => return error.UnexpectedProxyFrame,
+        };
         const payload = item.payload orelse return error.UnexpectedProxyFrame;
         switch (payload) {
-            .data => |data| try std.testing.expectEqualStrings(expected_data, data.chunk),
+            .data => try std.testing.expectEqualStrings(expected_data, content.attached_bytes),
             else => return error.UnexpectedProxyFrame,
         }
     }

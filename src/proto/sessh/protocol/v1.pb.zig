@@ -27,7 +27,7 @@ pub const IsolationMode = enum(i32) {
 /// it must reject the handshake. Each side rejects peers whose maximum protocol
 /// is older than the oldest protocol it still supports.
 pub const Frame = struct {
-    attached: ?Frame.Attached = null,
+    attachment: ?Frame.Attachment = null,
     payload: ?payload_union = null,
 
     pub const _payload_case = enum {
@@ -35,37 +35,41 @@ pub const Frame = struct {
         client_daemon,
         client_remote,
         daemon_tunnel,
+        client_remote_item,
     };
     pub const payload_union = union(_payload_case) {
         @"error": sessh_handshake_v1.Error,
         client_daemon: ClientDaemonItem,
         client_remote: ClientRemoteEnvelope,
         daemon_tunnel: DaemonTunnelItem,
+        client_remote_item: ClientRemoteItem,
         pub const _desc_table = .{
             .@"error" = fd(30, .submessage),
             .client_daemon = fd(40, .submessage),
             .client_remote = fd(41, .submessage),
             .daemon_tunnel = fd(42, .submessage),
+            .client_remote_item = fd(43, .submessage),
         };
     };
 
     pub const _desc_table = .{
-        .attached = fd(20, .submessage),
+        .attachment = fd(20, .submessage),
         .payload = fd(null, .{ .oneof = payload_union }),
     };
 
-    pub const Attached = struct {
-        attached_bytes_len: u32 = 0,
-        kind: Frame.Attached.Kind = @enumFromInt(0),
+    pub const Attachment = struct {
+        bytes_len: u32 = 0,
+        kind: Frame.Attachment.Kind = @enumFromInt(0),
 
         pub const _desc_table = .{
-            .attached_bytes_len = fd(1, .{ .scalar = .uint32 }),
+            .bytes_len = fd(1, .{ .scalar = .uint32 }),
             .kind = fd(2, .@"enum"),
         };
 
         pub const Kind = enum(i32) {
             RAW = 0,
             SCM_RIGHTS = 1,
+            FRAME = 2,
             _,
         };
 
@@ -1199,9 +1203,9 @@ pub const ClientDaemonItem = struct {
     };
 
     /// Visible client request to receive/send control messages for a proxy stream.
-    /// The ProxyCommand process does not send this: its normal ProxyStreamItem.Open
-    /// already carries the same p-guid, so sesshd can associate this control channel
-    /// to the in-memory proxy stream.
+    /// The ProxyCommand process does not send this: its normal
+    /// ProxyStreamItem.Resume already carries the same p-guid, so sesshd can
+    /// associate this control channel to the in-memory proxy stream.
     pub const ProxyDiagnosticsOpen = struct {
         proxy_guid: []const u8 = &.{},
 
@@ -1269,12 +1273,12 @@ pub const ClientDaemonItem = struct {
     };
 
     /// ProxyCommand setup for direct proxy placement (`isolation-mode=full` or
-    /// `isolation-mode=none`). This frame must also include Attached.SCM_RIGHTS
+    /// `isolation-mode=none`). This frame must also include Attachment.SCM_RIGHTS
     /// and one attached marker byte carrying the raw OpenSSH byte-stream fd via
     /// SCM_RIGHTS.
     pub const ProxyFdPassOpen = struct {
         transport: ?ClientDaemonItem.SshTransportAcquire = null,
-        proxy: ?ProxyStreamItem.Open = null,
+        proxy: ?ProxyStreamItem.Resume = null,
 
         pub const _desc_table = .{
             .transport = fd(1, .submessage),
@@ -1472,7 +1476,7 @@ pub const ClientRemoteOpen = struct {
     };
     pub const payload_union = union(_payload_case) {
         terminal_emulator: TerminalEmulatorItem.Open,
-        proxy: ProxyStreamItem.Open,
+        proxy: ProxyStreamItem.Resume,
         pub const _desc_table = .{
             .terminal_emulator = fd(1, .submessage),
             .proxy = fd(2, .submessage),
@@ -1704,7 +1708,9 @@ pub const ClientRemoteEnvelope = struct {
         }
     };
 
-    /// The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
+    /// A routing envelope whose FRAME attachment is one complete client_remote_item
+    /// frame. The daemon uses the envelope for lifecycle/routing and forwards the
+    /// attached frame directly to the endpoint.
     pub const Content = struct {
         pub const _desc_table = .{};
 
@@ -1956,315 +1962,27 @@ pub const ClientRemoteEnvelope = struct {
     }
 };
 
-/// Ordered resumable client-remote item. Envelopes own open, lifecycle, and
-/// backpressure controls; this message only owns item ordering, replay, and
-/// acknowledgements.
+/// One client-remote content item. Envelopes own open, lifecycle, and
+/// backpressure controls. Terminal content recovers through repaint/session
+/// state; proxy content recovers through byte offsets in ProxyStreamItem.
 pub const ClientRemoteItem = struct {
-    message: ?message_union = null,
+    item: ?item_union = null,
 
-    pub const _message_case = enum {
-        @"resume",
-        resume_ok,
-        payload,
-        ack,
+    pub const _item_case = enum {
+        terminal_emulator,
+        proxy,
     };
-    pub const message_union = union(_message_case) {
-        @"resume": ClientRemoteItem.Resume,
-        resume_ok: ClientRemoteItem.ResumeOk,
-        payload: ClientRemoteItem.Payload,
-        ack: ClientRemoteItem.Ack,
+    pub const item_union = union(_item_case) {
+        terminal_emulator: TerminalEmulatorItem,
+        proxy: ProxyStreamItem,
         pub const _desc_table = .{
-            .@"resume" = fd(1, .submessage),
-            .resume_ok = fd(2, .submessage),
-            .payload = fd(3, .submessage),
-            .ack = fd(4, .submessage),
+            .terminal_emulator = fd(1, .submessage),
+            .proxy = fd(2, .submessage),
         };
     };
 
     pub const _desc_table = .{
-        .message = fd(null, .{ .oneof = message_union }),
-    };
-
-    pub const Resume = struct {
-        recv_next_index: u64 = 0,
-
-        pub const _desc_table = .{
-            .recv_next_index = fd(1, .{ .scalar = .uint64 }),
-        };
-
-        /// Encodes the message to the writer
-        /// The allocator is used to generate submessages internally.
-        /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-        pub fn encode(
-            self: @This(),
-            writer: *std.Io.Writer,
-            allocator: std.mem.Allocator,
-        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            return protobuf.encode(writer, allocator, self);
-        }
-
-        /// Decodes the message from the bytes read from the reader.
-        pub fn decode(
-            reader: *std.Io.Reader,
-            allocator: std.mem.Allocator,
-        ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-            return protobuf.decode(@This(), reader, allocator);
-        }
-
-        /// Deinitializes and frees the memory associated with the message.
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            return protobuf.deinit(allocator, self);
-        }
-
-        /// Duplicates the message.
-        pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-            return protobuf.dupe(@This(), self, allocator);
-        }
-
-        /// Decodes the message from the JSON string.
-        pub fn jsonDecode(
-            input: []const u8,
-            options: std.json.ParseOptions,
-            allocator: std.mem.Allocator,
-        ) !std.json.Parsed(@This()) {
-            return protobuf.json.decode(@This(), input, options, allocator);
-        }
-
-        /// Encodes the message to a JSON string.
-        pub fn jsonEncode(
-            self: @This(),
-            options: std.json.Stringify.Options,
-            pb_options: protobuf.json.Options,
-            allocator: std.mem.Allocator,
-        ) ![]const u8 {
-            return protobuf.json.encode(self, options, pb_options, allocator);
-        }
-
-        /// This method is used by std.json
-        /// internally for deserialization. DO NOT RENAME!
-        pub fn jsonParse(
-            allocator: std.mem.Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) !@This() {
-            return protobuf.json.parse(@This(), allocator, source, options);
-        }
-    };
-
-    pub const ResumeOk = struct {
-        recv_next_index: u64 = 0,
-
-        pub const _desc_table = .{
-            .recv_next_index = fd(1, .{ .scalar = .uint64 }),
-        };
-
-        /// Encodes the message to the writer
-        /// The allocator is used to generate submessages internally.
-        /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-        pub fn encode(
-            self: @This(),
-            writer: *std.Io.Writer,
-            allocator: std.mem.Allocator,
-        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            return protobuf.encode(writer, allocator, self);
-        }
-
-        /// Decodes the message from the bytes read from the reader.
-        pub fn decode(
-            reader: *std.Io.Reader,
-            allocator: std.mem.Allocator,
-        ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-            return protobuf.decode(@This(), reader, allocator);
-        }
-
-        /// Deinitializes and frees the memory associated with the message.
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            return protobuf.deinit(allocator, self);
-        }
-
-        /// Duplicates the message.
-        pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-            return protobuf.dupe(@This(), self, allocator);
-        }
-
-        /// Decodes the message from the JSON string.
-        pub fn jsonDecode(
-            input: []const u8,
-            options: std.json.ParseOptions,
-            allocator: std.mem.Allocator,
-        ) !std.json.Parsed(@This()) {
-            return protobuf.json.decode(@This(), input, options, allocator);
-        }
-
-        /// Encodes the message to a JSON string.
-        pub fn jsonEncode(
-            self: @This(),
-            options: std.json.Stringify.Options,
-            pb_options: protobuf.json.Options,
-            allocator: std.mem.Allocator,
-        ) ![]const u8 {
-            return protobuf.json.encode(self, options, pb_options, allocator);
-        }
-
-        /// This method is used by std.json
-        /// internally for deserialization. DO NOT RENAME!
-        pub fn jsonParse(
-            allocator: std.mem.Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) !@This() {
-            return protobuf.json.parse(@This(), allocator, source, options);
-        }
-    };
-
-    /// Ordered durable payload. `index` is a payload item index, not a byte offset.
-    /// The first typed payload uses index 0, and each subsequent Payload
-    /// increments by 1 regardless of item size.
-    pub const Payload = struct {
-        index: u64 = 0,
-        item: ?item_union = null,
-
-        pub const _item_case = enum {
-            terminal_emulator,
-            proxy,
-        };
-        pub const item_union = union(_item_case) {
-            terminal_emulator: TerminalEmulatorItem,
-            proxy: ProxyStreamItem,
-            pub const _desc_table = .{
-                .terminal_emulator = fd(2, .submessage),
-                .proxy = fd(3, .submessage),
-            };
-        };
-
-        pub const _desc_table = .{
-            .index = fd(1, .{ .scalar = .uint64 }),
-            .item = fd(null, .{ .oneof = item_union }),
-        };
-
-        /// Encodes the message to the writer
-        /// The allocator is used to generate submessages internally.
-        /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-        pub fn encode(
-            self: @This(),
-            writer: *std.Io.Writer,
-            allocator: std.mem.Allocator,
-        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            return protobuf.encode(writer, allocator, self);
-        }
-
-        /// Decodes the message from the bytes read from the reader.
-        pub fn decode(
-            reader: *std.Io.Reader,
-            allocator: std.mem.Allocator,
-        ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-            return protobuf.decode(@This(), reader, allocator);
-        }
-
-        /// Deinitializes and frees the memory associated with the message.
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            return protobuf.deinit(allocator, self);
-        }
-
-        /// Duplicates the message.
-        pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-            return protobuf.dupe(@This(), self, allocator);
-        }
-
-        /// Decodes the message from the JSON string.
-        pub fn jsonDecode(
-            input: []const u8,
-            options: std.json.ParseOptions,
-            allocator: std.mem.Allocator,
-        ) !std.json.Parsed(@This()) {
-            return protobuf.json.decode(@This(), input, options, allocator);
-        }
-
-        /// Encodes the message to a JSON string.
-        pub fn jsonEncode(
-            self: @This(),
-            options: std.json.Stringify.Options,
-            pb_options: protobuf.json.Options,
-            allocator: std.mem.Allocator,
-        ) ![]const u8 {
-            return protobuf.json.encode(self, options, pb_options, allocator);
-        }
-
-        /// This method is used by std.json
-        /// internally for deserialization. DO NOT RENAME!
-        pub fn jsonParse(
-            allocator: std.mem.Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) !@This() {
-            return protobuf.json.parse(@This(), allocator, source, options);
-        }
-    };
-
-    pub const Ack = struct {
-        recv_next_index: u64 = 0,
-
-        pub const _desc_table = .{
-            .recv_next_index = fd(1, .{ .scalar = .uint64 }),
-        };
-
-        /// Encodes the message to the writer
-        /// The allocator is used to generate submessages internally.
-        /// Hence, an ArenaAllocator is a preferred choice if allocations are a bottleneck.
-        pub fn encode(
-            self: @This(),
-            writer: *std.Io.Writer,
-            allocator: std.mem.Allocator,
-        ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
-            return protobuf.encode(writer, allocator, self);
-        }
-
-        /// Decodes the message from the bytes read from the reader.
-        pub fn decode(
-            reader: *std.Io.Reader,
-            allocator: std.mem.Allocator,
-        ) (protobuf.DecodingError || std.Io.Reader.Error || std.mem.Allocator.Error)!@This() {
-            return protobuf.decode(@This(), reader, allocator);
-        }
-
-        /// Deinitializes and frees the memory associated with the message.
-        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            return protobuf.deinit(allocator, self);
-        }
-
-        /// Duplicates the message.
-        pub fn dupe(self: @This(), allocator: std.mem.Allocator) std.mem.Allocator.Error!@This() {
-            return protobuf.dupe(@This(), self, allocator);
-        }
-
-        /// Decodes the message from the JSON string.
-        pub fn jsonDecode(
-            input: []const u8,
-            options: std.json.ParseOptions,
-            allocator: std.mem.Allocator,
-        ) !std.json.Parsed(@This()) {
-            return protobuf.json.decode(@This(), input, options, allocator);
-        }
-
-        /// Encodes the message to a JSON string.
-        pub fn jsonEncode(
-            self: @This(),
-            options: std.json.Stringify.Options,
-            pb_options: protobuf.json.Options,
-            allocator: std.mem.Allocator,
-        ) ![]const u8 {
-            return protobuf.json.encode(self, options, pb_options, allocator);
-        }
-
-        /// This method is used by std.json
-        /// internally for deserialization. DO NOT RENAME!
-        pub fn jsonParse(
-            allocator: std.mem.Allocator,
-            source: anytype,
-            options: std.json.ParseOptions,
-        ) !@This() {
-            return protobuf.json.parse(@This(), allocator, source, options);
-        }
+        .item = fd(null, .{ .oneof = item_union }),
     };
 
     /// Encodes the message to the writer
@@ -2488,10 +2206,11 @@ pub const DaemonTunnelItem = struct {
         }
     };
 
-    /// One logical stream envelope inside the daemon-to-daemon SSH tunnel. The shared SSH
-    /// connection cannot expose per-stream fd EOF/reset/backpressure, so stream
-    /// lifecycle and mux credit live here. Opening a stream grants both sides the
-    /// implementation default initial credit; WindowUpdate extends that credit.
+    /// One logical stream envelope inside the daemon-to-daemon SSH tunnel. The
+    /// shared SSH connection cannot expose per-stream fd EOF/reset/backpressure, so
+    /// stream lifecycle and mux buffer availability live here. Opening a stream
+    /// grants both sides the implementation default initial capacity; Capacity
+    /// announces additional receive-buffer room.
     pub const MuxEnvelope = struct {
         client_stream_id: u64 = 0,
         message: ?message_union = null,
@@ -2500,7 +2219,7 @@ pub const DaemonTunnelItem = struct {
             open,
             open_ok,
             content,
-            window_update,
+            capacity,
             eof,
             reset,
         };
@@ -2508,14 +2227,14 @@ pub const DaemonTunnelItem = struct {
             open: DaemonTunnelItem.MuxEnvelope.Open,
             open_ok: DaemonTunnelItem.MuxEnvelope.OpenOk,
             content: DaemonTunnelItem.MuxEnvelope.Content,
-            window_update: DaemonTunnelItem.MuxEnvelope.WindowUpdate,
+            capacity: DaemonTunnelItem.MuxEnvelope.Capacity,
             eof: DaemonTunnelItem.MuxEnvelope.Eof,
             reset: DaemonTunnelItem.MuxEnvelope.Reset,
             pub const _desc_table = .{
                 .open = fd(2, .submessage),
                 .open_ok = fd(3, .submessage),
                 .content = fd(4, .submessage),
-                .window_update = fd(5, .submessage),
+                .capacity = fd(5, .submessage),
                 .eof = fd(6, .submessage),
                 .reset = fd(7, .submessage),
             };
@@ -2654,11 +2373,11 @@ pub const DaemonTunnelItem = struct {
             }
         };
 
-        pub const WindowUpdate = struct {
-            credit_bytes: u64 = 0,
+        pub const Capacity = struct {
+            available_bytes: u64 = 0,
 
             pub const _desc_table = .{
-                .credit_bytes = fd(1, .{ .scalar = .uint64 }),
+                .available_bytes = fd(1, .{ .scalar = .uint64 }),
             };
 
             /// Encodes the message to the writer
@@ -2720,7 +2439,8 @@ pub const DaemonTunnelItem = struct {
             }
         };
 
-        /// The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
+        /// A mux routing envelope whose FRAME attachment is one complete
+        /// client_remote_item frame for this logical stream.
         pub const Content = struct {
             pub const _desc_table = .{};
 
@@ -3522,8 +3242,7 @@ pub const DaemonTunnelItem = struct {
     }
 };
 
-/// Ordered terminal-emulator protocol item. It is the typed payload inside
-/// ClientRemoteItem.Payload.item.
+/// Terminal-emulator protocol item.
 pub const TerminalEmulatorItem = struct {
     payload: ?payload_union = null,
 
@@ -4649,17 +4368,20 @@ pub const TerminalEmulatorItem = struct {
     };
 
     /// Remote-terminal-generated terminal bytes for the visible session view.
+    ///
+    /// Self-contained terminal bytes to write to the outer terminal in protocol
+    /// order are carried as the RAW attachment on the client_remote_item frame
+    /// containing this Draw. A Draw must apply and clean up any temporary
+    /// terminal state it uses.
     pub const Draw = struct {
         scrollback_cursor: []const u8 = &.{},
         viewport_offset: ?i32 = null,
-        draw_bytes: []const u8 = &.{},
         visible_client_end_restore_bytes: ?[]const u8 = null,
         app_title_present: ?bool = null,
 
         pub const _desc_table = .{
             .scrollback_cursor = fd(1, .{ .scalar = .bytes }),
             .viewport_offset = fd(2, .{ .scalar = .sint32 }),
-            .draw_bytes = fd(3, .{ .scalar = .bytes }),
             .visible_client_end_restore_bytes = fd(4, .{ .scalar = .bytes }),
             .app_title_present = fd(5, .{ .scalar = .bool }),
         };
@@ -4928,9 +4650,8 @@ pub const TerminalEmulatorItem = struct {
     }
 };
 
-/// Ordered proxy byte-stream item. It is the typed payload inside
-/// ClientRemoteItem.Payload.item. ClientRemoteItem indexes order
-/// proxy items; proxy data and ACKs carry byte cursors for stream resumption.
+/// Proxy byte-stream protocol item. Data and ACKs carry byte cursors for stream
+/// resumption, so there is no separate item index.
 pub const ProxyStreamItem = struct {
     payload: ?payload_union = null,
 
@@ -4951,17 +4672,20 @@ pub const ProxyStreamItem = struct {
         .payload = fd(null, .{ .oneof = payload_union }),
     };
 
-    /// Proxy byte-stream open details carried by ClientRemoteEnvelope.Open or
-    /// MuxEnvelope.Open.
-    pub const Open = struct {
+    /// Proxy byte-stream resume request carried by ClientRemoteEnvelope.Open or
+    /// MuxEnvelope.Open. recv_next_byte=0 starts a fresh stream; higher values ask
+    /// the peer to replay from that byte cursor.
+    pub const Resume = struct {
         proxy_guid: []const u8 = &.{},
         proxy_host: []const u8 = &.{},
         proxy_port: u32 = 0,
+        recv_next_byte: u64 = 0,
 
         pub const _desc_table = .{
             .proxy_guid = fd(1, .{ .scalar = .string }),
             .proxy_host = fd(2, .{ .scalar = .string }),
             .proxy_port = fd(3, .{ .scalar = .uint32 }),
+            .recv_next_byte = fd(4, .{ .scalar = .uint64 }),
         };
 
         /// Encodes the message to the writer
@@ -5028,11 +4752,9 @@ pub const ProxyStreamItem = struct {
     /// exactly at that cursor.
     pub const Data = struct {
         offset: u64 = 0,
-        chunk: []const u8 = &.{},
 
         pub const _desc_table = .{
             .offset = fd(1, .{ .scalar = .uint64 }),
-            .chunk = fd(2, .{ .scalar = .bytes }),
         };
 
         /// Encodes the message to the writer
@@ -5094,8 +4816,7 @@ pub const ProxyStreamItem = struct {
         }
     };
 
-    /// First byte not yet delivered to the local sink. This is intentionally a
-    /// byte cursor, not a ClientRemoteItem payload index.
+    /// First byte not yet delivered to the local sink.
     pub const Ack = struct {
         recv_next_byte: u64 = 0,
 

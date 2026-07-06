@@ -3,7 +3,7 @@
 //
 //   4-byte big-endian length
 //   protobuf Frame message of that length
-//   optional raw bytes declared by Frame.attached
+//   optional raw bytes declared by Frame.attachment
 //
 // The protocol code here is pure frame encoding/decoding. Dispatcher-owned
 // Source/Sink code and foreground setup helpers decide how those bytes move
@@ -26,6 +26,7 @@ pub const MessageType = enum {
     client_daemon,
     client_remote,
     daemon_tunnel,
+    client_remote_item,
 };
 
 pub fn helloMessageType(message: anytype) MessageType {
@@ -41,9 +42,11 @@ pub const frame_header_len = 4;
 
 pub const OwnedFrame = struct {
     message_type: MessageType,
-    // Structured protobuf message bytes for `message_type`. Attached bytes are
-    // uninterpreted bytes that follow the protobuf Frame message on the wire.
+    // Structured protobuf message bytes for `message_type`. Attachment bytes
+    // follow the protobuf Frame message on the wire; `attachment_kind` defines
+    // whether those bytes are raw data, a nested frame, or an fd marker.
     payload: []u8,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []u8 = &.{},
     fd: ?c.fd_t = null,
 
@@ -64,18 +67,18 @@ pub const OwnedFrame = struct {
     }
 };
 
-pub const AttachedFrameOptions = struct {
+pub const FrameAttachmentOptions = struct {
     message_type: MessageType,
     payload: []const u8,
-    attached_kind: pb.Frame.Attached.Kind = .RAW,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []const u8 = &.{},
 };
 
 const MessagePayloadOptions = struct {
     message_type: MessageType,
     payload: []const u8,
-    attached_bytes_len: usize = 0,
-    attached_kind: pb.Frame.Attached.Kind = .RAW,
+    bytes_len: usize = 0,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
 };
 
 pub fn encodePayload(allocator: std.mem.Allocator, message: anytype) ![]u8 {
@@ -91,15 +94,15 @@ pub fn decodePayload(comptime T: type, allocator: std.mem.Allocator, payload: []
 }
 
 pub fn encodeFrame(allocator: std.mem.Allocator, message_type: MessageType, payload: []const u8) ![]u8 {
-    return encodeFrameWithAttachedKindAndBytes(allocator, .{
+    return encodeFrameWithAttachment(allocator, .{
         .message_type = message_type,
         .payload = payload,
     });
 }
 
-pub fn encodeFrameWithAttachedKindAndBytes(
+pub fn encodeFrameWithAttachment(
     allocator: std.mem.Allocator,
-    options: AttachedFrameOptions,
+    options: FrameAttachmentOptions,
 ) ![]u8 {
     // The length prefix covers the protobuf message. Attached raw bytes follow
     // that message, and SCM_RIGHTS uses a one-byte attached marker so the
@@ -107,8 +110,8 @@ pub fn encodeFrameWithAttachedKindAndBytes(
     const message = try encodeMessagePayload(allocator, .{
         .message_type = options.message_type,
         .payload = options.payload,
-        .attached_bytes_len = options.attached_bytes.len,
-        .attached_kind = options.attached_kind,
+        .bytes_len = options.attached_bytes.len,
+        .attachment_kind = options.attachment_kind,
     });
     defer allocator.free(message);
     if (message.len > std.math.maxInt(u32)) return error.FrameTooLarge;
@@ -140,10 +143,10 @@ pub fn encodeScmRightsCarrierFrame(
     payload: []const u8,
 ) !ScmRightsCarrierFrame {
     const marker = [_]u8{0};
-    const bytes = try encodeFrameWithAttachedKindAndBytes(allocator, .{
+    const bytes = try encodeFrameWithAttachment(allocator, .{
         .message_type = message_type,
         .payload = payload,
-        .attached_kind = pb.Frame.Attached.Kind.SCM_RIGHTS,
+        .attachment_kind = pb.Frame.Attachment.Kind.SCM_RIGHTS,
         .attached_bytes = &marker,
     });
     errdefer allocator.free(bytes);
@@ -163,10 +166,40 @@ pub fn messageLenFromHeader(header: *const [frame_header_len]u8) usize {
     return @intCast(readU32(header));
 }
 
+pub fn decodeFrameBytesAlloc(allocator: std.mem.Allocator, bytes: []const u8) !OwnedFrame {
+    if (bytes.len < frame_header_len) return error.TruncatedFrame;
+    var header: [frame_header_len]u8 = undefined;
+    @memcpy(&header, bytes[0..frame_header_len]);
+    const message_len = messageLenFromHeader(&header);
+    if (message_len == 0) return error.UnknownFrame;
+
+    const message_start = frame_header_len;
+    const message_end = message_start + message_len;
+    if (message_end > bytes.len) return error.TruncatedFrame;
+
+    var decoded = try decodeMessageEnvelopeAlloc(allocator, bytes[message_start..message_end]);
+    errdefer decoded.frame.deinit(allocator);
+
+    const attached_start = message_end;
+    const attached_end = attached_start + decoded.bytes_len;
+    if (attached_end != bytes.len) return error.InvalidFrame;
+
+    switch (decoded.attachment_kind) {
+        .RAW, .FRAME => {
+            if (decoded.bytes_len != 0) {
+                decoded.frame.attached_bytes = try allocator.dupe(u8, bytes[attached_start..attached_end]);
+            }
+            return decoded.frame;
+        },
+        .SCM_RIGHTS => return error.InvalidFrame,
+        _ => return error.InvalidFrame,
+    }
+}
+
 pub const DecodedMessageEnvelope = struct {
     frame: OwnedFrame,
-    attached_bytes_len: usize = 0,
-    attached_kind: pb.Frame.Attached.Kind = .RAW,
+    bytes_len: usize = 0,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
 };
 
 /// Decode only the protobuf message portion of a frame. Attached raw bytes and
@@ -180,32 +213,38 @@ pub fn decodeMessageEnvelopeAlloc(allocator: std.mem.Allocator, message_bytes: [
 
     var frame = try decodePayload(pb.Frame, allocator, message_bytes);
     defer frame.deinit(allocator);
-    const attached = frame.attached orelse pb.Frame.Attached{};
-    const attached_bytes_len: usize = @intCast(attached.attached_bytes_len);
-    if (attached_bytes_len == 0 and attached.kind != .RAW) return error.InvalidFrame;
+    const attached = frame.attachment orelse pb.Frame.Attachment{};
+    const bytes_len: usize = @intCast(attached.bytes_len);
+    if (bytes_len == 0 and attached.kind != .RAW) return error.InvalidFrame;
 
-    const decoded = switch (frame.payload orelse return error.UnknownFrame) {
+    var decoded = switch (frame.payload orelse return error.UnknownFrame) {
         .@"error" => |message| DecodedMessageEnvelope{
             .frame = try ownedFrameFromMessage(allocator, .error_message, message),
-            .attached_bytes_len = attached_bytes_len,
-            .attached_kind = attached.kind,
+            .bytes_len = bytes_len,
+            .attachment_kind = attached.kind,
         },
         .client_daemon => |message| DecodedMessageEnvelope{
             .frame = try ownedFrameFromMessage(allocator, .client_daemon, message),
-            .attached_bytes_len = attached_bytes_len,
-            .attached_kind = attached.kind,
+            .bytes_len = bytes_len,
+            .attachment_kind = attached.kind,
         },
         .client_remote => |message| DecodedMessageEnvelope{
             .frame = try ownedFrameFromMessage(allocator, .client_remote, message),
-            .attached_bytes_len = attached_bytes_len,
-            .attached_kind = attached.kind,
+            .bytes_len = bytes_len,
+            .attachment_kind = attached.kind,
         },
         .daemon_tunnel => |message| DecodedMessageEnvelope{
             .frame = try ownedFrameFromMessage(allocator, .daemon_tunnel, message),
-            .attached_bytes_len = attached_bytes_len,
-            .attached_kind = attached.kind,
+            .bytes_len = bytes_len,
+            .attachment_kind = attached.kind,
+        },
+        .client_remote_item => |message| DecodedMessageEnvelope{
+            .frame = try ownedFrameFromMessage(allocator, .client_remote_item, message),
+            .bytes_len = bytes_len,
+            .attachment_kind = attached.kind,
         },
     };
+    decoded.frame.attachment_kind = attached.kind;
     return decoded;
 }
 
@@ -251,22 +290,22 @@ fn encodeMessagePayload(
 ) ![]u8 {
     return switch (options.message_type) {
         .hello_request => blk: {
-            if (options.attached_bytes_len != 0) return error.AttachedBytesUnsupported;
-            if (options.attached_kind != .RAW) return error.ScmUnsupported;
+            if (options.bytes_len != 0) return error.AttachedBytesUnsupported;
+            if (options.attachment_kind != .RAW) return error.ScmUnsupported;
             var message = try decodePayload(hpb.HelloRequest, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, hpb.HelloFrame{ .payload = .{ .hello_request = message } });
         },
         .hello_ok => blk: {
-            if (options.attached_bytes_len != 0) return error.AttachedBytesUnsupported;
-            if (options.attached_kind != .RAW) return error.ScmUnsupported;
+            if (options.bytes_len != 0) return error.AttachedBytesUnsupported;
+            if (options.attachment_kind != .RAW) return error.ScmUnsupported;
             var message = try decodePayload(hpb.HelloOk, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, hpb.HelloFrame{ .payload = .{ .hello_ok = message } });
         },
         .hello_error => blk: {
-            if (options.attached_bytes_len != 0) return error.AttachedBytesUnsupported;
-            if (options.attached_kind != .RAW) return error.ScmUnsupported;
+            if (options.bytes_len != 0) return error.AttachedBytesUnsupported;
+            if (options.attachment_kind != .RAW) return error.ScmUnsupported;
             var message = try decodePayload(hpb.Error, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, hpb.HelloFrame{ .payload = .{ .hello_error = message } });
@@ -275,7 +314,7 @@ fn encodeMessagePayload(
             var message = try decodePayload(hpb.Error, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, pb.Frame{
-                .attached = try optionalAttached(options.attached_bytes_len, options.attached_kind),
+                .attachment = try optionalAttachment(options.bytes_len, options.attachment_kind),
                 .payload = .{ .@"error" = message },
             });
         },
@@ -283,7 +322,7 @@ fn encodeMessagePayload(
             var message = try decodePayload(pb.ClientDaemonItem, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, pb.Frame{
-                .attached = try optionalAttached(options.attached_bytes_len, options.attached_kind),
+                .attachment = try optionalAttachment(options.bytes_len, options.attachment_kind),
                 .payload = .{ .client_daemon = message },
             });
         },
@@ -291,7 +330,7 @@ fn encodeMessagePayload(
             var message = try decodePayload(pb.ClientRemoteEnvelope, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, pb.Frame{
-                .attached = try optionalAttached(options.attached_bytes_len, options.attached_kind),
+                .attachment = try optionalAttachment(options.bytes_len, options.attachment_kind),
                 .payload = .{ .client_remote = message },
             });
         },
@@ -299,21 +338,29 @@ fn encodeMessagePayload(
             var message = try decodePayload(pb.DaemonTunnelItem, allocator, options.payload);
             defer message.deinit(allocator);
             break :blk encodePayload(allocator, pb.Frame{
-                .attached = try optionalAttached(options.attached_bytes_len, options.attached_kind),
+                .attachment = try optionalAttachment(options.bytes_len, options.attachment_kind),
                 .payload = .{ .daemon_tunnel = message },
+            });
+        },
+        .client_remote_item => blk: {
+            var message = try decodePayload(pb.ClientRemoteItem, allocator, options.payload);
+            defer message.deinit(allocator);
+            break :blk encodePayload(allocator, pb.Frame{
+                .attachment = try optionalAttachment(options.bytes_len, options.attachment_kind),
+                .payload = .{ .client_remote_item = message },
             });
         },
     };
 }
 
-fn optionalAttached(attached_bytes_len: usize, attached_kind: pb.Frame.Attached.Kind) !?pb.Frame.Attached {
-    if (attached_bytes_len == 0) {
-        if (attached_kind != .RAW) return error.InvalidFrame;
+fn optionalAttachment(bytes_len: usize, attachment_kind: pb.Frame.Attachment.Kind) !?pb.Frame.Attachment {
+    if (bytes_len == 0) {
+        if (attachment_kind != .RAW) return error.InvalidFrame;
         return null;
     }
     return .{
-        .attached_bytes_len = @intCast(attached_bytes_len),
-        .kind = attached_kind,
+        .bytes_len = @intCast(bytes_len),
+        .kind = attachment_kind,
     };
 }
 
@@ -335,7 +382,6 @@ test "generated protobuf payload round trip" {
     const original = pb.TerminalEmulatorItem.Draw{
         .scrollback_cursor = "opaque-cursor",
         .viewport_offset = 4,
-        .draw_bytes = "sessh",
     };
     const encoded = try encodePayload(std.testing.allocator, original);
     defer std.testing.allocator.free(encoded);
@@ -344,7 +390,6 @@ test "generated protobuf payload round trip" {
     defer decoded.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("opaque-cursor", decoded.scrollback_cursor);
     try std.testing.expectEqual(@as(?i32, 4), decoded.viewport_offset);
-    try std.testing.expectEqualStrings("sessh", decoded.draw_bytes);
 }
 
 test "protobuf frame container round trip" {
@@ -353,17 +398,20 @@ test "protobuf frame container round trip" {
         .message = .{ .content = .{} },
     });
     defer std.testing.allocator.free(payload);
-    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
-        .message = .{ .payload = .{
-            .index = 0,
-            .item = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } },
-        } },
+    const item_payload = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
+        .item = .{ .terminal_emulator = .{ .payload = .{ .input_ack = .{ .input_seq = 42 } } } },
     });
-    defer std.testing.allocator.free(attached);
-    const frame_bytes = try encodeFrameWithAttachedKindAndBytes(std.testing.allocator, .{
+    defer std.testing.allocator.free(item_payload);
+    const nested_frame = try encodeFrameWithAttachment(std.testing.allocator, .{
+        .message_type = .client_remote_item,
+        .payload = item_payload,
+    });
+    defer std.testing.allocator.free(nested_frame);
+    const frame_bytes = try encodeFrameWithAttachment(std.testing.allocator, .{
         .message_type = .client_remote,
         .payload = payload,
-        .attached_bytes = attached,
+        .attachment_kind = .FRAME,
+        .attached_bytes = nested_frame,
     });
     defer std.testing.allocator.free(frame_bytes);
 
@@ -374,7 +422,8 @@ test "protobuf frame container round trip" {
     var frame = try test_helpers.readFrameForTest(std.testing.allocator, pipe[0]);
     defer frame.deinit(std.testing.allocator);
     try std.testing.expectEqual(MessageType.client_remote, frame.message_type);
-    try std.testing.expectEqual(attached.len, frame.attached_bytes.len);
+    try std.testing.expectEqual(pb.Frame.Attachment.Kind.FRAME, frame.attachment_kind);
+    try std.testing.expectEqual(nested_frame.len, frame.attached_bytes.len);
 
     var envelope = try decodePayload(pb.ClientRemoteEnvelope, std.testing.allocator, frame.payload);
     defer envelope.deinit(std.testing.allocator);
@@ -383,13 +432,12 @@ test "protobuf frame container round trip" {
         else => return error.UnexpectedClientRemotePayload,
     }
 
-    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, frame.attached_bytes);
+    var nested = try decodeFrameBytesAlloc(std.testing.allocator, frame.attached_bytes);
+    defer nested.deinit(std.testing.allocator);
+    try std.testing.expectEqual(MessageType.client_remote_item, nested.message_type);
+    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, nested.payload);
     defer stream.deinit(std.testing.allocator);
-    const payload_message = switch (stream.message orelse return error.MissingClientRemotePayload) {
-        .payload => |stream_payload| stream_payload,
-        else => return error.UnexpectedClientRemotePayload,
-    };
-    const item = payload_message.item orelse return error.MissingClientRemotePayload;
+    const item = stream.item orelse return error.MissingClientRemotePayload;
     switch (item) {
         .terminal_emulator => |terminal_emulator| switch (terminal_emulator.payload orelse return error.MissingTerminalEmulatorPayload) {
             .input_ack => |ack| try std.testing.expectEqual(@as(u64, 42), ack.input_seq),
@@ -399,7 +447,7 @@ test "protobuf frame container round trip" {
     }
 }
 
-test "mux envelope frame preserves stream id index and proxy payload" {
+test "mux envelope frame preserves stream id and proxy byte offset payload" {
     const blocking = core_blocking.fromTest();
     const payload = try encodePayload(std.testing.allocator, pb.DaemonTunnelItem{
         .payload = .{ .mux_envelope = .{
@@ -408,21 +456,24 @@ test "mux envelope frame preserves stream id index and proxy payload" {
         } },
     });
     defer std.testing.allocator.free(payload);
-    const attached = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
-        .message = .{ .payload = .{
-            .index = 42,
-            .item = .{ .proxy = .{ .payload = .{ .data = .{
-                .offset = 19,
-                .chunk = "hello",
-            } } } },
-        } },
+    const item_payload = try encodePayload(std.testing.allocator, pb.ClientRemoteItem{
+        .item = .{ .proxy = .{ .payload = .{ .data = .{
+            .offset = 19,
+        } } } },
     });
-    defer std.testing.allocator.free(attached);
+    defer std.testing.allocator.free(item_payload);
+    const nested_frame = try encodeFrameWithAttachment(std.testing.allocator, .{
+        .message_type = .client_remote_item,
+        .payload = item_payload,
+        .attached_bytes = "hello",
+    });
+    defer std.testing.allocator.free(nested_frame);
 
-    const frame_bytes = try encodeFrameWithAttachedKindAndBytes(std.testing.allocator, .{
+    const frame_bytes = try encodeFrameWithAttachment(std.testing.allocator, .{
         .message_type = .daemon_tunnel,
         .payload = payload,
-        .attached_bytes = attached,
+        .attachment_kind = .FRAME,
+        .attached_bytes = nested_frame,
     });
     defer std.testing.allocator.free(frame_bytes);
 
@@ -433,7 +484,8 @@ test "mux envelope frame preserves stream id index and proxy payload" {
     var frame = try test_helpers.readFrameForTest(std.testing.allocator, pipe[0]);
     defer frame.deinit(std.testing.allocator);
     try std.testing.expectEqual(MessageType.daemon_tunnel, frame.message_type);
-    try std.testing.expectEqual(attached.len, frame.attached_bytes.len);
+    try std.testing.expectEqual(pb.Frame.Attachment.Kind.FRAME, frame.attachment_kind);
+    try std.testing.expectEqual(nested_frame.len, frame.attached_bytes.len);
 
     var daemon_tunnel = try decodePayload(pb.DaemonTunnelItem, std.testing.allocator, frame.payload);
     defer daemon_tunnel.deinit(std.testing.allocator);
@@ -448,29 +500,22 @@ test "mux envelope frame preserves stream id index and proxy payload" {
         .content => {},
         else => return error.UnexpectedMuxMessage,
     }
-    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, frame.attached_bytes);
+    var nested = try decodeFrameBytesAlloc(std.testing.allocator, frame.attached_bytes);
+    defer nested.deinit(std.testing.allocator);
+    try std.testing.expectEqual(MessageType.client_remote_item, nested.message_type);
+    var stream = try decodePayload(pb.ClientRemoteItem, std.testing.allocator, nested.payload);
     defer stream.deinit(std.testing.allocator);
-    const message = stream.message orelse return error.MissingMuxMessage;
-    switch (message) {
-        .payload => |mux_payload| {
-            try std.testing.expectEqual(@as(u64, 42), mux_payload.index);
-            const item = mux_payload.item orelse return error.MissingMuxPayloadItem;
-            switch (item) {
-                .proxy => |proxy_item| {
-                    const proxy_payload = proxy_item.payload orelse return error.MissingProxyPayload;
-                    switch (proxy_payload) {
-                        .data => |data| {
-                            try std.testing.expectEqual(@as(u64, 19), data.offset);
-                            try std.testing.expectEqualStrings("hello", data.chunk);
-                        },
-                        else => return error.UnexpectedProxyPayload,
-                    }
-                },
-                else => return error.UnexpectedMuxPayloadItem,
+    switch (stream.item orelse return error.MissingMuxPayloadItem) {
+        .proxy => |proxy_item| {
+            const proxy_payload = proxy_item.payload orelse return error.MissingProxyPayload;
+            switch (proxy_payload) {
+                .data => |data| try std.testing.expectEqual(@as(u64, 19), data.offset),
+                else => return error.UnexpectedProxyPayload,
             }
         },
-        else => return error.UnexpectedMuxMessage,
+        else => return error.UnexpectedMuxPayloadItem,
     }
+    try std.testing.expectEqualStrings("hello", nested.attached_bytes);
 }
 
 test "protobuf frame container preserves attached bytes appendix" {
@@ -479,7 +524,7 @@ test "protobuf frame container preserves attached bytes appendix" {
         .payload = .{ .log_request = .{} },
     });
     defer std.testing.allocator.free(payload);
-    const frame_bytes = try encodeFrameWithAttachedKindAndBytes(std.testing.allocator, .{
+    const frame_bytes = try encodeFrameWithAttachment(std.testing.allocator, .{
         .message_type = .client_daemon,
         .payload = payload,
         .attached_bytes = "attached-bytes",

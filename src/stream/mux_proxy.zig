@@ -28,8 +28,6 @@ pub const ProxyMuxWorkerOutput = enum {
 pub const ProxyMuxStream = struct {
     stream_id: u64,
     endpoint: worker_endpoint.Endpoint = .{},
-    inbound_next_index: u64 = 0,
-    outbound_next_index: u64 = 0,
     // Worker socket EOF is a transport event. Logical proxy EOF/reset must be
     // expressed before that socket disappears, so close handling can distinguish
     // normal teardown from an unexpected worker loss.
@@ -104,21 +102,22 @@ pub fn handleProxyMuxEnvelope(
     switch (message) {
         .open => |open| {
             const request = open.request orelse return error.StreamUnexpectedFrame;
-            const proxy_open = switch (request.payload orelse return error.StreamUnexpectedFrame) {
+            const proxy_resume = switch (request.payload orelse return error.StreamUnexpectedFrame) {
                 .proxy => |value| value,
                 else => return error.StreamUnexpectedFrame,
             };
-            try handleProxyMuxOpen(ctx, stream_id, proxy_open);
+            try handleProxyMuxOpen(ctx, stream_id, proxy_resume);
         },
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentItem(ctx.allocator, frame);
-            defer stream.deinit(ctx.allocator);
-            switch (stream.message orelse return error.StreamUnexpectedFrame) {
-                .payload => |payload| try handleProxyMuxPayload(ctx, stream_id, payload),
-                .@"resume", .resume_ok, .ack => {},
-            }
+            var content = try protocol.decodeMuxEnvelopeContent(ctx.allocator, frame);
+            defer content.deinit(ctx.allocator);
+            const proxy_item = switch (content.item.item orelse return error.StreamUnexpectedFrame) {
+                .proxy => |value| value,
+                else => return error.StreamUnexpectedFrame,
+            };
+            try handleProxyMuxContentFrame(ctx, stream_id, proxy_item, frame);
         },
-        .open_ok, .window_update => {},
+        .open_ok, .capacity => {},
         .eof => try forwardProxyMuxEofToProxyRemote(ctx, stream_id),
         .reset => |reset| try forwardProxyMuxResetToProxyRemote(ctx, stream_id, reset),
     }
@@ -127,55 +126,58 @@ pub fn handleProxyMuxEnvelope(
 pub fn handleProxyMuxOpen(
     ctx: ProxyMuxContext,
     stream_id: u64,
-    request: pb.ProxyStreamItem.Open,
+    resume_request: pb.ProxyStreamItem.Resume,
 ) !void {
     const streams = ctx.streams;
     if (findProxyMuxStreamIndex(streams, stream_id) != null) return;
     try streams.append(ctx.allocator, .{
         .stream_id = stream_id,
     });
-    try handleProxyMuxPayloadOpen(ctx, stream_id, request);
+    try handleProxyMuxPayloadOpen(ctx, stream_id, resume_request);
 }
 
 // Forward proxy content inside a daemon mux frame. The envelope open already
 // starts/connects the remote worker; data and ack frames are remapped onto the
 // worker's fixed internal stream id.
-fn handleProxyMuxPayload(
+fn handleProxyMuxContentFrame(
     ctx: ProxyMuxContext,
     stream_id: u64,
-    payload: pb.ClientRemoteItem.Payload,
+    proxy_item: pb.ProxyStreamItem,
+    frame: *const protocol.OwnedFrame,
 ) !void {
-    const proxy_item = switch (payload.item orelse return error.StreamUnexpectedFrame) {
-        .proxy => |proxy| proxy,
-        else => return error.StreamUnexpectedFrame,
+    if (frame.attachment_kind != .FRAME or frame.attached_bytes.len == 0) return error.StreamUnexpectedFrame;
+    _ = proxy_item.payload orelse return error.StreamUnexpectedFrame;
+    const index = findProxyMuxStreamIndex(ctx.streams, stream_id) orelse return error.StreamUnexpectedFrame;
+    if (!ctx.streams.items[index].endpoint.active()) return error.StreamUnexpectedFrame;
+    ctx.streams.items[index].endpoint.writeEncodedFrameBytes(frame.attached_bytes) catch |err| switch (err) {
+        error.WorkerEndpointWriterMissing => return error.ProxyProcessWriterMissing,
+        else => return err,
     };
-    const proxy_payload = proxy_item.payload orelse return error.StreamUnexpectedFrame;
-    switch (proxy_payload) {
-        .data => try forwardProxyMuxPayloadToProxyRemote(ctx, stream_id, payload.index, proxy_item),
-        .ack => try forwardProxyMuxPayloadToProxyRemote(ctx, stream_id, payload.index, proxy_item),
+    if (ctx.daemon_dispatcher != null) {
+        _ = try drainProxyProcessWrites(&ctx.streams.items[index]);
     }
 }
 
 fn handleProxyMuxPayloadOpen(
     ctx: ProxyMuxContext,
     stream_id: u64,
-    request: pb.ProxyStreamItem.Open,
+    resume_request: pb.ProxyStreamItem.Resume,
 ) !void {
-    // A proxy open binds a mux stream to a remote proxy worker. After this
-    // point daemon-tunnel stream ids and worker-local stream ids differ. The
-    // daemon records the worker identity for cleanup and remaps later frames
-    // through the recorded endpoint.
+    // A mux open carrying a proxy resume binds the stream to a remote proxy
+    // worker. After this point daemon-tunnel stream ids and worker-local stream
+    // ids differ. The daemon records the worker identity for cleanup and remaps
+    // later frames through the recorded endpoint.
     const index = findProxyMuxStreamIndex(ctx.streams, stream_id) orelse return error.StreamUnexpectedFrame;
     if (ctx.streams.items[index].endpoint.active()) return;
-    if (!guid_ref.isValidProxyGuid(request.proxy_guid)) return error.InvalidStreamGuid;
-    if (request.proxy_port == 0 or request.proxy_port > std.math.maxInt(u16)) return error.InvalidStreamArgs;
+    if (!guid_ref.isValidProxyGuid(resume_request.proxy_guid)) return error.InvalidStreamGuid;
+    if (resume_request.proxy_port == 0 or resume_request.proxy_port > std.math.maxInt(u16)) return error.InvalidStreamArgs;
 
     const remote_process = try proxy_remote.connectOrStart(.{
         .allocator = ctx.allocator,
         .exe = ctx.exe,
-        .guid = request.proxy_guid,
-        .proxy_host = request.proxy_host,
-        .proxy_port = @intCast(request.proxy_port),
+        .guid = resume_request.proxy_guid,
+        .proxy_host = resume_request.proxy_host,
+        .proxy_port = @intCast(resume_request.proxy_port),
     });
     var process_fd = core_fds.OwnedFd.init(try proxy_remote.connectStarted(remote_process));
     defer process_fd.deinit();
@@ -187,7 +189,10 @@ fn handleProxyMuxPayloadOpen(
     if (ctx.daemon_dispatcher) |d| {
         try ctx.streams.items[index].endpoint.initIo(d, ctx.allocator);
     }
-    const canonical = try guid_ref.canonicalProxyGuid(ctx.allocator, request.proxy_guid);
+    if (resume_request.recv_next_byte != 0) {
+        try queueProxyProcessItem(ctx.allocator, &ctx.streams.items[index], protocol.proxyStreamAckItem(resume_request.recv_next_byte), &.{});
+    }
+    const canonical = try guid_ref.canonicalProxyGuid(ctx.allocator, resume_request.proxy_guid);
     defer ctx.allocator.free(canonical);
     try ctx.streams.items[index].proxy_guid.set(canonical);
     try frame_sink_writer.writeDaemonTunnelPayload(ctx.mux_writer, .{ .remote_process_started = .{
@@ -226,27 +231,6 @@ fn forwardProxyMuxResetToProxyRemote(
     }
 }
 
-fn forwardProxyMuxPayloadToProxyRemote(
-    ctx: ProxyMuxContext,
-    stream_id: u64,
-    payload_index: u64,
-    item: pb.ProxyStreamItem,
-) !void {
-    const index = findProxyMuxStreamIndex(ctx.streams, stream_id) orelse return error.StreamUnexpectedFrame;
-    if (!ctx.streams.items[index].endpoint.active()) return error.StreamUnexpectedFrame;
-    if (payload_index < ctx.streams.items[index].inbound_next_index) {
-        try queueProxyMuxItem(ctx.mux_writer, stream_id, protocol.clientRemoteItemAck(ctx.streams.items[index].inbound_next_index));
-        return;
-    }
-    if (payload_index > ctx.streams.items[index].inbound_next_index) return error.StreamOffsetGap;
-    try queueProxyProcessItem(ctx.allocator, &ctx.streams.items[index], item);
-    if (ctx.daemon_dispatcher != null) {
-        _ = try drainProxyProcessWrites(&ctx.streams.items[index]);
-    }
-    ctx.streams.items[index].inbound_next_index +|= 1;
-    try queueProxyMuxItem(ctx.mux_writer, stream_id, protocol.clientRemoteItemAck(ctx.streams.items[index].inbound_next_index));
-}
-
 pub const ForwardProxyRemoteFrameToMuxOptions = struct {
     allocator: std.mem.Allocator,
     mux_writer: dispatcher.FrameSink,
@@ -259,27 +243,34 @@ pub fn forwardProxyRemoteFrameToMux(options: ForwardProxyRemoteFrameToMuxOptions
     const mux_writer = options.mux_writer;
     const stream = options.stream;
     const frame = options.frame;
+    if (frame.message_type == .client_remote_item) {
+        var content = try protocol.decodeClientRemoteContent(allocator, frame);
+        defer content.deinit(allocator);
+        const proxy_item = switch (content.item.item orelse return error.StreamUnexpectedFrame) {
+            .proxy => |proxy| proxy,
+            else => return error.StreamUnexpectedFrame,
+        };
+        _ = proxy_item;
+        const content_frame = try protocol.encodeClientRemoteContentFrame(allocator, frame);
+        defer allocator.free(content_frame);
+        try queueProxyMuxContentFrame(mux_writer, stream.stream_id, content_frame);
+        return true;
+    }
     if (frame.message_type != .client_remote) return error.StreamUnexpectedFrame;
     var envelope = try protocol.decodeClientRemoteEnvelope(allocator, frame.payload);
     defer envelope.deinit(allocator);
     switch (envelope.message orelse return error.StreamUnexpectedFrame) {
         .content => {
-            var stream_frame = try protocol.decodeClientRemoteItem(allocator, frame.attached_bytes);
-            defer stream_frame.deinit(allocator);
-            switch (stream_frame.message orelse return error.StreamUnexpectedFrame) {
-                .payload => |payload| {
-                    const proxy_item = switch (payload.item orelse return error.StreamUnexpectedFrame) {
-                        .proxy => |proxy| proxy,
-                        else => return error.StreamUnexpectedFrame,
-                    };
-                    try queueProxyMuxItem(mux_writer, stream.stream_id, protocol.clientRemoteItemPayload(
-                        stream.outbound_next_index,
-                        .{ .proxy = proxy_item },
-                    ));
-                    stream.outbound_next_index +|= 1;
-                },
-                .@"resume", .resume_ok, .ack => return error.StreamUnexpectedFrame,
-            }
+            var content = try protocol.decodeClientRemoteContent(allocator, frame);
+            defer content.deinit(allocator);
+            const proxy_item = switch (content.item.item orelse return error.StreamUnexpectedFrame) {
+                .proxy => |proxy| proxy,
+                else => return error.StreamUnexpectedFrame,
+            };
+            _ = proxy_item;
+            const content_frame = try protocol.encodeClientRemoteContentFrame(allocator, frame);
+            defer allocator.free(content_frame);
+            try queueProxyMuxContentFrame(mux_writer, stream.stream_id, content_frame);
         },
         .eof => {
             try queueProxyMuxFrame(mux_writer, protocol.muxEnvelopeEof(stream.stream_id));
@@ -381,12 +372,10 @@ fn queueProxyProcessItem(
     allocator: std.mem.Allocator,
     stream: *ProxyMuxStream,
     item: pb.ProxyStreamItem,
+    attached_bytes: []const u8,
 ) !void {
     _ = allocator;
-    stream.endpoint.writeClientRemoteItem(protocol.clientRemoteItemPayload(
-        stream.inbound_next_index,
-        .{ .proxy = item },
-    )) catch |err| switch (err) {
+    stream.endpoint.writeClientRemoteItemWithRawBytes(protocol.clientRemoteItem(.{ .proxy = item }), attached_bytes) catch |err| switch (err) {
         error.WorkerEndpointWriterMissing => return error.ProxyProcessWriterMissing,
         else => return err,
     };
@@ -402,17 +391,17 @@ fn queueProxyProcessEnvelope(
     };
 }
 
+fn queueProxyMuxContentFrame(
+    mux_writer: dispatcher.FrameSink,
+    stream_id: u64,
+    content_frame: []const u8,
+) !void {
+    try frame_sink_writer.writeMuxEnvelopeContentFrame(mux_writer, stream_id, content_frame);
+}
+
 fn queueProxyMuxFrame(
     mux_writer: dispatcher.FrameSink,
     message: pb.DaemonTunnelItem.MuxEnvelope,
 ) !void {
     try frame_sink_writer.writeMuxEnvelope(mux_writer, message);
-}
-
-fn queueProxyMuxItem(
-    mux_writer: dispatcher.FrameSink,
-    stream_id: u64,
-    stream: pb.ClientRemoteItem,
-) !void {
-    try frame_sink_writer.writeMuxEnvelopeItem(mux_writer, stream_id, stream);
 }

@@ -25,8 +25,6 @@ pub const TerminalMuxStream = struct {
     stream_id: u64,
     endpoint: worker_endpoint.Endpoint = .{},
     session_guid: []u8 = &.{},
-    inbound_next_index: u64 = 0,
-    outbound_next_index: u64 = 0,
     session_ready_logged: bool = false,
     ended: bool = false,
     cleanup_recorded: bool = false,
@@ -122,23 +120,24 @@ pub fn handleTerminalMuxEnvelope(
             };
         },
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentItem(ctx.allocator, frame);
-            defer stream.deinit(ctx.allocator);
-            switch (stream.message orelse return error.UnexpectedFrame) {
-                .payload => |payload| handleTerminalMuxPayload(ctx, stream_id, payload) catch |err| {
-                    try sendTerminalMuxResetForError(.{
-                        .allocator = ctx.allocator,
-                        .mux_writer = ctx.mux_writer,
-                        .stream_id = stream_id,
-                        .code = "STREAM_FAILED",
-                        .err = err,
-                    });
-                    try removeTerminalMuxStream(ctx, stream_id);
-                },
-                .@"resume", .resume_ok, .ack => {},
-            }
+            var content = try protocol.decodeMuxEnvelopeContent(ctx.allocator, frame);
+            defer content.deinit(ctx.allocator);
+            const item = switch (content.item.item orelse return error.UnexpectedFrame) {
+                .terminal_emulator => |value| value,
+                else => return error.UnexpectedFrame,
+            };
+            handleTerminalMuxContentFrame(ctx, stream_id, item, frame) catch |err| {
+                try sendTerminalMuxResetForError(.{
+                    .allocator = ctx.allocator,
+                    .mux_writer = ctx.mux_writer,
+                    .stream_id = stream_id,
+                    .code = "STREAM_FAILED",
+                    .err = err,
+                });
+                try removeTerminalMuxStream(ctx, stream_id);
+            };
         },
-        .open_ok, .window_update => {},
+        .open_ok, .capacity => {},
         .eof => try removeTerminalMuxStream(ctx, stream_id),
         .reset => try removeTerminalMuxStream(ctx, stream_id),
     }
@@ -304,14 +303,13 @@ fn openTerminalMuxStream(
     return process_fd;
 }
 
-// Forward a terminal-emulator payload from the tunnel into the worker endpoint.
-// Payload indices start after the envelope open, so item 0 is the first
-// post-open content item.
-fn handleTerminalMuxPayload(
+fn handleTerminalMuxContentFrame(
     ctx: TerminalMuxContext,
     stream_id: u64,
-    payload: pb.ClientRemoteItem.Payload,
+    te_item: pb.TerminalEmulatorItem,
+    frame: *const protocol.OwnedFrame,
 ) !void {
+    if (frame.attachment_kind != .FRAME or frame.attached_bytes.len == 0) return error.UnexpectedFrame;
     const index = findTerminalMuxStreamIndex(ctx.sessions, stream_id) orelse {
         try sendTerminalMuxReset(.{
             .mux_writer = ctx.mux_writer,
@@ -321,13 +319,8 @@ fn handleTerminalMuxPayload(
         });
         return;
     };
-    const te_item = switch (payload.item orelse return error.UnexpectedFrame) {
-        .terminal_emulator => |terminal_emulator| terminal_emulator,
-        else => return error.UnexpectedFrame,
-    };
     var stream = &ctx.sessions.items[index];
     if (!stream.endpoint.active()) return error.UnexpectedFrame;
-    stream.inbound_next_index = @max(stream.inbound_next_index, payload.index +| 1);
     if (te_item.payload) |te_payload| {
         if (te_payload == .session_hangup_request) {
             daemon_log.infof(
@@ -337,22 +330,16 @@ fn handleTerminalMuxPayload(
             );
         }
     }
-    try queueTerminalWorkerItem(ctx.allocator, stream, payload.index, te_item);
+    stream.endpoint.writeEncodedFrameBytes(frame.attached_bytes) catch |err| switch (err) {
+        error.WorkerEndpointWriterMissing => return error.TerminalWorkerWriterMissing,
+        else => return err,
+    };
     if (ctx.daemon_dispatcher != null) {
         // Queueing is enough for correctness, but an immediate nonblocking
         // flush keeps in-daemon workers responsive even when no other tunnel
         // event is about to wake this mux task.
         _ = try stream.endpoint.drainWrites();
     }
-}
-
-fn queueTerminalWorkerPayload(
-    allocator: std.mem.Allocator,
-    stream: *TerminalMuxStream,
-    index: u64,
-    payload: protocol.TerminalEmulatorPayload,
-) !void {
-    try queueTerminalWorkerItem(allocator, stream, index, .{ .payload = payload });
 }
 
 fn queueTerminalWorkerOpen(
@@ -366,22 +353,6 @@ fn queueTerminalWorkerOpen(
     );
     defer allocator.free(encoded);
     stream.endpoint.writeFrame(.client_remote, encoded) catch |err| switch (err) {
-        error.WorkerEndpointWriterMissing => return error.TerminalWorkerWriterMissing,
-        else => return err,
-    };
-}
-
-fn queueTerminalWorkerItem(
-    allocator: std.mem.Allocator,
-    stream: *TerminalMuxStream,
-    index: u64,
-    item: pb.TerminalEmulatorItem,
-) !void {
-    _ = allocator;
-    stream.endpoint.writeClientRemoteItem(protocol.clientRemoteItemPayload(
-        index,
-        .{ .terminal_emulator = item },
-    )) catch |err| switch (err) {
         error.WorkerEndpointWriterMissing => return error.TerminalWorkerWriterMissing,
         else => return err,
     };
@@ -411,11 +382,16 @@ pub fn forwardTerminalRemoteFrameToMux(options: ForwardTerminalRemoteFrameToMuxO
         });
         return false;
     }
-    if (frame.message_type != .client_remote) return error.UnexpectedFrame;
-    var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(allocator, frame);
-    defer item.deinit(allocator);
-    try sendTerminalMuxPayload(mux_writer, stream, item);
-    stream.outbound_next_index +|= 1;
+    if (frame.message_type != .client_remote and frame.message_type != .client_remote_item) return error.UnexpectedFrame;
+    var content = try protocol.decodeClientRemoteContent(allocator, frame);
+    defer content.deinit(allocator);
+    const item = switch (content.item.item orelse return error.UnexpectedFrame) {
+        .terminal_emulator => |value| value,
+        else => return error.UnexpectedFrame,
+    };
+    const content_frame = try protocol.encodeClientRemoteContentFrame(allocator, frame);
+    defer allocator.free(content_frame);
+    try frame_sink_writer.writeMuxEnvelopeContentFrame(mux_writer, stream.stream_id, content_frame);
     if (item.payload) |item_payload| {
         if (item_payload == .session_ready and !stream.session_ready_logged) {
             stream.session_ready_logged = true;
@@ -476,17 +452,6 @@ fn sendTerminalMuxOpenOk(mux_writer: dispatcher.FrameSink, stream_id: u64) !void
     try frame_sink_writer.writeMuxEnvelope(mux_writer, protocol.muxEnvelopeOpenOk(stream_id));
 }
 
-fn sendTerminalMuxPayload(
-    mux_writer: dispatcher.FrameSink,
-    stream: *const TerminalMuxStream,
-    item: pb.TerminalEmulatorItem,
-) !void {
-    try frame_sink_writer.writeMuxEnvelopeItem(mux_writer, stream.stream_id, protocol.clientRemoteItemPayload(
-        stream.outbound_next_index,
-        .{ .terminal_emulator = item },
-    ));
-}
-
 fn sendTerminalMuxEof(mux_writer: dispatcher.FrameSink, stream_id: u64) !void {
     try frame_sink_writer.writeMuxEnvelope(mux_writer, protocol.muxEnvelopeEof(stream_id));
 }
@@ -537,22 +502,19 @@ fn queueTerminalHangupAndCloseEndpoint(
     if (fd.get() < 0) return;
     defer fd.deinit();
 
-    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
-    defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteItemPayload(
+    const payload = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteItemPayload(0, .{
+        protocol.clientRemoteItem(.{
             .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } },
         }),
     );
-    defer allocator.free(attached);
+    defer allocator.free(payload);
     try one_shot_frame_writer.registerFrameAndClose(.{
         .allocator = allocator,
         .daemon_dispatcher = daemon_dispatcher,
         .fd = fd.get(),
-        .message_type = .client_remote,
+        .message_type = .client_remote_item,
         .payload = payload,
-        .attached_bytes = attached,
     });
     _ = fd.take();
 }
@@ -719,7 +681,7 @@ test "terminal mux startup-failed close queues hangup through dispatcher when av
 
     var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fds[0]);
     defer frame.deinit(std.testing.allocator);
-    try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
+    try std.testing.expectEqual(protocol.MessageType.client_remote_item, frame.message_type);
     var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(std.testing.allocator, &frame);
     defer item.deinit(std.testing.allocator);
     try std.testing.expectEqual(protocol.TerminalEmulatorPayload{ .session_hangup_request = .{} }, item.payload.?);

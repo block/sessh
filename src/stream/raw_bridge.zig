@@ -104,7 +104,7 @@ fn runRawBridgeTask(
     try bridge.right_to_left.readSource();
     bridge.right_to_left.noteSinkProgress();
     try bridge.updateSources(raw_dispatcher);
-    return .pending;
+    return .reschedule;
 }
 
 const RawDirection = struct {
@@ -163,7 +163,7 @@ const RawDirection = struct {
     }
 
     fn noteSinkProgress(self: *RawDirection) void {
-        if (self.sink.takeWriteError() != null) {
+        if (self.sink.sinkError() != null) {
             self.read_closed = true;
             self.write_closed = true;
             return;

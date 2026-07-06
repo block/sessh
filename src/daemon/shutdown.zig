@@ -63,7 +63,7 @@ fn checkDaemonIdle(
     }
 
     task.setTimerAfter(daemon_dispatcher, daemon_idle_check_ms);
-    return .pending;
+    return .reschedule;
 }
 
 const LiveWorkSnapshot = struct {

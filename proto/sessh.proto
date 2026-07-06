@@ -17,21 +17,24 @@ import "sessh_handshake.proto";
 // is older than the oldest protocol it still supports.
 //
 message Frame {
-  message Attached {
+  message Attachment {
     enum Kind {
       RAW = 0;
       SCM_RIGHTS = 1;
+      FRAME = 2;
     }
 
-    // Number of bytes attached immediately after this protobuf frame message
-    // on the wire. RAW bytes are preserved as frame data. SCM_RIGHTS
-    // bytes are marker bytes read with recvmsg so the decoder can collect the
-    // SCM_RIGHTS descriptor attached to them; those marker bytes are discarded.
-    uint32 attached_bytes_len = 1;
+    // Number of bytes attached immediately after this protobuf frame message on
+    // the wire. RAW bytes are preserved as frame data. SCM_RIGHTS bytes are
+    // marker bytes read with recvmsg so the decoder can collect the SCM_RIGHTS
+    // descriptor attached to them; those marker bytes are discarded. FRAME bytes
+    // contain one complete length-prefixed sessh Frame that an intermediate
+    // daemon may forward as a normal frame to an endpoint.
+    uint32 bytes_len = 1;
     Kind kind = 2;
   }
 
-  optional Attached attached = 20;
+  optional Attachment attachment = 20;
 
   // Field numbers 1-9 belong to the stable HelloFrame schema. Field numbers
   // 10-19 are intentionally left unused so post-handshake Frame fields start in
@@ -49,6 +52,10 @@ message Frame {
     ClientRemoteEnvelope client_remote = 41;
     // Local daemon <-> remote daemon tunnel traffic.
     DaemonTunnelItem daemon_tunnel = 42;
+    // Endpoint content for an already-open client-remote stream. Daemon
+    // routing boundaries carry complete client_remote_item frames in FRAME
+    // attachments so they can forward the item without decoding its body.
+    ClientRemoteItem client_remote_item = 43;
   }
 }
 
@@ -180,20 +187,20 @@ message ClientDaemonItem {
   }
 
   // Visible client request to receive/send control messages for a proxy stream.
-  // The ProxyCommand process does not send this: its normal ProxyStreamItem.Open
-  // already carries the same p-guid, so sesshd can associate this control channel
-  // to the in-memory proxy stream.
+  // The ProxyCommand process does not send this: its normal
+  // ProxyStreamItem.Resume already carries the same p-guid, so sesshd can
+  // associate this control channel to the in-memory proxy stream.
   message ProxyDiagnosticsOpen {
     string proxy_guid = 1;
   }
 
   // ProxyCommand setup for direct proxy placement (`isolation-mode=full` or
-  // `isolation-mode=none`). This frame must also include Attached.SCM_RIGHTS
+  // `isolation-mode=none`). This frame must also include Attachment.SCM_RIGHTS
   // and one attached marker byte carrying the raw OpenSSH byte-stream fd via
   // SCM_RIGHTS.
   message ProxyFdPassOpen {
     SshTransportAcquire transport = 1;
-    ProxyStreamItem.Open proxy = 2;
+    ProxyStreamItem.Resume proxy = 2;
   }
 
   // Ack for ProxyFdPassOpen. Receipt means sesshd has received and registered
@@ -215,7 +222,7 @@ message ClientDaemonItem {
 message ClientRemoteOpen {
   oneof payload {
     TerminalEmulatorItem.Open terminal_emulator = 1;
-    ProxyStreamItem.Open proxy = 2;
+    ProxyStreamItem.Resume proxy = 2;
   }
 }
 
@@ -231,9 +238,10 @@ message ClientRemoteEnvelope {
   message OpenOk {
   }
 
-  // The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
-  message Content {
-  }
+  // A routing envelope whose FRAME attachment is one complete client_remote_item
+  // frame. The daemon uses the envelope for lifecycle/routing and forwards the
+  // attached frame directly to the endpoint.
+  message Content {}
 
   message Eof {
   }
@@ -252,43 +260,13 @@ message ClientRemoteEnvelope {
   }
 }
 
-// Ordered resumable client-remote item. Envelopes own open, lifecycle, and
-// backpressure controls; this message only owns item ordering, replay, and
-// acknowledgements.
+// One client-remote content item. Envelopes own open, lifecycle, and
+// backpressure controls. Terminal content recovers through repaint/session
+// state; proxy content recovers through byte offsets in ProxyStreamItem.
 message ClientRemoteItem {
-  message Resume {
-    uint64 recv_next_index = 1;
-  }
-
-  message ResumeOk {
-    uint64 recv_next_index = 1;
-  }
-
-  // Ordered durable payload. `index` is a payload item index, not a byte offset.
-  // The first typed payload uses index 0, and each subsequent Payload
-  // increments by 1 regardless of item size.
-  message Payload {
-    uint64 index = 1;
-    oneof item {
-      // Terminal-emulator payload for a stream that is already owned by a
-      // daemon tunnel or acquired local transport.
-      TerminalEmulatorItem terminal_emulator = 2;
-      // Proxy-stream payload for a stream that is already owned by a daemon
-      // tunnel or acquired local transport.
-      ProxyStreamItem proxy = 3;
-    }
-  }
-
-  message Ack {
-    // First payload index not yet received from the peer.
-    uint64 recv_next_index = 1;
-  }
-
-  oneof message {
-    Resume resume = 1;
-    ResumeOk resume_ok = 2;
-    Payload payload = 3;
-    Ack ack = 4;
+  oneof item {
+    TerminalEmulatorItem terminal_emulator = 1;
+    ProxyStreamItem proxy = 2;
   }
 }
 
@@ -302,10 +280,11 @@ message DaemonTunnelItem {
   message Pong {
   }
 
-  // One logical stream envelope inside the daemon-to-daemon SSH tunnel. The shared SSH
-  // connection cannot expose per-stream fd EOF/reset/backpressure, so stream
-  // lifecycle and mux credit live here. Opening a stream grants both sides the
-  // implementation default initial credit; WindowUpdate extends that credit.
+  // One logical stream envelope inside the daemon-to-daemon SSH tunnel. The
+  // shared SSH connection cannot expose per-stream fd EOF/reset/backpressure, so
+  // stream lifecycle and mux buffer availability live here. Opening a stream
+  // grants both sides the implementation default initial capacity; Capacity
+  // announces additional receive-buffer room.
   message MuxEnvelope {
     message Open {
       ClientRemoteOpen request = 1;
@@ -314,13 +293,13 @@ message DaemonTunnelItem {
     message OpenOk {
     }
 
-    message WindowUpdate {
-      uint64 credit_bytes = 1;
+    message Capacity {
+      uint64 available_bytes = 1;
     }
 
-    // The encoded ClientRemoteItem is carried as Frame.attached RAW bytes.
-    message Content {
-    }
+    // A mux routing envelope whose FRAME attachment is one complete
+    // client_remote_item frame for this logical stream.
+    message Content {}
 
     // Graceful end of this peer's outbound direction for the mux envelope.
     message Eof {
@@ -337,7 +316,7 @@ message DaemonTunnelItem {
       Open open = 2;
       OpenOk open_ok = 3;
       Content content = 4;
-      WindowUpdate window_update = 5;
+      Capacity capacity = 5;
       Eof eof = 6;
       Reset reset = 7;
     }
@@ -401,8 +380,7 @@ message DaemonTunnelItem {
   }
 }
 
-// Ordered terminal-emulator protocol item. It is the typed payload inside
-// ClientRemoteItem.Payload.item.
+// Terminal-emulator protocol item.
 message TerminalEmulatorItem {
   // Terminal-emulator open details carried by ClientRemoteEnvelope.Open or
   // MuxEnvelope.Open.
@@ -585,6 +563,11 @@ message TerminalEmulatorItem {
   }
 
   // Remote-terminal-generated terminal bytes for the visible session view.
+  //
+  // Self-contained terminal bytes to write to the outer terminal in protocol
+  // order are carried as the RAW attachment on the client_remote_item frame
+  // containing this Draw. A Draw must apply and clean up any temporary
+  // terminal state it uses.
   message Draw {
     // Opaque cursor representing the client scrollback state after applying
     // this draw. Clients must store and pass this back without interpreting it.
@@ -592,10 +575,6 @@ message TerminalEmulatorItem {
     // Rows between the outer terminal viewport top and the sessh viewport top
     // after applying this draw. Omitted means the viewports are aligned.
     optional sint32 viewport_offset = 2;
-    // Self-contained terminal bytes to write to the outer terminal in protocol
-    // order. A Draw must apply and clean up any temporary terminal state it
-    // uses.
-    bytes draw_bytes = 3;
     // Terminal bytes the client keeps in memory until it really leaves the
     // session view. Transport loss starts reconnect, so the client keeps this
     // payload active; client close or session-end writes it. Present empty
@@ -645,16 +624,20 @@ message TerminalEmulatorItem {
   }
 }
 
-// Ordered proxy byte-stream item. It is the typed payload inside
-// ClientRemoteItem.Payload.item. ClientRemoteItem indexes order
-// proxy items; proxy data and ACKs carry byte cursors for stream resumption.
+// Proxy byte-stream protocol item. Data and ACKs carry byte cursors for stream
+// resumption, so there is no separate item index.
 message ProxyStreamItem {
-  // Proxy byte-stream open details carried by ClientRemoteEnvelope.Open or
-  // MuxEnvelope.Open.
-  message Open {
+  // Proxy byte-stream resume request carried by ClientRemoteEnvelope.Open or
+  // MuxEnvelope.Open. recv_next_byte=0 starts a fresh stream; higher values ask
+  // the peer to replay from that byte cursor.
+  message Resume {
     string proxy_guid = 1;
     string proxy_host = 2;
     uint32 proxy_port = 3;
+    // First byte this opener has not yet received from the peer. A replacement
+    // transport uses the same resume request, so this cursor asks the peer to
+    // resume its outbound byte stream at this offset.
+    uint64 recv_next_byte = 4;
   }
 
   // One byte range in the proxy stream. Retransmitted data is idempotent:
@@ -662,11 +645,9 @@ message ProxyStreamItem {
   // exactly at that cursor.
   message Data {
     uint64 offset = 1;
-    bytes chunk = 2;
   }
 
-  // First byte not yet delivered to the local sink. This is intentionally a
-  // byte cursor, not a ClientRemoteItem payload index.
+  // First byte not yet delivered to the local sink.
   message Ack {
     uint64 recv_next_byte = 1;
   }

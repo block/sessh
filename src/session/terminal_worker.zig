@@ -613,22 +613,19 @@ fn queueTerminalWorkerHangupAndClose(
     daemon_dispatcher: *dispatcher.Dispatcher,
     fd: c.fd_t,
 ) !void {
-    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
-    defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteItemPayload(
+    const payload = try protocol.encodeClientRemoteItemPayload(
         allocator,
-        protocol.clientRemoteItemPayload(0, .{
+        protocol.clientRemoteItem(.{
             .terminal_emulator = .{ .payload = .{ .session_hangup_request = .{} } },
         }),
     );
-    defer allocator.free(attached);
+    defer allocator.free(payload);
     try one_shot_frame_writer.registerFrameAndClose(.{
         .allocator = allocator,
         .daemon_dispatcher = daemon_dispatcher,
         .fd = fd,
-        .message_type = .client_remote,
+        .message_type = .client_remote_item,
         .payload = payload,
-        .attached_bytes = attached,
     });
 }
 
@@ -647,7 +644,7 @@ test "terminal worker cleanup sends hangup through foreground frame writer" {
     fds[0] = -1;
     var frame = try protocol_test_helpers.readFrameForTest(std.testing.allocator, fds[1]);
     defer frame.deinit(std.testing.allocator);
-    try std.testing.expectEqual(protocol.MessageType.client_remote, frame.message_type);
+    try std.testing.expectEqual(protocol.MessageType.client_remote_item, frame.message_type);
     var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(std.testing.allocator, &frame);
     defer item.deinit(std.testing.allocator);
     try std.testing.expectEqual(protocol.TerminalEmulatorPayload{ .session_hangup_request = .{} }, item.payload.?);
@@ -770,7 +767,7 @@ fn finishDispatcherTerminalWorkerEvent(
         return .done;
     }
     try worker.updateWatches(daemon_dispatcher);
-    return .pending;
+    return .reschedule;
 }
 
 fn handleDispatcherTerminalWorkerPtyOutput(
@@ -785,12 +782,8 @@ fn handleDispatcherTerminalWorkerPtyOutput(
     const session = &terminal_worker.session;
     const source = worker.session_watch.source;
     if (session.alive) {
-        if (source.eof()) {
-            endSessionFromPtyEof(terminal_worker);
-            return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
-        }
         var saw_bytes = false;
-        while (source.available()) {
+        while (!source.eof() and source.available()) {
             const bytes = source.readBytes();
             if (bytes.len == 0) continue;
             feedSessionPtyBytes(terminal_worker, bytes) catch {
@@ -812,6 +805,10 @@ fn handleDispatcherTerminalWorkerPtyOutput(
                 }
             }
         }
+        if (session.alive and source.eof()) {
+            endSessionFromPtyEof(terminal_worker);
+            return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
+        }
     }
     return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
 }
@@ -824,7 +821,7 @@ fn handleDispatcherTerminalWorkerPtyDrain(
     _ = task;
     if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
     const session = &worker.terminal_worker.session;
-    if (session.alive and session.pty_sink.isInitialized() and session.pty_sink.takeWriteError() != null) {
+    if (session.alive and session.pty_sink.isInitialized() and session.pty_sink.sinkError() != null) {
         endSessionFromPtyClose(&worker.terminal_worker);
     }
     return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
@@ -871,7 +868,7 @@ fn handleDispatcherTerminalWorkerVisibleInput(
             defer frame.deinit(app_allocator.allocator());
 
             switch (frame.message_type) {
-                .client_remote => {
+                .client_remote, .client_remote_item => {
                     var item = protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame) catch {
                         disconnectVisibleClient(terminal_worker);
                         return finishDispatcherTerminalWorkerEvent(worker, daemon_dispatcher);
@@ -1044,9 +1041,7 @@ fn handleDispatcherTerminalWorkerPendingOutput(
     if (!beginDispatcherTerminalWorkerEvent(worker, daemon_dispatcher)) return .done;
     const pending_client = &worker.terminal_worker.pending_client;
     if (pending_client.active) {
-        if (pending_client.sink.takeWriteError() != null) {
-            pending_client.close();
-        } else if (!pending_client.hasPendingWrite() and pending_client.close_after_flush) {
+        if (pending_client.sink.sinkError() != null or (!pending_client.hasPendingWrite() and pending_client.close_after_flush)) {
             pending_client.close();
         }
     }
@@ -1222,7 +1217,7 @@ fn sendSessionNotFound(pending_client: *PendingWorkerClient) !void {
 fn flushVisibleClientOutput(terminal_worker: *TerminalWorker) void {
     const visible_client = &terminal_worker.visible_client;
     if (!visible_client.active) return;
-    if (visible_client.sink.takeWriteError() != null) {
+    if (visible_client.sink.sinkError() != null) {
         disconnectVisibleClient(terminal_worker);
         return;
     }

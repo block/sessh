@@ -222,7 +222,7 @@ fn handleDaemonLogEvent(
     // `sessh --daemon-log` first writes a subscription request, then switches
     // the same socket to a read-only stream of log frames. Keeping both phases
     // in one watch avoids a helper thread just to tail daemon output.
-    if (subscriber.sink.takeWriteError()) |err| {
+    if (subscriber.sink.sinkError()) |err| {
         subscriber.stop(err);
         return .done;
     }
@@ -236,7 +236,7 @@ fn handleDaemonLogEvent(
         subscriber.stop(err);
         return .done;
     };
-    return .pending;
+    return .reschedule;
 }
 
 fn daemonLogLine(allocator: std.mem.Allocator, unix_ms: i64, message: []const u8) ![]u8 {

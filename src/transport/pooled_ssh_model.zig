@@ -91,15 +91,26 @@ pub const ClientFrameWrites = struct {
     pending_payload_bytes: usize = 0,
 
     pub const Entry = struct {
+        encoded_frame: ?[]u8 = null,
         message_type: protocol.MessageType,
         payload: []u8,
+        attachment_kind: protocol.pb.Frame.Attachment.Kind = .RAW,
         attached_bytes: []u8 = &.{},
         kind: ClientWriteKind,
 
         pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
-            allocator.free(self.payload);
-            if (self.attached_bytes.len != 0) allocator.free(self.attached_bytes);
+            if (self.encoded_frame) |bytes| {
+                allocator.free(bytes);
+            } else {
+                allocator.free(self.payload);
+                if (self.attached_bytes.len != 0) allocator.free(self.attached_bytes);
+            }
             self.* = undefined;
+        }
+
+        fn pendingBytes(self: *const Entry) usize {
+            if (self.encoded_frame) |bytes| return bytes.len;
+            return self.payload.len + self.attached_bytes.len;
         }
     };
 
@@ -125,6 +136,7 @@ pub const ClientFrameWrites = struct {
         self: *ClientFrameWrites,
         message_type: protocol.MessageType,
         payload: []const u8,
+        attachment_kind: protocol.pb.Frame.Attachment.Kind,
         attached_bytes: []const u8,
         kind: ClientWriteKind,
     ) !void {
@@ -141,7 +153,30 @@ pub const ClientFrameWrites = struct {
         try self.pending.append(self.allocator, .{
             .message_type = message_type,
             .payload = owned_payload,
+            .attachment_kind = attachment_kind,
             .attached_bytes = owned_attached,
+            .kind = kind,
+        });
+        self.pending_payload_bytes += queued_len;
+    }
+
+    pub fn appendEncodedFrame(
+        self: *ClientFrameWrites,
+        encoded_frame: []const u8,
+        kind: ClientWriteKind,
+    ) !void {
+        const queued_len = encoded_frame.len;
+        if (queued_len > max_client_pending_frame_payload_bytes or
+            self.pending_payload_bytes > max_client_pending_frame_payload_bytes - queued_len)
+        {
+            return error.FrameSinkFull;
+        }
+        const owned_frame = try self.allocator.dupe(u8, encoded_frame);
+        errdefer self.allocator.free(owned_frame);
+        try self.pending.append(self.allocator, .{
+            .encoded_frame = owned_frame,
+            .message_type = .error_message,
+            .payload = owned_frame[0..0],
             .kind = kind,
         });
         self.pending_payload_bytes += queued_len;
@@ -150,7 +185,7 @@ pub const ClientFrameWrites = struct {
     pub fn popFirst(self: *ClientFrameWrites) ?Entry {
         if (self.pending.items.len == 0) return null;
         const entry = self.pending.orderedRemove(0);
-        self.pending_payload_bytes -= entry.payload.len + entry.attached_bytes.len;
+        self.pending_payload_bytes -= entry.pendingBytes();
         return entry;
     }
 };
@@ -163,9 +198,9 @@ test "pooled client frame queue enforces bounded pending payload bytes" {
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
 
-    try queue.appendFrame(.client_daemon, payload, &.{}, .forwarded_from_daemon);
+    try queue.appendFrame(.client_daemon, payload, .RAW, &.{}, .forwarded_from_daemon);
     try std.testing.expectEqual(max_client_pending_frame_payload_bytes, queue.pendingBytes());
-    try std.testing.expectError(error.FrameSinkFull, queue.appendFrame(.client_daemon, "x", &.{}, .forwarded_from_daemon));
+    try std.testing.expectError(error.FrameSinkFull, queue.appendFrame(.client_daemon, "x", .RAW, &.{}, .forwarded_from_daemon));
 
     var entry = queue.popFirst() orelse return error.ExpectedQueuedFrame;
     defer entry.deinit(std.testing.allocator);
@@ -189,8 +224,6 @@ pub const Client = struct {
     stream_id: u64 = 0,
     kind: ClientKind = .unknown,
     state: ClientState = .pending_transport,
-    outbound_next_index: u64 = 0,
-    inbound_next_index: u64 = 0,
     startup_timing: PooledClientStartupTiming = .{},
     session_ended: bool = false,
     done: bool = false,

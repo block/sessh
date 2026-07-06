@@ -12,6 +12,7 @@ pub const RegisterOptions = struct {
     fd: c.fd_t,
     message_type: protocol.MessageType,
     payload: []const u8,
+    attachment_kind: protocol.pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []const u8 = &.{},
 };
 
@@ -30,7 +31,7 @@ pub fn registerFrameAndClose(options: RegisterOptions) !void {
     if (options.attached_bytes.len == 0) {
         try sink.writeFrame(options.message_type, options.payload);
     } else {
-        try sink.writeFrameWithAttachedBytes(options.message_type, options.payload, options.attached_bytes);
+        try sink.writeFrameWithAttachment(options.message_type, options.payload, options.attachment_kind, options.attached_bytes);
     }
     context.* = .{
         .allocator = options.allocator,

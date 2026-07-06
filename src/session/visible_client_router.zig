@@ -64,23 +64,41 @@ pub const VisibleClient = struct {
     }
 
     pub fn queueTerminalEmulatorFrame(self: *VisibleClient, payload: protocol.TerminalEmulatorPayload) !void {
-        const envelope = try protocol.encodeClientRemoteEnvelopePayload(app_allocator.allocator(), protocol.clientRemoteEnvelopeContent());
-        defer app_allocator.allocator().free(envelope);
-        const attached = try protocol.encodeClientRemoteItemPayload(
+        try self.queueTerminalEmulatorFrameWithRawBytes(payload, &.{});
+    }
+
+    pub fn queueTerminalEmulatorFrameWithRawBytes(
+        self: *VisibleClient,
+        payload: protocol.TerminalEmulatorPayload,
+        attached_bytes: []const u8,
+    ) !void {
+        const content_payload = try protocol.encodeClientRemoteItemPayload(
             app_allocator.allocator(),
-            protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{ .payload = payload } }),
+            protocol.clientRemoteItem(.{ .terminal_emulator = .{ .payload = payload } }),
         );
-        defer app_allocator.allocator().free(attached);
+        defer app_allocator.allocator().free(content_payload);
         if (!self.sink.isInitialized()) return error.VisibleClientWriterMissing;
-        self.sink.writeFrameWithAttachedBytesBounded(.{
-            .message_type = .client_remote,
-            .payload = envelope,
-            .attached_bytes = attached,
-            .max_pending_bytes = max_output_pending_bytes,
-        }) catch |err| switch (err) {
-            error.FrameSinkFull => return error.VisibleClientOutputQueueFull,
-            else => return err,
-        };
+        if (attached_bytes.len == 0) {
+            self.sink.writeFrameBounded(.{
+                .message_type = .client_remote_item,
+                .payload = content_payload,
+                .max_pending_bytes = max_output_pending_bytes,
+            }) catch |err| switch (err) {
+                error.FrameSinkFull => return error.VisibleClientOutputQueueFull,
+                else => return err,
+            };
+        } else {
+            self.sink.writeFrameWithAttachmentBounded(.{
+                .message_type = .client_remote_item,
+                .payload = content_payload,
+                .attachment_kind = .RAW,
+                .attached_bytes = attached_bytes,
+                .max_pending_bytes = max_output_pending_bytes,
+            }) catch |err| switch (err) {
+                error.FrameSinkFull => return error.VisibleClientOutputQueueFull,
+                else => return err,
+            };
+        }
     }
 
     pub fn writeDaemonTunnelPayload(self: *VisibleClient, payload: protocol.DaemonTunnelPayload) !void {

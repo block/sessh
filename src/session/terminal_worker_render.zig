@@ -139,13 +139,12 @@ fn queueDrawFrame(
 ) !void {
     const encoded_cursor = encodeScrollbackCursor(emitter.session.scrollback_epoch, draw.scrollback_cursor);
     const visible_client = emitter.visible_client;
-    try visible_client.queueTerminalEmulatorFrame(.{ .draw = .{
+    try visible_client.queueTerminalEmulatorFrameWithRawBytes(.{ .draw = .{
         .scrollback_cursor = encoded_cursor[0..],
         .viewport_offset = visible_client.presentation.protocolViewportOffset(),
-        .draw_bytes = draw.draw_bytes,
         .app_title_present = draw.app_title_present,
         .visible_client_end_restore_bytes = draw.visible_client_end_restore_bytes,
-    } });
+    } }, draw.draw_bytes);
 }
 
 fn appendDrawCleanup(draw_bytes: *std.ArrayList(u8)) !void {
@@ -454,16 +453,15 @@ fn queueRepaintResponseFrame(
     const draw = response.draw;
     const encoded_cursor = encodeScrollbackCursor(emitter.session.scrollback_epoch, draw.scrollback_cursor);
     const visible_client = emitter.visible_client;
-    try visible_client.queueTerminalEmulatorFrame(.{ .repaint_response = .{
+    try visible_client.queueTerminalEmulatorFrameWithRawBytes(.{ .repaint_response = .{
         .repaint_request_seq = response.repaint_request_seq,
         .draw = .{
             .scrollback_cursor = encoded_cursor[0..],
             .viewport_offset = visible_client.presentation.protocolViewportOffset(),
-            .draw_bytes = draw.draw_bytes,
             .app_title_present = draw.app_title_present,
             .visible_client_end_restore_bytes = draw.visible_client_end_restore_bytes,
         },
-    } });
+    } }, draw.draw_bytes);
 }
 
 // Build the draw payload for an explicit repaint request. Unlike incremental

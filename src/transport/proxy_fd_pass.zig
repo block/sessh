@@ -46,7 +46,7 @@ pub fn registerFromDaemon(options: Registration) !void {
         });
         return;
     };
-    const proxy_open = request.proxy orelse {
+    const proxy_resume = request.proxy orelse {
         try sendErrorAndClose(.{
             .allocator = allocator,
             .daemon_dispatcher = daemon_dispatcher,
@@ -56,7 +56,7 @@ pub fn registerFromDaemon(options: Registration) !void {
         });
         return;
     };
-    if (!guid_ref.isValidProxyGuid(proxy_open.proxy_guid)) {
+    if (!guid_ref.isValidProxyGuid(proxy_resume.proxy_guid)) {
         try sendErrorAndClose(.{
             .allocator = allocator,
             .daemon_dispatcher = daemon_dispatcher,
@@ -66,7 +66,7 @@ pub fn registerFromDaemon(options: Registration) !void {
         });
         return;
     }
-    if (proxy_open.proxy_port == 0 or proxy_open.proxy_port > std.math.maxInt(u16)) {
+    if (proxy_resume.proxy_port == 0 or proxy_resume.proxy_port > std.math.maxInt(u16)) {
         try sendErrorAndClose(.{
             .allocator = allocator,
             .daemon_dispatcher = daemon_dispatcher,
@@ -94,14 +94,14 @@ pub fn registerFromDaemon(options: Registration) !void {
         .daemon_dispatcher = daemon_dispatcher,
         .client_fd = pooled_fd.take(),
         .request = transport_request,
-        .initial_open = protocol.clientRemoteOpenProxy(proxy_open),
+        .initial_open = protocol.clientRemoteOpenProxy(proxy_resume),
     });
     try Adapter.register(.{
         .allocator = allocator,
         .daemon_dispatcher = daemon_dispatcher,
         .raw_fd = raw_fd.take(),
         .framed_fd = adapter_fd.take(),
-        .proxy_open = proxy_open,
+        .proxy_resume = proxy_resume,
     });
     try sendAcceptedAndClose(.{
         .allocator = allocator,
@@ -156,7 +156,7 @@ const AdapterRegistration = struct {
     daemon_dispatcher: *dispatcher.Dispatcher,
     raw_fd: c.fd_t,
     framed_fd: c.fd_t,
-    proxy_open: pb.ProxyStreamItem.Open,
+    proxy_resume: pb.ProxyStreamItem.Resume,
 };
 
 const Adapter = struct {
@@ -258,7 +258,7 @@ const Adapter = struct {
         d: *dispatcher.Dispatcher,
         task: *dispatcher.DispatchTask,
     ) !dispatch_io.DispatchTaskStatus {
-        if (self.raw.sink.takeWriteError() != null or self.framed.sink.takeWriteError() != null) {
+        if (self.raw.sink.sinkError() != null or self.framed.sink.sinkError() != null) {
             self.close();
             return .done;
         }
@@ -272,7 +272,7 @@ const Adapter = struct {
             return .done;
         }
         try self.configure(d);
-        return .pending;
+        return .reschedule;
     }
 
     fn drainSinks(self: *Adapter) !void {
@@ -296,7 +296,7 @@ const Adapter = struct {
         }
         if (!self.raw.source.available()) return;
         const bytes = self.raw.source.readBytes();
-        try self.queueProxyItem(protocol.proxyStreamDataItem(self.outbound_next_byte, bytes));
+        try self.queueProxyData(self.outbound_next_byte, bytes);
         self.outbound_next_byte +|= @as(u64, @intCast(bytes.len));
     }
 
@@ -315,14 +315,24 @@ const Adapter = struct {
                 self.closeBothDirections();
                 return;
             },
-            .client_remote => {},
+            .client_remote, .client_remote_item => {},
             else => {
                 self.closeBothDirections();
                 return;
             },
         }
-        var item = try protocol.decodeClientRemoteProxyStreamItemFrame(self.allocator, &owned_frame);
-        defer item.deinit(self.allocator);
+        var content = try protocol.decodeClientRemoteContent(self.allocator, &owned_frame);
+        defer content.deinit(self.allocator);
+        const item = switch (content.item.item orelse {
+            self.closeBothDirections();
+            return;
+        }) {
+            .proxy => |proxy| proxy,
+            else => {
+                self.closeBothDirections();
+                return;
+            },
+        };
         const payload = item.payload orelse {
             self.closeBothDirections();
             return;
@@ -333,7 +343,7 @@ const Adapter = struct {
                     self.closeBothDirections();
                     return;
                 }
-                var chunk = data.chunk;
+                var chunk = content.attached_bytes;
                 if (data.offset < self.inbound_next_byte) {
                     const already_delivered: usize = @intCast(self.inbound_next_byte - data.offset);
                     if (already_delivered >= chunk.len) {
@@ -352,6 +362,10 @@ const Adapter = struct {
     fn queueProxyItem(self: *Adapter, item: pb.ProxyStreamItem) !void {
         if (item.payload == null) return error.StreamUnexpectedFrame;
         try frame_sink_writer.writeClientRemotePayload(self.framed.sink, .{ .proxy = item });
+    }
+
+    fn queueProxyData(self: *Adapter, offset: u64, bytes: []const u8) !void {
+        try frame_sink_writer.writeClientRemoteProxyData(self.framed.sink, offset, bytes);
     }
 
     fn closeRawWriteIfReady(self: *Adapter) void {

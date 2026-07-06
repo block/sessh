@@ -254,9 +254,8 @@ test "cancelled dispatcher reconnect returns before writing reopen" {
 test "draw payload preserves app title presence bit" {
     const draw = try drawPayloadFromMessage(.{
         .scrollback_cursor = "opaque-cursor",
-        .draw_bytes = "",
         .app_title_present = false,
-    });
+    }, "");
     defer freeDrawPayload(draw);
 
     try std.testing.expect(draw.app_title_present != null);
@@ -285,7 +284,6 @@ test "repaint response applies only latest outstanding request" {
         .draw = .{
             .scrollback_cursor = "cursor-v7",
             .viewport_offset = 4,
-            .draw_bytes = "",
             .visible_client_end_restore_bytes = "restore-v7",
         },
     });
@@ -294,17 +292,17 @@ test "repaint response applies only latest outstanding request" {
     var session = VisibleClientSessionState{};
     defer session.deinit();
     const draw_context = DrawApplyContext.forSession(core_blocking.fromTest(), &session, .ignore);
-    try std.testing.expect(!try handleRepaintResponseFrame(payload, draw_context));
+    try std.testing.expect(!try handleRepaintResponseFrame(payload, "", draw_context));
     try std.testing.expectEqual(@as(usize, 0), session.scrollback_cursor.len);
     try std.testing.expectEqual(@as(i32, 0), session.viewport_offset);
 
     session.pending_repaint = .{ .repaint_request_seq = 8 };
-    try std.testing.expect(!try handleRepaintResponseFrame(payload, draw_context));
+    try std.testing.expect(!try handleRepaintResponseFrame(payload, "", draw_context));
     try std.testing.expectEqual(@as(u64, 8), session.pending_repaint.repaint_request_seq);
     try std.testing.expectEqual(@as(usize, 0), session.scrollback_cursor.len);
 
     session.pending_repaint = .{ .repaint_request_seq = 7 };
-    try std.testing.expect(try handleRepaintResponseFrame(payload, draw_context));
+    try std.testing.expect(try handleRepaintResponseFrame(payload, "", draw_context));
     try std.testing.expect(!session.pending_repaint.active());
     try std.testing.expectEqualStrings("cursor-v7", session.scrollback_cursor.slice());
     try std.testing.expectEqual(@as(i32, 4), session.viewport_offset);
@@ -331,7 +329,6 @@ test "reconnect waits for repaint response before returning" {
         .draw = .{
             .scrollback_cursor = "fresh-cursor",
             .viewport_offset = 5,
-            .draw_bytes = "",
         },
     } });
 
@@ -367,7 +364,6 @@ test "terminal worker repaint after local ui requests screen-only repaint" {
         .draw = .{
             .scrollback_cursor = "fresh-cursor",
             .viewport_offset = 6,
-            .draw_bytes = "",
         },
     } });
 
@@ -611,7 +607,7 @@ const ReconnectTerminalWorkerLoop = struct {
             return .done;
         }
         try self.configureTasks();
-        return .pending;
+        return .reschedule;
     }
 
     fn runCancelCheck(
@@ -630,7 +626,7 @@ const ReconnectTerminalWorkerLoop = struct {
             return .done;
         }
         try self.configureTasks();
-        return .pending;
+        return .reschedule;
     }
 
     fn cancelled(self: *const ReconnectTerminalWorkerLoop) bool {
@@ -639,10 +635,7 @@ const ReconnectTerminalWorkerLoop = struct {
     }
 
     fn step(self: *ReconnectTerminalWorkerLoop) !void {
-        if (self.sink.takeWriteError()) |_| return error.RemoteTransportClosed;
-        if (self.source.eof()) {
-            return error.RemoteTransportClosed;
-        }
+        if (self.sink.sinkError() != null or self.source.eof()) return error.RemoteTransportClosed;
         if (!self.source.available()) return;
         var frame = try self.source.readFrame();
         defer frame.deinit(app_allocator.allocator());
@@ -651,7 +644,7 @@ const ReconnectTerminalWorkerLoop = struct {
 
     fn handleFrame(self: *ReconnectTerminalWorkerLoop, frame: protocol.OwnedFrame) !void {
         switch (frame.message_type) {
-            .client_remote => {
+            .client_remote, .client_remote_item => {
                 var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
@@ -663,7 +656,7 @@ const ReconnectTerminalWorkerLoop = struct {
                     .draw => {},
                     .repaint_response => |response| {
                         if (self.phase != .waiting_repaint) return;
-                        _ = try handleRepaintResponseMessage(response, DrawApplyContext.forSession(self.request.blocking, self.request.session, .ignore));
+                        _ = try handleRepaintResponseMessage(response, frame.attached_bytes, DrawApplyContext.forSession(self.request.blocking, self.request.session, .ignore));
                         if (!self.request.session.pending_repaint.active()) self.phase = .done;
                     },
                     .input_ack => |ack| {
@@ -762,7 +755,7 @@ const ReconnectRepaintWaitLoop = struct {
             return .done;
         }
         try self.task.schedule(self.dispatcher);
-        return .pending;
+        return .reschedule;
     }
 
     fn step(self: *ReconnectRepaintWaitLoop) !void {
@@ -798,14 +791,14 @@ fn handleReconnectRepaintFrame(
     frame: protocol.OwnedFrame,
 ) !void {
     switch (frame.message_type) {
-        .client_remote => {
+        .client_remote, .client_remote_item => {
             var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
             switch (item_payload) {
                 .draw => {},
                 .repaint_response => |response| {
-                    _ = try handleRepaintResponseMessage(response, DrawApplyContext.forSession(blocking, session, .ignore));
+                    _ = try handleRepaintResponseMessage(response, frame.attached_bytes, DrawApplyContext.forSession(blocking, session, .ignore));
                 },
                 .input_ack => |ack| {
                     _ = handleInputAckMessage(ack, session);
@@ -915,7 +908,7 @@ fn drainDiagnosticsFrames(
         d.stop();
         return .done;
     }
-    return .pending;
+    return .reschedule;
 }
 
 fn stopDiagnosticsDrain(
@@ -937,7 +930,7 @@ fn readVisibleClientSessionState(blocking: core_blocking.Blocking, read_fd: c.fd
         defer frame.deinit(app_allocator.allocator());
         switch (frame.message_type) {
             .error_message => return initialSessionError(blocking, frame.payload),
-            .client_remote => {
+            .client_remote, .client_remote_item => {
                 var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
@@ -1171,20 +1164,25 @@ fn sendTerminalEmulatorPayloadForeground(
     fd: c.fd_t,
     payload: protocol.TerminalEmulatorPayload,
 ) !void {
-    const envelope = try protocol.encodeClientRemoteEnvelopePayload(app_allocator.allocator(), protocol.clientRemoteEnvelopeContent());
-    defer app_allocator.allocator().free(envelope);
-    const attached = try protocol.encodeClientRemoteItemPayload(
+    const content_frame = try protocol.encodeClientRemoteItemFrame(
         app_allocator.allocator(),
-        protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{ .payload = payload } }),
+        protocol.clientRemoteItem(.{ .terminal_emulator = .{ .payload = payload } }),
+        &.{},
     );
-    defer app_allocator.allocator().free(attached);
-    try foreground_frame_io.writeFrameWithAttachedBytes(.{
+    defer app_allocator.allocator().free(content_frame);
+    const envelope = try protocol.encodeClientRemoteEnvelopePayload(
+        app_allocator.allocator(),
+        protocol.clientRemoteEnvelopeContent(),
+    );
+    defer app_allocator.allocator().free(envelope);
+    try foreground_frame_io.writeFrameWithRawAttachment(.{
         .blocking = blocking,
         .allocator = app_allocator.allocator(),
         .fd = fd,
         .message_type = .client_remote,
         .payload = envelope,
-        .attached_bytes = attached,
+        .attachment_kind = .FRAME,
+        .attached_bytes = content_frame,
     });
 }
 
@@ -1207,7 +1205,7 @@ fn readSessionEndedOrError(blocking: core_blocking.Blocking, conn: c.fd_t) !bool
                 try printErrorPayload(blocking, frame.payload);
                 return true;
             },
-            .client_remote => {
+            .client_remote, .client_remote_item => {
                 var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
                 defer item.deinit(app_allocator.allocator());
                 const item_payload = item.payload orelse return error.UnexpectedFrame;
@@ -1412,11 +1410,11 @@ const VisibleTerminalLoop = struct {
     }
 
     fn handleSinkWriteErrors(self: *VisibleTerminalLoop) !bool {
-        if (self.worker_sink.takeWriteError()) |_| {
+        if (self.worker_sink.sinkError()) |_| {
             self.setEnd(try finishVisibleClientAfterTerminalWorkerWriteFailed(self));
             return true;
         }
-        if (self.stdout_sink.takeWriteError()) |_| {
+        if (self.stdout_sink.sinkError()) |_| {
             self.stopAfterStdoutWriteFailed();
             return true;
         }
@@ -1599,11 +1597,11 @@ const VisibleTerminalLoop = struct {
             } else {
                 try self.updateTimer();
             }
-            return .pending;
+            return .reschedule;
         }
         try self.updateFdInterests();
         try self.updateTimer();
-        return .pending;
+        return .reschedule;
     }
 };
 
@@ -1624,7 +1622,7 @@ fn handleVisibleTerminalLoopWorker(
         loop.setEnd(try loop.finishVisibleClient(end));
     }
     try afterVisibleTerminalLoopEvent(loop);
-    return .pending;
+    return .reschedule;
 }
 
 fn handleVisibleTerminalLoopTimer(
@@ -1635,7 +1633,7 @@ fn handleVisibleTerminalLoopTimer(
 ) !dispatch_io.DispatchTaskStatus {
     _ = task;
     try afterVisibleTerminalLoopEvent(loop);
-    return .pending;
+    return .reschedule;
 }
 
 fn afterVisibleTerminalLoopEvent(loop: *VisibleTerminalLoop) !void {
@@ -1741,7 +1739,7 @@ fn handleEscapeHelpTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalWork
     var frame = try loop.worker_source.readFrame();
     defer frame.deinit(app_allocator.allocator());
     switch (frame.message_type) {
-        .client_remote => {
+        .client_remote, .client_remote_item => {
             var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
@@ -1803,19 +1801,19 @@ fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalW
     var frame = try loop.worker_source.readFrame();
     defer frame.deinit(app_allocator.allocator());
     switch (frame.message_type) {
-        .client_remote => {
+        .client_remote, .client_remote_item => {
             var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(app_allocator.allocator(), &frame);
             defer item.deinit(app_allocator.allocator());
             const item_payload = item.payload orelse return error.UnexpectedFrame;
             switch (item_payload) {
                 .draw => |draw| {
                     if (!session.pending_repaint.active()) {
-                        try handleDrawMessage(draw, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
+                        try handleDrawMessage(draw, frame.attached_bytes, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
                     }
                     return .handled;
                 },
                 .repaint_response => |response| {
-                    _ = try handleRepaintResponseMessage(response, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
+                    _ = try handleRepaintResponseMessage(response, frame.attached_bytes, DrawApplyContext.forSessionSink(loop.blocking, session, loop.stdout_sink, .restore));
                     return .handled;
                 },
                 .tty_transcript_chunk => |chunk| {
@@ -1937,21 +1935,23 @@ const DrawApplyContext = struct {
 
 fn handleRepaintResponseFrame(
     payload: []const u8,
+    draw_bytes: []const u8,
     context: DrawApplyContext,
 ) !bool {
     var response = try protocol.decodePayload(pb.TerminalEmulatorItem.RepaintResponse, app_allocator.allocator(), payload);
     defer response.deinit(app_allocator.allocator());
-    return handleRepaintResponseMessage(response, context);
+    return handleRepaintResponseMessage(response, draw_bytes, context);
 }
 
 fn handleRepaintResponseMessage(
     response: pb.TerminalEmulatorItem.RepaintResponse,
+    draw_bytes: []const u8,
     context: DrawApplyContext,
 ) !bool {
     const pending_repaint = &context.session.pending_repaint;
     if (!pending_repaint.active() or !pending_repaint.matches(response.repaint_request_seq)) return false;
     const response_draw = response.draw orelse return error.MissingDraw;
-    try handleDrawMessage(response_draw, context);
+    try handleDrawMessage(response_draw, draw_bytes, context);
     pending_repaint.clear();
     return true;
 }
@@ -2043,9 +2043,10 @@ fn writeInitialCursorAndClearBelow(context: DrawApplyContext) !void {
 
 fn handleDrawMessage(
     message: pb.TerminalEmulatorItem.Draw,
+    draw_bytes: []const u8,
     context: DrawApplyContext,
 ) !void {
-    const draw = try drawPayloadFromMessage(message);
+    const draw = try drawPayloadFromMessage(message, draw_bytes);
     defer freeDrawPayload(draw);
     try handleDrawPayload(draw, context);
 }
@@ -2122,7 +2123,7 @@ test "initial draw alignment restores tty cursor and clears below" {
     try std.testing.expectEqualStrings("\x1b[3;6H\x1b[J", output.items);
 }
 
-fn drawPayloadFromMessage(message: pb.TerminalEmulatorItem.Draw) !DrawPayload {
+fn drawPayloadFromMessage(message: pb.TerminalEmulatorItem.Draw, draw_bytes: []const u8) !DrawPayload {
     if (message.viewport_offset) |offset| {
         if (offset < -1) return error.InvalidViewportOffset;
         if (offset > std.math.maxInt(u16)) return error.IntOutOfRange;
@@ -2131,7 +2132,7 @@ fn drawPayloadFromMessage(message: pb.TerminalEmulatorItem.Draw) !DrawPayload {
     return .{
         .scrollback_cursor = try app_allocator.allocator().dupe(u8, message.scrollback_cursor),
         .viewport_offset = message.viewport_offset orelse 0,
-        .draw_bytes = try app_allocator.allocator().dupe(u8, message.draw_bytes),
+        .draw_bytes = try app_allocator.allocator().dupe(u8, draw_bytes),
         .app_title_present = message.app_title_present,
         .visible_client_end_restore_bytes = if (message.visible_client_end_restore_bytes) |restore|
             try app_allocator.allocator().dupe(u8, restore)

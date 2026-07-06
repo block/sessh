@@ -30,10 +30,8 @@ _LAST_RESIZE = (24, 80)
 _NEXT_REPAINT_REQUEST_SEQ = 1
 _TERMINAL_MUX_STREAM_ID = 1
 _TERMINAL_MUX_OPEN_SENT = False
-_NEXT_TERMINAL_MUX_PAYLOAD_INDEX = 0
 _TERMINAL_TRANSPORT_MODE_BY_FD = {}
 _PENDING_CLIENT_REMOTE_TRANSPORT_BY_FD = {}
-_NEXT_CLIENT_REMOTE_PAYLOAD_INDEX_BY_FD = {}
 _SCROLLBACK_CURSOR_LEN = 16
 _GUID_RE = re.compile(r"^s-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -133,15 +131,22 @@ class FdConn:
 
 
 class ReceivedMuxEnvelope:
-    def __init__(self, envelope, content_item=None):
+    def __init__(self, envelope, content_item=None, content_bytes=b""):
         self.envelope = envelope
         self.content_item = content_item
+        self.content_bytes = content_bytes
 
     def WhichOneof(self, oneof_name):
         return self.envelope.WhichOneof(oneof_name)
 
     def __getattr__(self, name):
         return getattr(self.envelope, name)
+
+
+class ReceivedClientRemoteItem:
+    def __init__(self, item, attached=b""):
+        self.item = item
+        self.attached = attached
 
 
 def run_public(args, env, **kwargs):
@@ -621,7 +626,14 @@ def create_and_open_session(
     )
 
 
-def parse_draw(payload):
+def _payload_and_attachment(payload, attached=None):
+    if isinstance(payload, tuple):
+        return payload
+    return payload, b"" if attached is None else attached
+
+
+def parse_draw(payload, attached=None):
+    payload, attached = _payload_and_attachment(payload, attached)
     message = sessh_pb().TerminalEmulatorItem.Draw()
     message.ParseFromString(payload)
     if not message.scrollback_cursor:
@@ -632,17 +644,18 @@ def parse_draw(payload):
         "scrollback_cursor": scrollback_cursor,
         "scrollback_cursor_bytes": message.scrollback_cursor,
         "viewport_offset": message.viewport_offset if message.HasField("viewport_offset") else 0,
-        "draw_bytes": message.draw_bytes,
+        "draw_bytes": attached,
         "visible_client_end_restore_bytes": message.visible_client_end_restore_bytes if message.HasField("visible_client_end_restore_bytes") else None,
     }
 
 
-def parse_repaint_response(payload):
+def parse_repaint_response(payload, attached=None):
+    payload, attached = _payload_and_attachment(payload, attached)
     message = sessh_pb().TerminalEmulatorItem.RepaintResponse()
     message.ParseFromString(payload)
     if not message.HasField("draw"):
         raise AssertionError(f"missing repaint response draw: {payload!r}")
-    return message.repaint_request_seq, parse_draw(message.draw.SerializeToString())
+    return message.repaint_request_seq, parse_draw(message.draw.SerializeToString(), attached)
 
 
 def recv_draw(conn, timeout=5.0):
@@ -709,25 +722,29 @@ def recv_mux_frame(conn, timeout=5.0):
     conn.settimeout(timeout)
     try:
         while True:
-            message_kind, payload, attached = recv_raw_frame_parts(conn)
+            message_kind, payload, attached, attachment_kind = recv_raw_frame_parts_with_kind(conn)
             if message_kind != MUX_ENVELOPE:
                 continue
             mux = sessh_pb().DaemonTunnelItem.MuxEnvelope()
             mux.ParseFromString(payload)
             content_item = None
+            content_bytes = b""
             if mux.WhichOneof("message") == "content":
-                content_item = sessh_pb().ClientRemoteItem()
-                content_item.ParseFromString(attached)
-            return ReceivedMuxEnvelope(mux, content_item)
+                if attachment_kind != sessh_pb().Frame.Attachment.FRAME:
+                    raise AssertionError(f"mux content did not carry FRAME attachment: {attachment_kind!r}")
+                content = decode_client_remote_item_frame(attached)
+                content_item = content.item
+                content_bytes = content.attached
+            return ReceivedMuxEnvelope(mux, content_item, content_bytes)
     finally:
         conn.settimeout(old_timeout)
 
 
 def mux_content_payload(mux):
     item = mux.content_item
-    if item is None or item.WhichOneof("message") != "payload":
+    if item is None:
         return None
-    return item.payload
+    return item
 
 
 def send_mux_te_open(conn, shell, stream_id=1, session_id=None, isolation_mode=None):
@@ -816,7 +833,7 @@ def send_encoded_frame(conn, body):
     conn.sendall(struct.pack(">I", len(body)) + body)
 
 
-def send_encoded_frame_with_attached(conn, body, attached):
+def send_encoded_frame_with_attachment(conn, body, attached):
     conn.sendall(struct.pack(">I", len(body)) + body + attached)
 
 
@@ -867,7 +884,6 @@ def send_client_remote_open(conn, terminal_open=None, proxy_open=None):
         envelope.open.request.proxy.CopyFrom(proxy_open)
     else:
         raise AssertionError("client remote open requires terminal or proxy request")
-    _NEXT_CLIENT_REMOTE_PAYLOAD_INDEX_BY_FD[conn.fileno()] = 0
     frame = sessh_pb().Frame()
     frame.client_remote.CopyFrom(envelope)
     send_encoded_frame(conn, frame.SerializeToString())
@@ -876,54 +892,61 @@ def send_client_remote_open(conn, terminal_open=None, proxy_open=None):
 def send_terminal_client_remote_item(conn, message_kind, payload):
     item = sessh_pb().TerminalEmulatorItem()
     set_submessage(item, _TE_STREAM_ITEM_FIELDS[message_kind], payload)
-    index = _NEXT_CLIENT_REMOTE_PAYLOAD_INDEX_BY_FD.get(conn.fileno(), 0)
-    _NEXT_CLIENT_REMOTE_PAYLOAD_INDEX_BY_FD[conn.fileno()] = index + 1
     stream = sessh_pb().ClientRemoteItem()
-    stream.payload.index = index
-    stream.payload.terminal_emulator.CopyFrom(item)
+    stream.terminal_emulator.CopyFrom(item)
     send_client_remote_item(conn, stream)
 
 
-def send_client_remote_item(conn, stream):
-    envelope = sessh_pb().ClientRemoteEnvelope()
-    envelope.content.SetInParent()
-    send_frame_with_attached(conn, "client_remote", envelope.SerializeToString(), stream.SerializeToString())
+def send_client_remote_item(conn, stream, attached=b""):
+    send_frame_with_attachment(
+        conn,
+        "client_remote_item",
+        stream.SerializeToString(),
+        attached,
+    )
 
 
-def send_frame_with_attached(conn, message_kind, payload, attached):
-    body = encode_frame_body(message_kind, payload, attached_len=len(attached))
-    send_encoded_frame_with_attached(conn, body, attached)
+def send_frame_with_attachment(conn, message_kind, payload, attached, attachment_kind=None):
+    body = encode_frame_body(message_kind, payload, attachment_len=len(attached), attachment_kind=attachment_kind)
+    send_encoded_frame_with_attachment(conn, body, attached)
 
 
 def send_terminal_mux_open(conn, payload):
     global _TERMINAL_MUX_OPEN_SENT
-    global _NEXT_TERMINAL_MUX_PAYLOAD_INDEX
     te_open = sessh_pb().TerminalEmulatorItem.Open()
     te_open.ParseFromString(payload)
     mux = sessh_pb().DaemonTunnelItem.MuxEnvelope(client_stream_id=_TERMINAL_MUX_STREAM_ID)
     mux.open.request.terminal_emulator.CopyFrom(te_open)
     send_encoded_frame(conn, encode_frame_body(MUX_ENVELOPE, mux.SerializeToString()))
     _TERMINAL_MUX_OPEN_SENT = True
-    _NEXT_TERMINAL_MUX_PAYLOAD_INDEX = 0
 
 
 def send_terminal_mux_item(conn, message_kind, payload):
     global _TERMINAL_MUX_OPEN_SENT
-    global _NEXT_TERMINAL_MUX_PAYLOAD_INDEX
     if not _TERMINAL_MUX_OPEN_SENT:
         raise AssertionError("terminal mux item sent before terminal mux open")
 
     stream = sessh_pb().ClientRemoteItem()
-    item = stream.payload.terminal_emulator
+    item = stream.terminal_emulator
     set_submessage(item, _TE_STREAM_ITEM_FIELDS[message_kind], payload)
-    stream.payload.index = _NEXT_TERMINAL_MUX_PAYLOAD_INDEX
-    _NEXT_TERMINAL_MUX_PAYLOAD_INDEX += 1
     mux = sessh_pb().DaemonTunnelItem.MuxEnvelope(client_stream_id=_TERMINAL_MUX_STREAM_ID)
     mux.content.SetInParent()
-    send_frame_with_attached(conn, MUX_ENVELOPE, mux.SerializeToString(), stream.SerializeToString())
+    nested = encode_client_remote_item_frame(stream)
+    send_frame_with_attachment(
+        conn,
+        MUX_ENVELOPE,
+        mux.SerializeToString(),
+        nested,
+        attachment_kind=sessh_pb().Frame.Attachment.FRAME,
+    )
 
 
-def encode_frame_body(message_kind, payload, attached_len=0):
+def encode_client_remote_item_frame(stream, attached=b""):
+    body = encode_frame_body("client_remote_item", stream.SerializeToString(), attachment_len=len(attached))
+    return struct.pack(">I", len(body)) + body + attached
+
+
+def encode_frame_body(message_kind, payload, attachment_len=0, attachment_kind=None):
     if message_kind in _HELLO_FRAME_FIELDS:
         frame = sessh_hpb().HelloFrame()
         set_submessage(frame, _HELLO_FRAME_FIELDS[message_kind], payload)
@@ -941,11 +964,14 @@ def encode_frame_body(message_kind, payload, attached_len=0):
     elif message_kind == "client_remote":
         frame = pb.Frame()
         set_submessage(frame, "client_remote", payload)
+    elif message_kind == "client_remote_item":
+        frame = pb.Frame()
+        set_submessage(frame, "client_remote_item", payload)
     else:
         raise AssertionError(f"unknown test message kind: {message_kind}")
-    if attached_len:
-        frame.attached.attached_bytes_len = attached_len
-        frame.attached.kind = pb.Frame.Attached.RAW
+    if attachment_len:
+        frame.attachment.bytes_len = attachment_len
+        frame.attachment.kind = attachment_kind if attachment_kind is not None else pb.Frame.Attachment.RAW
     return frame.SerializeToString()
 
 
@@ -971,7 +997,9 @@ def recv_frame(conn):
         ):
             continue
         if message_kind == "client_remote" and client_remote_envelope_is_content(payload):
-            return message_kind, attached
+            return message_kind, decode_client_remote_item_frame(attached).item.SerializeToString()
+        if message_kind == "client_remote_item":
+            return message_kind, payload
         return message_kind, payload
 
 
@@ -981,31 +1009,59 @@ def recv_raw_frame(conn):
 
 
 def recv_raw_frame_parts(conn):
+    message_kind, payload, attached, _attachment_kind = recv_raw_frame_parts_with_kind(conn)
+    return message_kind, payload, attached
+
+
+def recv_raw_frame_parts_with_kind(conn):
     header = recv_exact(conn, _FRAME_HEADER_LEN)
     (message_len,) = struct.unpack(">I", header)
     body = recv_exact(conn, message_len)
+    message_kind, payload, attachment_len, attachment_kind = decode_frame_body(body)
+    attached = recv_exact(conn, attachment_len) if attachment_len else b""
+    return message_kind, payload, attached, attachment_kind
+
+
+def decode_frame_bytes(frame_bytes):
+    if len(frame_bytes) < _FRAME_HEADER_LEN:
+        raise AssertionError(f"truncated nested frame: {frame_bytes!r}")
+    (message_len,) = struct.unpack(">I", frame_bytes[:_FRAME_HEADER_LEN])
+    body_start = _FRAME_HEADER_LEN
+    body_end = body_start + message_len
+    if body_end > len(frame_bytes):
+        raise AssertionError(f"truncated nested frame body: {frame_bytes!r}")
+    message_kind, payload, attachment_len, attachment_kind = decode_frame_body(frame_bytes[body_start:body_end])
+    attached_start = body_end
+    attached_end = attached_start + attachment_len
+    if attached_end != len(frame_bytes):
+        raise AssertionError(f"nested frame has trailing or missing attachment bytes: {frame_bytes!r}")
+    return message_kind, payload, frame_bytes[attached_start:attached_end], attachment_kind
+
+
+def decode_frame_body(body):
     hello_frame = sessh_hpb().HelloFrame()
     hello_frame.ParseFromString(body)
     hello_field = hello_frame.WhichOneof("payload")
     if hello_field is not None:
-        return hello_field, getattr(hello_frame, hello_field).SerializeToString(), b""
+        return hello_field, getattr(hello_frame, hello_field).SerializeToString(), 0, sessh_pb().Frame.Attachment.RAW
 
     frame = sessh_pb().Frame()
     frame.ParseFromString(body)
-    attached = b""
-    if frame.HasField("attached") and frame.attached.attached_bytes_len:
-        attached = recv_exact(conn, frame.attached.attached_bytes_len)
+    attachment_len = frame.attachment.bytes_len if frame.HasField("attachment") else 0
+    attachment_kind = frame.attachment.kind if frame.HasField("attachment") else sessh_pb().Frame.Attachment.RAW
     field = frame.WhichOneof("payload")
     if field is None:
         raise AssertionError(f"missing frame payload: {body!r}")
     if field == "client_remote":
-        return field, getattr(frame, field).SerializeToString(), attached
+        return field, getattr(frame, field).SerializeToString(), attachment_len, attachment_kind
+    if field == "client_remote_item":
+        return field, getattr(frame, field).SerializeToString(), attachment_len, attachment_kind
     if field == "daemon_tunnel":
         tunnel_field = frame.daemon_tunnel.WhichOneof("payload")
         if tunnel_field is None:
             raise AssertionError(f"missing daemon tunnel payload: {body!r}")
         if tunnel_field == "mux_envelope":
-            return MUX_ENVELOPE, frame.daemon_tunnel.mux_envelope.SerializeToString(), attached
+            return MUX_ENVELOPE, frame.daemon_tunnel.mux_envelope.SerializeToString(), attachment_len, attachment_kind
         if tunnel_field in (
             PING,
             PONG,
@@ -1014,9 +1070,20 @@ def recv_raw_frame_parts(conn):
             REMOTE_PROCESS_CLEANUP_REQUEST,
             REMOTE_PROCESS_CLEANUP_RESPONSE,
         ):
-            return tunnel_field, getattr(frame.daemon_tunnel, tunnel_field).SerializeToString(), attached
+            return tunnel_field, getattr(frame.daemon_tunnel, tunnel_field).SerializeToString(), attachment_len, attachment_kind
         raise AssertionError(f"unknown daemon tunnel payload: {tunnel_field}")
-    return field, getattr(frame, field).SerializeToString(), attached
+    return field, getattr(frame, field).SerializeToString(), attachment_len, attachment_kind
+
+
+def decode_client_remote_item_frame(attached):
+    message_kind, payload, item_attached, attachment_kind = decode_frame_bytes(attached)
+    if message_kind != "client_remote_item":
+        raise AssertionError(f"expected nested client_remote_item frame, got {message_kind}")
+    if attachment_kind != sessh_pb().Frame.Attachment.RAW:
+        raise AssertionError(f"client_remote_item used non-RAW attachment: {attachment_kind!r}")
+    item = sessh_pb().ClientRemoteItem()
+    item.ParseFromString(payload)
+    return ReceivedClientRemoteItem(item, item_attached)
 
 
 def client_remote_envelope_is_content(payload):
@@ -1025,38 +1092,73 @@ def client_remote_envelope_is_content(payload):
     return envelope.WhichOneof("message") == "content"
 
 
+def recv_client_remote_item(conn, timeout=30.0):
+    old_timeout = conn.gettimeout()
+    conn.settimeout(timeout)
+    try:
+        while True:
+            message_type, payload, attached, attachment_kind = recv_raw_frame_parts_with_kind(conn)
+            if message_type == "error":
+                error = sessh_hpb().Error()
+                error.ParseFromString(payload)
+                raise AssertionError(f"protocol error while waiting for client remote item: {error.code}: {error.message}")
+            if message_type == "client_remote_item":
+                if attachment_kind != sessh_pb().Frame.Attachment.RAW:
+                    raise AssertionError(f"client_remote_item used non-RAW attachment: {attachment_kind!r}")
+                item = sessh_pb().ClientRemoteItem()
+                item.ParseFromString(payload)
+                return ReceivedClientRemoteItem(item, attached)
+            if message_type != "client_remote":
+                continue
+            envelope = sessh_pb().ClientRemoteEnvelope()
+            envelope.ParseFromString(payload)
+            if envelope.WhichOneof("message") != "content":
+                continue
+            if attachment_kind != sessh_pb().Frame.Attachment.FRAME:
+                raise AssertionError(f"client remote content did not carry FRAME attachment: {attachment_kind!r}")
+            return decode_client_remote_item_frame(attached)
+    finally:
+        conn.settimeout(old_timeout)
+
+
 def terminal_message_from_frame(message_kind, payload, attached=b""):
     if message_kind == MUX_ENVELOPE:
         mux = sessh_pb().DaemonTunnelItem.MuxEnvelope()
         mux.ParseFromString(payload)
         if mux.WhichOneof("message") == "reset":
             raise AssertionError(f"terminal mux stream reset: {mux.reset!r}")
-        frame = sessh_pb().ClientRemoteItem() if mux.WhichOneof("message") == "content" else None
-        if frame is not None:
-            frame.ParseFromString(attached)
+        content = decode_client_remote_item_frame(attached) if mux.WhichOneof("message") == "content" else None
+        frame = content.item if content is not None else None
+        item_attached = content.attached if content is not None else b""
     elif message_kind == "client_remote":
         envelope = sessh_pb().ClientRemoteEnvelope()
         envelope.ParseFromString(payload)
         if envelope.WhichOneof("message") != "content":
             return None
+        content = decode_client_remote_item_frame(attached)
+        frame = content.item
+        item_attached = content.attached
+    elif message_kind == "client_remote_item":
         frame = sessh_pb().ClientRemoteItem()
-        frame.ParseFromString(attached)
+        frame.ParseFromString(payload)
+        item_attached = attached
     else:
         return None
 
     if frame is None:
         return None
-    if frame.WhichOneof("message") != "payload":
+    if frame.WhichOneof("item") != "terminal_emulator":
         return None
-    if frame.payload.WhichOneof("item") != "terminal_emulator":
-        return None
-    item = frame.payload.terminal_emulator
+    item = frame.terminal_emulator
     item_field = item.WhichOneof("payload")
     if item_field is None:
         raise AssertionError(f"missing terminal stream item payload: {payload!r}")
     for kind, mapped_field in _TE_STREAM_ITEM_FIELDS.items():
         if mapped_field == item_field:
-            return kind, getattr(item, item_field).SerializeToString()
+            item_payload = getattr(item, item_field).SerializeToString()
+            if kind in (DRAW, REPAINT_RESPONSE):
+                return kind, (item_payload, item_attached)
+            return kind, item_payload
     raise AssertionError(f"unknown terminal stream item payload: {item_field}")
 
 

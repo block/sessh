@@ -75,6 +75,20 @@ pub const Endpoint = struct {
         try frame_sink_writer.writeClientRemoteItem(self.sink, stream);
     }
 
+    pub fn writeClientRemoteItemWithRawBytes(
+        self: *Endpoint,
+        stream: protocol.pb.ClientRemoteItem,
+        attached_bytes: []const u8,
+    ) !void {
+        if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
+        try frame_sink_writer.writeClientRemoteItemWithRawBytes(self.sink, stream, attached_bytes);
+    }
+
+    pub fn writeEncodedFrameBytes(self: *Endpoint, encoded_frame: []const u8) !void {
+        if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
+        try self.sink.writeEncodedFrameBytes(encoded_frame);
+    }
+
     pub fn writeClientRemoteEnvelope(self: *Endpoint, message: protocol.pb.ClientRemoteEnvelope) !void {
         if (!self.sink.isInitialized()) return error.WorkerEndpointWriterMissing;
         try frame_sink_writer.writeClientRemoteEnvelope(self.sink, message);

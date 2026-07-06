@@ -32,7 +32,7 @@ pub fn acceptDaemonClient(
     const client_fd = accept_context.listen_source.accept() catch |err| switch (err) {
         error.AcceptSourceFailed => return error.DaemonListenFailed,
         else => return err,
-    } orelse return .pending;
+    } orelse return .reschedule;
     var owned_client_fd = core_fds.OwnedFd.init(client_fd);
     defer owned_client_fd.deinit();
 
@@ -50,5 +50,5 @@ pub fn acceptDaemonClient(
         .active_local_clients = accept_context.active_local_clients,
     });
     _ = owned_client_fd.take();
-    return .pending;
+    return .reschedule;
 }

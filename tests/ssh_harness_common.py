@@ -31,6 +31,7 @@ from socket_harness import (
     make_ssh_transport_acquire,
     pack_session_create,
     recv_draw_until,
+    recv_client_remote_item,
     recv_frame,
     recv_until_message,
     send_frame,

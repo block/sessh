@@ -508,19 +508,11 @@ pub const Sink = union(enum) {
         };
     }
 
-    pub fn hasWriteError(self: Sink) bool {
-        return switch (self) {
-            .none => false,
-            .byte => |sink| sink.hasWriteError(),
-            .frame => |sink| sink.hasWriteError(),
-        };
-    }
-
-    pub fn takeWriteError(self: Sink) ?anyerror {
+    pub fn sinkError(self: Sink) ?anyerror {
         return switch (self) {
             .none => null,
-            .byte => |sink| sink.takeWriteError(),
-            .frame => |sink| sink.takeWriteError(),
+            .byte => |sink| sink.sinkError(),
+            .frame => |sink| sink.sinkError(),
         };
     }
 
@@ -544,11 +536,11 @@ pub const Sink = union(enum) {
         };
     }
 
-    fn markWriteError(self: Sink, err: anyerror) void {
+    fn markSinkError(self: Sink, err: anyerror) void {
         switch (self) {
             .none => {},
-            .byte => |sink| sink.markWriteError(err),
-            .frame => |sink| sink.markWriteError(err),
+            .byte => |sink| sink.markSinkError(err),
+            .frame => |sink| sink.markSinkError(err),
         }
     }
 };
@@ -610,14 +602,9 @@ pub const ByteSink = struct {
         return sink.belowWatermark();
     }
 
-    pub fn hasWriteError(self: ByteSink) bool {
-        const sink = self.ptrOrNull() orelse return false;
-        return sink.hasWriteError();
-    }
-
-    pub fn takeWriteError(self: ByteSink) ?anyerror {
+    pub fn sinkError(self: ByteSink) ?anyerror {
         const sink = self.ptrOrNull() orelse return null;
-        return sink.takeWriteError();
+        return sink.sinkError();
     }
 
     pub fn descriptor(self: ByteSink) ?c.fd_t {
@@ -625,9 +612,9 @@ pub const ByteSink = struct {
         return sink.fd;
     }
 
-    fn markWriteError(self: ByteSink, err: anyerror) void {
+    fn markSinkError(self: ByteSink, err: anyerror) void {
         const sink = self.ptrOrNull() orelse return;
-        sink.markWriteError(err);
+        sink.markSinkError(err);
     }
 
     fn ptr(self: ByteSink) *dispatch_io.ByteSinkState {
@@ -705,29 +692,47 @@ pub const FrameSink = struct {
         try state.writeEncodedFrameBytes(frame, request.max_pending_bytes);
     }
 
-    pub fn writeFrameWithAttachedBytes(
+    pub fn writeFrameWithRawAttachment(
         self: FrameSink,
         message_type: protocol.MessageType,
         payload: []const u8,
         attached_bytes: []const u8,
     ) !void {
+        try self.writeFrameWithAttachment(message_type, payload, .RAW, attached_bytes);
+    }
+
+    pub fn writeFrameWithAttachment(
+        self: FrameSink,
+        message_type: protocol.MessageType,
+        payload: []const u8,
+        attachment_kind: protocol.pb.Frame.Attachment.Kind,
+        attached_bytes: []const u8,
+    ) !void {
         const state = self.ptr();
-        const frame = try protocol.encodeFrameWithAttachedKindAndBytes(state.allocator, .{
+        const frame = try protocol.encodeFrameWithAttachment(state.allocator, .{
             .message_type = message_type,
             .payload = payload,
+            .attachment_kind = attachment_kind,
             .attached_bytes = attached_bytes,
         });
         try state.writeEncodedFrameBytes(frame, null);
     }
 
-    pub fn writeFrameWithAttachedBytesBounded(self: FrameSink, request: dispatch_io.BoundedAttachedFrameWrite) !void {
+    pub fn writeFrameWithAttachmentBounded(self: FrameSink, request: dispatch_io.BoundedFrameAttachmentWrite) !void {
         const state = self.ptr();
-        const frame = try protocol.encodeFrameWithAttachedKindAndBytes(state.allocator, .{
+        const frame = try protocol.encodeFrameWithAttachment(state.allocator, .{
             .message_type = request.message_type,
             .payload = request.payload,
+            .attachment_kind = request.attachment_kind,
             .attached_bytes = request.attached_bytes,
         });
         try state.writeEncodedFrameBytes(frame, request.max_pending_bytes);
+    }
+
+    pub fn writeEncodedFrameBytes(self: FrameSink, encoded_frame: []const u8) !void {
+        const state = self.ptr();
+        const owned = try state.allocator.dupe(u8, encoded_frame);
+        try state.writeEncodedFrameBytes(owned, null);
     }
 
     pub fn writeOwnedFrame(self: FrameSink, owned_frame: *protocol.OwnedFrame) !void {
@@ -736,7 +741,7 @@ pub const FrameSink = struct {
             try self.writeFrameWithScmRightsFd(owned_frame.message_type, owned_frame.payload, fd);
             return;
         }
-        try self.writeFrameWithAttachedBytes(owned_frame.message_type, owned_frame.payload, owned_frame.attached_bytes);
+        try self.writeFrameWithAttachment(owned_frame.message_type, owned_frame.payload, owned_frame.attachment_kind, owned_frame.attached_bytes);
     }
 
     pub fn writeFrameWithScmRightsFd(
@@ -768,14 +773,9 @@ pub const FrameSink = struct {
         return sink.belowWatermark();
     }
 
-    pub fn hasWriteError(self: FrameSink) bool {
-        const sink = self.ptrOrNull() orelse return false;
-        return sink.hasWriteError();
-    }
-
-    pub fn takeWriteError(self: FrameSink) ?anyerror {
+    pub fn sinkError(self: FrameSink) ?anyerror {
         const sink = self.ptrOrNull() orelse return null;
-        return sink.takeWriteError();
+        return sink.sinkError();
     }
 
     pub fn descriptor(self: FrameSink) ?c.fd_t {
@@ -783,9 +783,9 @@ pub const FrameSink = struct {
         return sink.fd;
     }
 
-    fn markWriteError(self: FrameSink, err: anyerror) void {
+    fn markSinkError(self: FrameSink, err: anyerror) void {
         const sink = self.ptrOrNull() orelse return;
-        sink.markWriteError(err);
+        sink.markSinkError(err);
     }
 
     fn ptr(self: FrameSink) *dispatch_io.FrameSinkState {
@@ -834,6 +834,8 @@ pub const DispatchTask = struct {
     not_before_ms: ?u64 = null,
     scheduled_dispatcher: ?*Dispatcher = null,
     scheduled_index: usize = 0,
+    scheduled_epoch: u64 = 0,
+    last_dispatch_generation: u64 = 0,
 
     pub fn uninitialized() DispatchTask {
         return .{};
@@ -871,6 +873,8 @@ pub const DispatchTask = struct {
             @panic("DispatchTask scheduled on multiple Dispatchers");
         }
         self.scheduled_index = d.dispatch_tasks.items.len;
+        d.schedule_epoch +%= 1;
+        self.scheduled_epoch = d.schedule_epoch;
         try d.dispatch_tasks.append(d.allocator, self);
         self.scheduled_dispatcher = d;
     }
@@ -1053,6 +1057,8 @@ pub const Dispatcher = struct {
     poll_scratch: std.ArrayList(posix.pollfd) = .empty,
     task_poll_refs: std.ArrayList(TaskPollRef) = .empty,
     next_task_dispatch_index: usize = 0,
+    schedule_epoch: u64 = 0,
+    dispatch_generation: u64 = 0,
     running: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !Dispatcher {
@@ -1268,6 +1274,7 @@ pub const Dispatcher = struct {
         if (clear_task) {
             removed.scheduled_dispatcher = null;
             removed.scheduled_index = 0;
+            removed.scheduled_epoch = 0;
         }
         if (self.next_task_dispatch_index > index and self.next_task_dispatch_index != 0) {
             self.next_task_dispatch_index -= 1;
@@ -1296,7 +1303,7 @@ pub const Dispatcher = struct {
         for (self.dispatch_tasks.items) |task| {
             for (task.sinks.items) |dependency| {
                 const sink = dependency.sink;
-                if (sink.hasWriteError()) continue;
+                if (sink.sinkError() != null) continue;
                 if (!sink.hasPendingWrite()) continue;
                 const fd = sink.fd() orelse continue;
                 try self.appendPollRef(.{ .sink = sink }, fd, posix.POLL.OUT);
@@ -1340,7 +1347,7 @@ pub const Dispatcher = struct {
                             // `writeReady` reports transient no-capacity as
                             // SinkWriteStatus.blocked. Any error here is a
                             // terminal sink failure for task scheduling.
-                            sink.markWriteError(err);
+                            sink.markSinkError(err);
                             continue;
                         };
                     }
@@ -1352,15 +1359,22 @@ pub const Dispatcher = struct {
     fn dispatchReadyTasks(self: *Dispatcher, now_ms: u64) !usize {
         if (self.dispatch_tasks.items.len == 0) return 0;
 
+        self.dispatch_generation +%= 1;
+        const dispatch_generation = self.dispatch_generation;
+        const eligible_schedule_epoch = self.schedule_epoch;
         const dispatch_limit = self.dispatch_tasks.items.len;
         var dispatched: usize = 0;
         while (dispatched < dispatch_limit and self.dispatch_tasks.items.len != 0) {
-            const index = self.nextReadyTaskIndex(now_ms) orelse break;
+            const index = self.nextReadyTaskIndexForDispatch(now_ms, eligible_schedule_epoch, dispatch_generation) orelse break;
             const task = self.dispatch_tasks.items[index];
+            // `.reschedule` leaves the task in this circular set; advancing the
+            // cursor before running the callback gives later ready tasks the
+            // next chance without physically moving the task.
             self.next_task_dispatch_index = if (self.dispatch_tasks.items.len == 0)
                 0
             else
                 (index + 1) % self.dispatch_tasks.items.len;
+            task.last_dispatch_generation = dispatch_generation;
             const status = try task.runFn(task.ctx, self, task);
             if (status == .done) {
                 self.removeTaskPointer(task, true);
@@ -1368,6 +1382,24 @@ pub const Dispatcher = struct {
             dispatched += 1;
         }
         return dispatched;
+    }
+
+    fn nextReadyTaskIndexForDispatch(
+        self: *Dispatcher,
+        now_ms: u64,
+        eligible_schedule_epoch: u64,
+        dispatch_generation: u64,
+    ) ?usize {
+        if (self.dispatch_tasks.items.len == 0) return null;
+        var offset: usize = 0;
+        while (offset < self.dispatch_tasks.items.len) : (offset += 1) {
+            const index = (self.next_task_dispatch_index + offset) % self.dispatch_tasks.items.len;
+            const task = self.dispatch_tasks.items[index];
+            if (task.scheduled_epoch > eligible_schedule_epoch) continue;
+            if (task.last_dispatch_generation == dispatch_generation) continue;
+            if (taskReadyAt(task, now_ms)) return index;
+        }
+        return null;
     }
 
     fn nextReadyTaskIndex(self: *Dispatcher, now_ms: u64) ?usize {
@@ -1396,7 +1428,7 @@ pub const Dispatcher = struct {
 };
 
 fn taskReadyForSourcePoll(task: *const DispatchTask, now_ms: u64) bool {
-    if (taskHasSinkWriteError(task)) return false;
+    if (taskHasSinkError(task)) return false;
     if (task.not_before_ms) |deadline| {
         if (deadline > now_ms) return false;
     }
@@ -1411,9 +1443,9 @@ fn taskSinksHaveCapacity(task: *const DispatchTask) bool {
     return true;
 }
 
-fn taskHasSinkWriteError(task: *const DispatchTask) bool {
+fn taskHasSinkError(task: *const DispatchTask) bool {
     for (task.sinks.items) |dependency| {
-        if (dependency.sink.hasWriteError()) return true;
+        if (dependency.sink.sinkError() != null) return true;
     }
     return false;
 }
@@ -1434,7 +1466,7 @@ fn taskHasReadySinkDrain(task: *const DispatchTask) bool {
 }
 
 fn taskReadyAt(task: *const DispatchTask, now_ms: u64) bool {
-    if (taskHasSinkWriteError(task)) return true;
+    if (taskHasSinkError(task)) return true;
     if (task.not_before_ms) |deadline| {
         if (deadline > now_ms) return false;
     }
@@ -1624,7 +1656,7 @@ test "dispatcher wakes any-ready task after sink drains" {
                 d.stop();
                 return .done;
             }
-            return .pending;
+            return .reschedule;
         }
     };
 
@@ -1729,7 +1761,7 @@ test "sink write error wakes owner without granting capacity" {
 
         fn run(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
             _ = task;
-            if (self.sink.takeWriteError()) |_| {
+            if (self.sink.sinkError()) |_| {
                 self.saw_error = true;
                 d.stop();
                 return .done;
@@ -1748,7 +1780,7 @@ test "sink write error wakes owner without granting capacity" {
     defer sink.deinit();
     try sink.writeBytes("pending");
     try std.testing.expect(!sink.belowWatermark());
-    sink.markWriteError(error.WriteFailed);
+    sink.markSinkError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
 
     var context = Context{ .sink = sink };
@@ -1759,6 +1791,92 @@ test "sink write error wakes owner without granting capacity" {
 
     try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
     try std.testing.expect(context.saw_error);
+    try std.testing.expectEqual(error.WriteFailed, sink.sinkError().?);
+}
+
+test "rescheduled task runs at most once per dispatch pass" {
+    const Context = struct {
+        runs: usize = 0,
+
+        fn runReady(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = d;
+            _ = task;
+            self.runs += 1;
+            return .reschedule;
+        }
+
+        fn runDelayed(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = self;
+            _ = d;
+            _ = task;
+            return error.UnexpectedDelayedTask;
+        }
+    };
+
+    var d = try Dispatcher.init(std.testing.allocator);
+    defer d.deinit();
+    var context = Context{};
+    var ready_task = initTask(Context, std.testing.allocator, &context, Context.runReady);
+    defer ready_task.deinit();
+    var delayed_task = initTask(Context, std.testing.allocator, &context, Context.runDelayed);
+    defer delayed_task.deinit();
+    delayed_task.setTimerAfter(&d, 60_000);
+    try ready_task.schedule(&d);
+    try delayed_task.schedule(&d);
+
+    try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
+    try std.testing.expectEqual(@as(usize, 1), context.runs);
+    try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
+    try std.testing.expectEqual(@as(usize, 2), context.runs);
+}
+
+test "task scheduled during dispatch waits for next pass" {
+    const Context = struct {
+        child_task: *DispatchTask,
+        parent_ran: bool = false,
+        child_ran: bool = false,
+
+        fn runParent(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = task;
+            self.parent_ran = true;
+            try self.child_task.schedule(d);
+            return .done;
+        }
+
+        fn runChild(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = d;
+            _ = task;
+            self.child_ran = true;
+            return .done;
+        }
+
+        fn runDelayed(self: *@This(), d: *Dispatcher, task: *DispatchTask) !dispatch_io.DispatchTaskStatus {
+            _ = self;
+            _ = d;
+            _ = task;
+            return error.UnexpectedDelayedTask;
+        }
+    };
+
+    var d = try Dispatcher.init(std.testing.allocator);
+    defer d.deinit();
+    var child_task = DispatchTask.uninitialized();
+    var context = Context{ .child_task = &child_task };
+    child_task = initTask(Context, std.testing.allocator, &context, Context.runChild);
+    defer child_task.deinit();
+    var parent_task = initTask(Context, std.testing.allocator, &context, Context.runParent);
+    defer parent_task.deinit();
+    var delayed_task = initTask(Context, std.testing.allocator, &context, Context.runDelayed);
+    defer delayed_task.deinit();
+    delayed_task.setTimerAfter(&d, 60_000);
+    try parent_task.schedule(&d);
+    try delayed_task.schedule(&d);
+
+    try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
+    try std.testing.expect(context.parent_ran);
+    try std.testing.expect(!context.child_ran);
+    try std.testing.expectEqual(@as(usize, 1), try d.runOnce());
+    try std.testing.expect(context.child_ran);
 }
 
 test "dispatcher rotates ready task order" {
@@ -1784,7 +1902,7 @@ test "dispatcher rotates ready task order" {
             self.accepted_fds[index] = (try self.sources[index].accept()) orelse return error.ExpectedAcceptedFd;
             try self.seen.append(std.testing.allocator, index);
             if (self.seen.items.len == 3) d.stop();
-            return .pending;
+            return .reschedule;
         }
     };
 

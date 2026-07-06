@@ -77,11 +77,11 @@ pub fn sendFrameBlocking(fd: c.fd_t, message_type: frame.MessageType, payload: [
     try core_blocking.fromTest().writeAll(fd, frame_bytes);
 }
 
-pub fn sendFrameWithAttachedKindAndBytesBlocking(
+pub fn sendFrameWithAttachmentBlocking(
     fd: c.fd_t,
-    options: frame.AttachedFrameOptions,
+    options: frame.FrameAttachmentOptions,
 ) !void {
-    const frame_bytes = try frame.encodeFrameWithAttachedKindAndBytes(std.testing.allocator, options);
+    const frame_bytes = try frame.encodeFrameWithAttachment(std.testing.allocator, options);
     defer std.testing.allocator.free(frame_bytes);
     try core_blocking.fromTest().writeAll(fd, frame_bytes);
 }
@@ -123,18 +123,12 @@ pub fn sendTerminalEmulatorItemFrameBlocking(
     fd: c.fd_t,
     item: frame.pb.TerminalEmulatorItem,
 ) !void {
-    const envelope = try typed_send.encodeClientRemoteEnvelopePayload(allocator, typed_send.clientRemoteEnvelopeContent());
-    defer allocator.free(envelope);
-    const attached = try typed_send.encodeClientRemoteItemPayload(
+    const payload = try typed_send.encodeClientRemoteItemPayload(
         allocator,
-        typed_send.clientRemoteItemPayload(0, .{ .terminal_emulator = item }),
+        typed_send.clientRemoteItem(.{ .terminal_emulator = item }),
     );
-    defer allocator.free(attached);
-    try sendFrameWithAttachedKindAndBytesBlocking(fd, .{
-        .message_type = .client_remote,
-        .payload = envelope,
-        .attached_bytes = attached,
-    });
+    defer allocator.free(payload);
+    try sendFrameBlocking(fd, .client_remote_item, payload);
 }
 
 pub fn sendTerminalEmulatorPayloadFrameBlocking(
@@ -158,16 +152,16 @@ pub fn readFrameForTest(allocator: std.mem.Allocator, fd: c.fd_t) !frame.OwnedFr
 
     var decoded = try frame.decodeMessageEnvelopeAlloc(allocator, message);
     errdefer decoded.frame.deinit(allocator);
-    if (decoded.attached_bytes_len == 0) return decoded.frame;
+    if (decoded.bytes_len == 0) return decoded.frame;
 
-    switch (decoded.attached_kind) {
-        .RAW => {
-            decoded.frame.attached_bytes = try allocator.alloc(u8, decoded.attached_bytes_len);
+    switch (decoded.attachment_kind) {
+        .RAW, .FRAME => {
+            decoded.frame.attached_bytes = try allocator.alloc(u8, decoded.bytes_len);
             try blocking.readExact(fd, decoded.frame.attached_bytes);
             return decoded.frame;
         },
         .SCM_RIGHTS => {
-            if (decoded.attached_bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
+            if (decoded.bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
             decoded.frame.fd = try recvScmRightsForTest(fd);
             if (!try frame.frameCanCarryScmRightsFd(allocator, &decoded.frame)) {
                 return error.InvalidFileDescriptorCarrierFrame;

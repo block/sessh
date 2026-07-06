@@ -65,14 +65,16 @@ fn forwardBridgeFramesToDaemon(
     }
 
     const stdio_dispatcher = dispatcher.get();
-    var client_to_daemon = try BridgeFramePipe.init(
+    var client_to_daemon: BridgeFramePipe = undefined;
+    try client_to_daemon.init(
         allocator,
         stdio_dispatcher,
         fds.stdin,
         fds.daemon,
     );
     defer client_to_daemon.deinit();
-    var daemon_to_client = try BridgeFramePipe.init(
+    var daemon_to_client: BridgeFramePipe = undefined;
+    try daemon_to_client.init(
         allocator,
         stdio_dispatcher,
         fds.daemon,
@@ -112,19 +114,26 @@ const BridgeFramePipe = struct {
     task: dispatcher.DispatchTask = dispatcher.DispatchTask.uninitialized(),
 
     fn init(
+        self: *BridgeFramePipe,
         allocator: std.mem.Allocator,
         stdio_dispatcher: *dispatcher.Dispatcher,
         source_fd: c.fd_t,
         sink_fd: c.fd_t,
-    ) !BridgeFramePipe {
+    ) !void {
         var source = try stdio_dispatcher.frameSource(source_fd);
         errdefer source.deinit();
         var sink = try stdio_dispatcher.frameSink(.{ .allocator = allocator, .fd = sink_fd });
         errdefer sink.deinit();
-        return .{
+        var task = dispatcher.initTask(BridgeFramePipe, allocator, self, runBridgeFramePipeTask);
+        errdefer task.deinit();
+        task.setSourceReadiness(.any);
+        try task.requireSource(source);
+        try task.requireSinkCapacity(sink);
+        self.* = .{
             .allocator = allocator,
             .source = source,
             .sink = sink,
+            .task = task,
         };
     }
 
@@ -135,26 +144,18 @@ const BridgeFramePipe = struct {
     }
 
     fn schedule(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !void {
-        self.task = dispatcher.initTask(BridgeFramePipe, self.allocator, self, runBridgeFramePipeTask);
-        self.task.setSourceReadiness(.any);
-        try self.task.requireSource(self.source);
-        try self.task.requireSinkCapacity(self.sink);
         try self.task.schedule(stdio_dispatcher);
     }
 
     fn run(self: *BridgeFramePipe, stdio_dispatcher: *dispatcher.Dispatcher) !dispatch_io.DispatchTaskStatus {
-        if (self.sink.takeWriteError() != null) {
-            stdio_dispatcher.stop();
-            return .done;
-        }
-        if (self.source.eof()) {
+        if (self.sink.sinkError() != null or self.source.eof()) {
             stdio_dispatcher.stop();
             return .done;
         }
         var owned_frame = try self.source.readFrame();
         defer owned_frame.deinit(self.allocator);
         try self.writeFrame(&owned_frame);
-        return .pending;
+        return .reschedule;
     }
 
     fn writeFrame(self: *BridgeFramePipe, owned_frame: *protocol.OwnedFrame) !void {

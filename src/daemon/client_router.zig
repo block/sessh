@@ -246,7 +246,7 @@ fn readInitialRequest(
 // task identifies the current protocol phase; phase transitions schedule the
 // next task and let the current one finish.
 fn readReadyClientFrame(context: *ClientContext) !?protocol.OwnedFrame {
-    if (context.sink.takeWriteError()) |err| return err;
+    if (context.sink.sinkError()) |err| return err;
     if (context.source.eof()) {
         closeDaemonClient(context, .peer_disconnected);
         return null;
@@ -291,9 +291,9 @@ fn handleInitialDaemonTunnelRequest(
         switch (payload) {
             .ping => {
                 try frame_sink_writer.writeDaemonTunnelPayload(context.sink, .{ .pong = .{} });
-                return .pending;
+                return .reschedule;
             },
-            .pong => return .pending,
+            .pong => return .reschedule,
             .remote_process_cleanup_request => |request| {
                 try daemon_cleanup.handleRemoteProcessCleanupRequestQueued(.{
                     .allocator = allocator,
@@ -302,7 +302,7 @@ fn handleInitialDaemonTunnelRequest(
                     .identity = context.identity,
                     .request = request,
                 });
-                return .pending;
+                return .reschedule;
             },
             else => {},
         }
@@ -611,12 +611,26 @@ test "initial client-remote terminal frame returns protocol error" {
     var context_open = true;
     errdefer if (context_open) context.deinit();
 
-    const payload = try protocol.encodeClientRemotePayload(allocator, .{ .terminal_emulator = .{ .payload = .{ .resize = .{
-        .terminal_rows = 24,
-        .terminal_cols = 80,
-    } } } });
+    const content_frame = try protocol.encodeClientRemoteItemFrame(
+        allocator,
+        protocol.clientRemoteItem(.{ .terminal_emulator = .{ .payload = .{ .resize = .{
+            .terminal_rows = 24,
+            .terminal_cols = 80,
+        } } } }),
+        &.{},
+    );
+    defer allocator.free(content_frame);
+    const payload = try protocol.encodeClientRemoteEnvelopePayload(
+        allocator,
+        protocol.clientRemoteEnvelopeContent(),
+    );
     defer allocator.free(payload);
-    try protocol_test_helpers.sendFrameBlocking(socket_pair[1], .client_remote, payload);
+    try protocol_test_helpers.sendFrameWithAttachmentBlocking(socket_pair[1], .{
+        .message_type = .client_remote,
+        .payload = payload,
+        .attachment_kind = .FRAME,
+        .attached_bytes = content_frame,
+    });
 
     try context.read_initial_request_task.schedule(&d);
     try std.testing.expectEqual(dispatcher.LoopExit.implicit, try d.loopForBlocking());
@@ -628,6 +642,6 @@ test "initial client-remote terminal frame returns protocol error" {
     var message = try protocol.decodePayload(hpb.Error, allocator, error_frame.payload);
     defer message.deinit(allocator);
     try std.testing.expectEqualStrings("PROTOCOL_ERROR", message.code);
-    try std.testing.expectEqualStrings("initial client remote frame must open a stream", message.message);
+    try std.testing.expectEqualStrings("initial client remote frame cannot carry content", message.message);
     try std.testing.expectEqual(@as(usize, 0), active_local_clients);
 }

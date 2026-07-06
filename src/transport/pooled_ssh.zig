@@ -247,7 +247,7 @@ test "pooled mux backpressure is per logical stream" {
 
     const queued_payload = try protocol.encodeClientDaemonPayload(allocator, .{ .retry_now = .{} });
     defer allocator.free(queued_payload);
-    try blocked.pending_frame_writes.appendFrame(.client_daemon, queued_payload, &.{}, .forwarded_from_daemon);
+    try blocked.pending_frame_writes.appendFrame(.client_daemon, queued_payload, .RAW, &.{}, .forwarded_from_daemon);
     defer {
         blocked.pending_frame_writes.deinit();
     }
@@ -448,7 +448,7 @@ fn readPooledSshTransportRemote(
         notifyPooledSshTransportRemoteClosed(daemon_dispatcher, transport);
         return .done;
     };
-    return .pending;
+    return .reschedule;
 }
 
 // Read one readiness unit from the OpenSSH stdout side of the pooled tunnel.
@@ -881,7 +881,7 @@ fn pollPooledSshTransportBootstrapExit(
             return .done;
         }
         task.setTimerAfter(daemon_dispatcher, bootstrap_process_exit_poll_ms);
-        return .pending;
+        return .reschedule;
     };
     if (pollPooledSshTransportExit(transport)) |term| {
         daemon_log.infof(transport.allocator, "bootstrap exit poll observed ssh exit host={s}", .{transport.display_host});
@@ -889,7 +889,7 @@ fn pollPooledSshTransportBootstrapExit(
         return .done;
     }
     schedulePooledSshTransportBootstrapExitPoll(daemon_dispatcher, transport, err);
-    return .pending;
+    return .reschedule;
 }
 
 fn sendPooledSshTransportConnectionEvent(
@@ -934,7 +934,7 @@ fn readPooledSshTransportStderr(
         transport.stderr_task.cancel();
         return .done;
     };
-    return if (transport.stderr_source.isInitialized()) .pending else .done;
+    return if (transport.stderr_source.isInitialized()) .reschedule else .done;
 }
 
 fn writePooledSshTransportRemote(
@@ -956,7 +956,7 @@ fn writePooledSshTransportRemote(
         }
         return .done;
     };
-    return .pending;
+    return .reschedule;
 }
 
 fn waitForBootstrapReadAfterWriteFailure(
@@ -981,7 +981,7 @@ fn writePooledSshTransportRemoteInner(
     transport: *PooledSshTransport,
     daemon_dispatcher: *dispatcher.Dispatcher,
 ) !void {
-    if (transport.stdin_sink.takeWriteError()) |err| return err;
+    if (transport.stdin_sink.sinkError()) |err| return err;
     if (transport.stdin_sink.hasPendingWrite()) return;
 
     var completed = transport.remote_write_kind.?;
@@ -1187,7 +1187,7 @@ fn readPooledSshTransportClient(
         finishPooledSshTransportClient(pooledClientContext(daemon_dispatcher, client), .send);
         return .done;
     };
-    return .pending;
+    return .reschedule;
 }
 
 // Service one local client attached to the pool. Reads are paused whenever the
@@ -1230,7 +1230,7 @@ fn writePooledSshTransportClient(ctx: PooledClientContext) !bool {
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
-    if (client.sink.takeWriteError() != null) {
+    if (client.sink.sinkError() != null) {
         finishPooledSshTransportClient(ctx, .send);
         return false;
     }
@@ -1238,10 +1238,9 @@ fn writePooledSshTransportClient(ctx: PooledClientContext) !bool {
     const kind = client.write_kind orelse return true;
     client.write_kind = null;
 
-    var proxy_ack_needed = false;
     switch (kind) {
         .forwarded_from_daemon => {},
-        .proxy_payload => proxy_ack_needed = true,
+        .proxy_payload => {},
         .finish_after_write => |finish| {
             finishPooledSshTransportClient(ctx, RemoteHangup.fromBool(finish.send_hangup));
             return false;
@@ -1252,9 +1251,7 @@ fn writePooledSshTransportClient(ctx: PooledClientContext) !bool {
     }
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
 
-    if (proxy_ack_needed and client.kind == .proxy and client.state != .done) {
-        try sendPooledProxyAck(ctx);
-    } else if (!pooledSshTransportHasClientWrites(transport)) {
+    if (!pooledSshTransportHasClientWrites(transport)) {
         try resumePooledSshTransportRemoteRead(daemon_dispatcher, transport);
     }
     return true;
@@ -1267,20 +1264,10 @@ fn pooledSshTransportHasClientWrites(transport: *const PooledSshTransport) bool 
     return false;
 }
 
-fn sendPooledProxyAck(ctx: PooledClientContext) !void {
-    const daemon_dispatcher = ctx.daemon_dispatcher;
-    const transport = ctx.transport;
-    const client = ctx.client;
-    var bytes: ?[]u8 = try mux_tunnel.encodeAckFrameBytes(transport.allocator, client.stream_id, client.inbound_next_index);
-    errdefer if (bytes) |value| transport.allocator.free(value);
-    const owned_bytes = bytes.?;
-    bytes = null;
-    try startPooledSshTransportRemoteFrameBytes(transport, daemon_dispatcher, .{ .bytes = owned_bytes, .kind = .proxy_ack });
-}
-
 const PooledClientFrameWriteRequest = struct {
     message_type: protocol.MessageType,
     payload: []const u8,
+    attachment_kind: protocol.pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []const u8 = &.{},
     kind: PooledSshTransportClientWriteKind,
 };
@@ -1289,7 +1276,7 @@ fn startPooledSshTransportClientFrameWrite(ctx: PooledClientContext, request: Po
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const client = ctx.client;
     if (client.write_kind != null or client.sink.hasPendingWrite()) {
-        try client.pending_frame_writes.appendFrame(request.message_type, request.payload, request.attached_bytes, request.kind);
+        try client.pending_frame_writes.appendFrame(request.message_type, request.payload, request.attachment_kind, request.attached_bytes, request.kind);
         try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
         return;
     }
@@ -1297,26 +1284,44 @@ fn startPooledSshTransportClientFrameWrite(ctx: PooledClientContext, request: Po
     if (request.attached_bytes.len == 0) {
         try client.sink.writeFrame(request.message_type, request.payload);
     } else {
-        try client.sink.writeFrameWithAttachedBytes(request.message_type, request.payload, request.attached_bytes);
+        try client.sink.writeFrameWithAttachment(request.message_type, request.payload, request.attachment_kind, request.attached_bytes);
     }
     client.write_kind = request.kind;
+    try updatePooledSshTransportClientSource(daemon_dispatcher, client);
+}
+
+fn startPooledSshTransportClientEncodedFrameWrite(
+    ctx: PooledClientContext,
+    encoded_frame: []const u8,
+    kind: PooledSshTransportClientWriteKind,
+) !void {
+    const daemon_dispatcher = ctx.daemon_dispatcher;
+    const client = ctx.client;
+    if (client.write_kind != null or client.sink.hasPendingWrite()) {
+        try client.pending_frame_writes.appendEncodedFrame(encoded_frame, kind);
+        try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
+        return;
+    }
+    try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
+    try client.sink.writeEncodedFrameBytes(encoded_frame);
+    client.write_kind = kind;
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
 }
 
 fn startPooledSshTransportClientRemoteItemWrite(
     ctx: PooledClientContext,
     stream: pb.ClientRemoteItem,
+    attached_bytes: []const u8,
     kind: PooledSshTransportClientWriteKind,
 ) !void {
     const allocator = ctx.transport.allocator;
-    const payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
+    const payload = try protocol.encodeClientRemoteItemPayload(allocator, stream);
     defer allocator.free(payload);
-    const attached = try protocol.encodeClientRemoteItemPayload(allocator, stream);
-    defer allocator.free(attached);
     try startPooledSshTransportClientFrameWrite(ctx, .{
-        .message_type = .client_remote,
+        .message_type = .client_remote_item,
         .payload = payload,
-        .attached_bytes = attached,
+        .attachment_kind = .RAW,
+        .attached_bytes = attached_bytes,
         .kind = kind,
     });
 }
@@ -1343,10 +1348,12 @@ fn startNextQueuedPooledSshTransportClientFrameWrite(ctx: PooledClientContext) !
     var next = client.pending_frame_writes.popFirst() orelse return false;
     defer next.deinit(client.transport.allocator);
     try ensurePooledSshTransportClientSource(daemon_dispatcher, client);
-    if (next.attached_bytes.len == 0) {
+    if (next.encoded_frame) |encoded_frame| {
+        try client.sink.writeEncodedFrameBytes(encoded_frame);
+    } else if (next.attached_bytes.len == 0) {
         try client.sink.writeFrame(next.message_type, next.payload);
     } else {
-        try client.sink.writeFrameWithAttachedBytes(next.message_type, next.payload, next.attached_bytes);
+        try client.sink.writeFrameWithAttachment(next.message_type, next.payload, next.attachment_kind, next.attached_bytes);
     }
     client.write_kind = next.kind;
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
@@ -1772,12 +1779,12 @@ fn forwardPooledSshTransportClientFrame(
                 .send_hangup = true,
             });
         },
-        .client_remote => {
+        .client_remote, .client_remote_item => {
             switch (client.kind) {
                 .te => {
                     var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(transport.allocator, frame);
                     defer item.deinit(transport.allocator);
-                    try sendPooledTerminalMuxPayload(ctx, item);
+                    try sendPooledMuxContentFrame(ctx, frame);
                 },
                 .proxy => {
                     try forwardPooledProxyClientItem(ctx, frame);
@@ -1862,12 +1869,12 @@ fn sendPooledTerminalMuxOpen(
 // Send proxy stream startup as one mux open carrying the typed proxy request.
 fn sendPooledProxyMuxOpen(
     ctx: PooledClientContext,
-    request: pb.ProxyStreamItem.Open,
+    resume_request: pb.ProxyStreamItem.Resume,
 ) !void {
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
-    const canonical = try guid_ref.canonicalProxyGuid(transport.allocator, request.proxy_guid);
+    const canonical = try guid_ref.canonicalProxyGuid(transport.allocator, resume_request.proxy_guid);
     defer transport.allocator.free(canonical);
     client.kind = .proxy;
     try client.proxy_guid.set(canonical);
@@ -1883,7 +1890,7 @@ fn sendPooledProxyMuxOpen(
     var envelope_open_bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeOpenFrameBytes(
         transport.allocator,
         client.stream_id,
-        protocol.clientRemoteOpenProxy(request),
+        protocol.clientRemoteOpenProxy(resume_request),
     );
     errdefer if (envelope_open_bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
@@ -1904,29 +1911,30 @@ fn forwardPooledProxyClientItem(
 ) !void {
     const transport = ctx.transport;
     const client = ctx.client;
+    if (frame.message_type == .client_remote_item) {
+        var content = try protocol.decodeClientRemoteContent(transport.allocator, frame);
+        defer content.deinit(transport.allocator);
+        const proxy = switch (content.item.item orelse return error.MissingClientRemotePayloadItem) {
+            .proxy => |proxy_item| proxy_item,
+            else => return error.UnexpectedClientRemotePayloadItem,
+        };
+        _ = proxy;
+        try sendPooledMuxContentFrame(ctx, frame);
+        return;
+    }
+
     var envelope = try protocol.decodeClientRemoteEnvelope(transport.allocator, frame.payload);
     defer envelope.deinit(transport.allocator);
     switch (envelope.message orelse return error.MissingClientRemoteItemMessage) {
         .content => {
-            var stream_frame = try protocol.decodeClientRemoteItem(transport.allocator, frame.attached_bytes);
-            defer stream_frame.deinit(transport.allocator);
-            switch (stream_frame.message orelse return error.MissingClientRemoteItemMessage) {
-                .payload => |stream_payload| {
-                    const proxy = switch (stream_payload.item orelse return error.MissingClientRemotePayloadItem) {
-                        .proxy => |proxy_item| proxy_item,
-                        else => return error.UnexpectedClientRemotePayloadItem,
-                    };
-                    try sendPooledProxyMuxPayload(ctx, proxy);
-                },
-                .@"resume", .resume_ok, .ack => {
-                    _ = failPooledSshTransportClientWithError(pooledClientContext(ctx.daemon_dispatcher, client), .{
-                        .code = "PROTOCOL_ERROR",
-                        .message = "unexpected proxy stream control frame",
-                        .send_hangup = true,
-                    });
-                    return;
-                },
-            }
+            var content = try protocol.decodeClientRemoteContent(transport.allocator, frame);
+            defer content.deinit(transport.allocator);
+            const proxy = switch (content.item.item orelse return error.MissingClientRemotePayloadItem) {
+                .proxy => |proxy_item| proxy_item,
+                else => return error.UnexpectedClientRemotePayloadItem,
+            };
+            _ = proxy;
+            try sendPooledMuxContentFrame(ctx, frame);
         },
         .eof => try sendPooledProxyMuxEof(ctx),
         .reset => |reset| try sendPooledProxyMuxReset(ctx, reset),
@@ -1941,18 +1949,16 @@ fn forwardPooledProxyClientItem(
     }
 }
 
-fn sendPooledProxyMuxPayload(
+fn sendPooledMuxContentFrame(
     ctx: PooledClientContext,
-    item: pb.ProxyStreamItem,
+    frame: *const protocol.OwnedFrame,
 ) !void {
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
-    var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
-        transport.allocator,
-        client.stream_id,
-        protocol.clientRemoteItemPayload(client.outbound_next_index, .{ .proxy = item }),
-    );
+    const content_frame = try protocol.encodeClientRemoteContentFrame(transport.allocator, frame);
+    defer transport.allocator.free(content_frame);
+    var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentEncodedFrameBytes(transport.allocator, client.stream_id, content_frame);
     errdefer if (bytes) |value| transport.allocator.free(value);
     client.read_paused = true;
     try updatePooledSshTransportClientSource(daemon_dispatcher, client);
@@ -1960,7 +1966,6 @@ fn sendPooledProxyMuxPayload(
     const owned_bytes = bytes.?;
     bytes = null;
     try startPooledSshTransportRemoteFrameBytes(transport, daemon_dispatcher, .{ .bytes = owned_bytes, .kind = .{ .client_to_daemon = client } });
-    client.outbound_next_index +|= 1;
 }
 
 fn sendPooledProxyMuxEof(ctx: PooledClientContext) !void {
@@ -2015,30 +2020,6 @@ fn sendPooledProxyMuxReset(
 fn queueProxyDiagnosticsFrameToPooledClient(ctx: *anyopaque, daemon_dispatcher: *dispatcher.Dispatcher, frame: protocol.OwnedFrame) !void {
     const client: *PooledSshTransportClient = @ptrCast(@alignCast(ctx));
     try startPooledSshTransportClientFrameWrite(pooledClientContext(daemon_dispatcher, client), .{ .message_type = frame.message_type, .payload = frame.payload, .kind = .forwarded_from_daemon });
-}
-
-fn sendPooledTerminalMuxPayload(
-    ctx: PooledClientContext,
-    item: pb.TerminalEmulatorItem,
-) !void {
-    // Convert a client_remote terminal item into a daemon-tunnel mux payload and
-    // pause client reads until that frame is accepted by the shared SSH writer.
-    const daemon_dispatcher = ctx.daemon_dispatcher;
-    const transport = ctx.transport;
-    const client = ctx.client;
-    var bytes: ?[]u8 = try mux_tunnel.encodeMuxEnvelopeContentFrameBytes(
-        transport.allocator,
-        client.stream_id,
-        protocol.clientRemoteItemPayload(client.outbound_next_index, .{ .terminal_emulator = item }),
-    );
-    errdefer if (bytes) |value| transport.allocator.free(value);
-    client.read_paused = true;
-    try updatePooledSshTransportClientSource(daemon_dispatcher, client);
-    try pausePooledSshTransportClientReads(daemon_dispatcher, transport);
-    const owned_bytes = bytes.?;
-    bytes = null;
-    try startPooledSshTransportRemoteFrameBytes(transport, daemon_dispatcher, .{ .bytes = owned_bytes, .kind = .{ .client_to_daemon = client } });
-    client.outbound_next_index +|= 1;
 }
 
 // Dispatch one frame from the remote daemon. Tunnel-level cleanup/control is
@@ -2162,12 +2143,13 @@ fn handlePooledRemoteProxyMuxEnvelope(
             notePooledMuxOpenOk(client);
         },
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentItem(transport.allocator, frame);
-            defer stream.deinit(transport.allocator);
-            switch (stream.message orelse return error.MissingReturnedMuxContentItemMessage) {
-                .payload => |payload| try handlePooledRemoteProxyMuxPayload(ctx, payload),
-                .@"resume", .resume_ok, .ack => {},
-            }
+            var content = try protocol.decodeMuxEnvelopeContent(transport.allocator, frame);
+            defer content.deinit(transport.allocator);
+            const proxy = switch (content.item.item orelse return error.MissingReturnedMuxContentItemMessage) {
+                .proxy => |value| value,
+                else => return error.UnexpectedMuxPayloadItem,
+            };
+            try handlePooledRemoteProxyMuxContentFrame(ctx, proxy, frame);
         },
         .reset => |reset| {
             notePooledMuxFirstPayload(transport, client);
@@ -2189,38 +2171,26 @@ fn handlePooledRemoteProxyMuxEnvelope(
             startPooledClientProxyEof(ctx) catch finishPooledSshTransportClient(ctx, .none);
             return true;
         },
-        .window_update => {},
+        .capacity => {},
         .open => return error.UnexpectedReturnedMuxOpen,
     }
     _ = daemon_dispatcher;
     return true;
 }
 
-fn handlePooledRemoteProxyMuxPayload(
+fn handlePooledRemoteProxyMuxContentFrame(
     ctx: PooledClientContext,
-    payload: pb.ClientRemoteItem.Payload,
+    proxy_item: pb.ProxyStreamItem,
+    frame: *const protocol.OwnedFrame,
 ) !void {
+    if (frame.attachment_kind != .FRAME or frame.attached_bytes.len == 0) return error.UnexpectedMuxPayloadItem;
+    _ = proxy_item.payload orelse return error.UnexpectedMuxPayloadItem;
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
     notePooledMuxFirstPayload(transport, client);
-    const proxy_item = switch (payload.item orelse return error.MissingMuxPayloadItem) {
-        .proxy => |proxy| proxy,
-        else => return error.UnexpectedMuxPayloadItem,
-    };
-    if (payload.index < client.inbound_next_index) {
-        try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-        try sendPooledProxyAck(ctx);
-        return;
-    }
-    if (payload.index > client.inbound_next_index) return error.StreamOffsetGap;
-    client.inbound_next_index +|= 1;
     try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-    try startPooledSshTransportClientRemoteItemWrite(
-        ctx,
-        protocol.clientRemoteItemPayload(payload.index, .{ .proxy = proxy_item }),
-        .proxy_payload,
-    );
+    try startPooledSshTransportClientEncodedFrameWrite(ctx, frame.attached_bytes, .proxy_payload);
 }
 
 fn startPooledClientProxyEof(ctx: PooledClientContext) !void {
@@ -2255,12 +2225,13 @@ fn handlePooledRemoteTerminalMuxEnvelope(
     switch (message) {
         .open_ok => notePooledMuxOpenOk(client),
         .content => {
-            var stream = try protocol.decodeMuxEnvelopeContentItem(transport.allocator, frame);
-            defer stream.deinit(transport.allocator);
-            switch (stream.message orelse return error.MissingReturnedMuxContentItemMessage) {
-                .payload => |payload| try handlePooledRemoteTerminalMuxPayload(ctx, payload),
-                .@"resume", .resume_ok, .ack => {},
-            }
+            var content = try protocol.decodeMuxEnvelopeContent(transport.allocator, frame);
+            defer content.deinit(transport.allocator);
+            const terminal = switch (content.item.item orelse return error.MissingReturnedMuxContentItemMessage) {
+                .terminal_emulator => |value| value,
+                else => return error.UnexpectedMuxPayloadItem,
+            };
+            try handlePooledRemoteTerminalMuxContentFrame(ctx, terminal, frame);
         },
         .reset => |reset| {
             try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
@@ -2275,34 +2246,24 @@ fn handlePooledRemoteTerminalMuxEnvelope(
             if (finishPooledClientAfterCurrentWrite(client, .none)) return true;
             finishPooledSshTransportClient(ctx, .none);
         },
-        .window_update => {},
+        .capacity => {},
         .open => return error.UnexpectedReturnedMuxOpen,
     }
     return true;
 }
 
-fn handlePooledRemoteTerminalMuxPayload(
+fn handlePooledRemoteTerminalMuxContentFrame(
     ctx: PooledClientContext,
-    payload: pb.ClientRemoteItem.Payload,
+    te_item: pb.TerminalEmulatorItem,
+    frame: *const protocol.OwnedFrame,
 ) !void {
-    // Terminal mux payloads become client_remote frames for the visible client.
-    // The mux payload index is tracked before forwarding so reconnect can
-    // resume from the correct terminal stream point.
+    if (frame.attachment_kind != .FRAME or frame.attached_bytes.len == 0) return error.UnexpectedMuxPayloadItem;
     const daemon_dispatcher = ctx.daemon_dispatcher;
     const transport = ctx.transport;
     const client = ctx.client;
     notePooledMuxFirstPayload(transport, client);
-    const te_item = switch (payload.item orelse return error.MissingMuxPayloadItem) {
-        .terminal_emulator => |terminal_emulator| terminal_emulator,
-        else => return error.UnexpectedMuxPayloadItem,
-    };
-    client.inbound_next_index = @max(client.inbound_next_index, payload.index +| 1);
     try pausePooledSshTransportRemoteRead(daemon_dispatcher, transport);
-    try startPooledSshTransportClientRemoteItemWrite(
-        ctx,
-        protocol.clientRemoteItemPayload(payload.index, .{ .terminal_emulator = te_item }),
-        .forwarded_from_daemon,
-    );
+    try startPooledSshTransportClientEncodedFrameWrite(ctx, frame.attached_bytes, .forwarded_from_daemon);
     if (te_item.payload) |te_payload| {
         if (te_payload == .session_ended) client.session_ended = true;
     }

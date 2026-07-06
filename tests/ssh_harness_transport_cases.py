@@ -625,29 +625,8 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
     def set_client_remote_transport(conn):
         set_pending_client_remote_transport(conn, make_ssh_transport_acquire(host="test-host", bootstrap=True))
 
-    def send_client_remote_frame(conn, stream_frame):
-        send_client_remote_item(conn, stream_frame)
-
-    def recv_client_remote_frame(conn, timeout=30.0):
-        old_timeout = conn.gettimeout()
-        conn.settimeout(timeout)
-        try:
-            while True:
-                message_type, payload = recv_frame(conn)
-                if message_type == "error":
-                    error = sessh_hpb().Error()
-                    error.ParseFromString(payload)
-                    raise AssertionError(f"protocol error while waiting for proxy stream frame: {error.code}: {error.message}")
-                if message_type != "client_remote":
-                    continue
-                stream_frame = sessh_pb().ClientRemoteItem()
-                stream_frame.ParseFromString(payload)
-                return stream_frame
-        finally:
-            conn.settimeout(old_timeout)
-
     def send_proxy_open(conn, session_index):
-        request = sessh_pb().ProxyStreamItem.Open(
+        request = sessh_pb().ProxyStreamItem.Resume(
             proxy_guid=proxy_guids[session_index - 1],
             proxy_host="localhost",
             proxy_port=server_port,
@@ -656,23 +635,19 @@ def test_ssh_proxy_streams_pool_tcp_connection(tmp):
 
     def send_proxy_data(conn, data):
         frame = sessh_pb().ClientRemoteItem()
-        frame.payload.index = 0
-        frame.payload.proxy.data.offset = 0
-        frame.payload.proxy.data.chunk = data
-        send_client_remote_frame(conn, frame)
+        frame.proxy.data.offset = 0
+        send_client_remote_item(conn, frame, attached=data)
 
     def recv_proxy_data_until(conn, needle):
         end = time.monotonic() + 30.0
         chunks = []
         while time.monotonic() < end:
-            stream_frame = recv_client_remote_frame(conn, timeout=max(0.1, end - time.monotonic()))
-            if stream_frame.WhichOneof("message") != "payload":
+            stream_frame = recv_client_remote_item(conn, timeout=max(0.1, end - time.monotonic()))
+            if stream_frame.item.WhichOneof("item") != "proxy":
                 continue
-            if stream_frame.payload.WhichOneof("item") != "proxy":
+            if stream_frame.item.proxy.WhichOneof("payload") != "data":
                 continue
-            if stream_frame.payload.proxy.WhichOneof("payload") != "data":
-                continue
-            chunks.append(stream_frame.payload.proxy.data.chunk)
+            chunks.append(stream_frame.attached)
             if needle in b"".join(chunks):
                 return
         raise AssertionError(f"did not receive proxy data {needle!r}: {chunks!r}")

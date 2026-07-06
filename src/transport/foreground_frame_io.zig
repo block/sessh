@@ -37,16 +37,16 @@ pub fn readFrame(options: ReadOptions) !protocol.OwnedFrame {
     var decoded = try protocol.decodeMessageEnvelopeAlloc(options.allocator, message);
     errdefer decoded.frame.deinit(options.allocator);
 
-    if (decoded.attached_bytes_len == 0) return decoded.frame;
+    if (decoded.bytes_len == 0) return decoded.frame;
 
-    switch (decoded.attached_kind) {
-        .RAW => {
-            decoded.frame.attached_bytes = try options.allocator.alloc(u8, decoded.attached_bytes_len);
+    switch (decoded.attachment_kind) {
+        .RAW, .FRAME => {
+            decoded.frame.attached_bytes = try options.allocator.alloc(u8, decoded.bytes_len);
             try readExactForeground(options, decoded.frame.attached_bytes, error.TruncatedFrame, error.TruncatedFrame);
             return decoded.frame;
         },
         .SCM_RIGHTS => {
-            if (decoded.attached_bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
+            if (decoded.bytes_len != 1) return error.InvalidFileDescriptorCarrierFrame;
             decoded.frame.fd = try readScmRightsMarkerForeground(options);
             if (!try protocol.frameCanCarryScmRightsFd(options.allocator, &decoded.frame)) {
                 return error.InvalidFileDescriptorCarrierFrame;
@@ -94,21 +94,21 @@ pub fn writeEncoded(
     });
 }
 
-pub const AttachedWriteOptions = struct {
+pub const FrameAttachmentWriteOptions = struct {
     blocking: core_blocking.Blocking,
     allocator: std.mem.Allocator,
     fd: c.fd_t,
     message_type: protocol.MessageType,
     payload: []const u8,
-    attached_kind: protocol.pb.Frame.Attached.Kind = .RAW,
+    attachment_kind: protocol.pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []const u8,
 };
 
-pub fn writeFrameWithAttachedBytes(options: AttachedWriteOptions) !void {
-    const frame = try protocol.encodeFrameWithAttachedKindAndBytes(options.allocator, .{
+pub fn writeFrameWithRawAttachment(options: FrameAttachmentWriteOptions) !void {
+    const frame = try protocol.encodeFrameWithAttachment(options.allocator, .{
         .message_type = options.message_type,
         .payload = options.payload,
-        .attached_kind = options.attached_kind,
+        .attachment_kind = options.attachment_kind,
         .attached_bytes = options.attached_bytes,
     });
     defer options.allocator.free(frame);

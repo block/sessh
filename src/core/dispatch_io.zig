@@ -55,8 +55,10 @@ pub const ByteSinkWriteMode = enum {
 };
 
 pub const DispatchTaskStatus = enum {
+    /// Unschedule this task after the callback returns.
     done,
-    pending,
+    /// Keep this task in the dispatcher's circular scheduling set.
+    reschedule,
 };
 
 /// Non-blocking reader for raw bytes from one fd.
@@ -229,18 +231,13 @@ pub const ByteSinkState = struct {
         };
     }
 
-    pub fn hasWriteError(self: *const ByteSinkState) bool {
-        return self.terminal_write_error != null;
-    }
-
-    pub fn markWriteError(self: *ByteSinkState, err: anyerror) void {
+    pub fn markSinkError(self: *ByteSinkState, err: anyerror) void {
+        if (self.terminal_write_error != null) return;
         self.terminal_write_error = err;
     }
 
-    pub fn takeWriteError(self: *ByteSinkState) ?anyerror {
-        const err = self.terminal_write_error orelse return null;
-        self.terminal_write_error = null;
-        return err;
+    pub fn sinkError(self: *const ByteSinkState) ?anyerror {
+        return self.terminal_write_error;
     }
 };
 
@@ -255,7 +252,7 @@ pub const ByteSinkOptions = struct {
 /// Non-blocking reader for sessh frames from one fd.
 ///
 /// The source owns the incremental decode state for one frame at a time:
-/// four-byte length, protobuf `Frame` message, optional attached raw bytes, and
+/// four-byte length, protobuf `Frame` message, optional attachment bytes, and
 /// the one-byte SCM_RIGHTS marker used by local daemon IPC. Task code only sees
 /// complete `OwnedFrame` values.
 pub const FrameSourceState = struct {
@@ -268,7 +265,7 @@ pub const FrameSourceState = struct {
     decoded_frame: ?protocol.OwnedFrame = null,
     ready_frame: ?protocol.OwnedFrame = null,
     attached_filled: usize = 0,
-    attached_kind: pb.Frame.Attached.Kind = .RAW,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
     scm_rights_progress: fd_passing.RecvFdByteProgress = .{},
     eof: bool = false,
 
@@ -357,24 +354,24 @@ pub const FrameSourceState = struct {
                 self.resetPartialStorageOnly();
                 return err;
             };
-            if (decoded.attached_bytes_len == 0) {
+            if (decoded.bytes_len == 0) {
                 self.ready_frame = decoded.frame;
                 self.resetPartialStorageOnly();
                 return .ready;
             }
 
             var frame = decoded.frame;
-            self.attached_kind = decoded.attached_kind;
-            switch (decoded.attached_kind) {
-                .RAW => {
-                    frame.attached_bytes = self.allocator.alloc(u8, decoded.attached_bytes_len) catch |err| {
+            self.attachment_kind = decoded.attachment_kind;
+            switch (decoded.attachment_kind) {
+                .RAW, .FRAME => {
+                    frame.attached_bytes = self.allocator.alloc(u8, decoded.bytes_len) catch |err| {
                         frame.deinit(self.allocator);
                         self.resetPartialStorageOnly();
                         return err;
                     };
                 },
                 .SCM_RIGHTS => {
-                    if (decoded.attached_bytes_len != 1) {
+                    if (decoded.bytes_len != 1) {
                         frame.deinit(self.allocator);
                         self.resetPartialStorageOnly();
                         return error.InvalidFileDescriptorCarrierFrame;
@@ -392,8 +389,8 @@ pub const FrameSourceState = struct {
         }
 
         var frame = &(self.decoded_frame.?);
-        switch (self.attached_kind) {
-            .RAW => {
+        switch (self.attachment_kind) {
+            .RAW, .FRAME => {
                 if (self.attached_filled < frame.attached_bytes.len) {
                     switch (try io.readSomeNonBlocking(self.fd, frame.attached_bytes[self.attached_filled..])) {
                         .would_block => return .blocked,
@@ -469,7 +466,7 @@ pub const FrameSourceState = struct {
         self.attached_filled = 0;
         self.scm_rights_progress.deinit();
         self.scm_rights_progress = .{};
-        self.attached_kind = .RAW;
+        self.attachment_kind = .RAW;
     }
 };
 
@@ -572,18 +569,13 @@ pub const FrameSinkState = struct {
         try self.entries.append(self.allocator, entry);
     }
 
-    pub fn hasWriteError(self: *const FrameSinkState) bool {
-        return self.terminal_write_error != null;
-    }
-
-    pub fn markWriteError(self: *FrameSinkState, err: anyerror) void {
+    pub fn markSinkError(self: *FrameSinkState, err: anyerror) void {
+        if (self.terminal_write_error != null) return;
         self.terminal_write_error = err;
     }
 
-    pub fn takeWriteError(self: *FrameSinkState) ?anyerror {
-        const err = self.terminal_write_error orelse return null;
-        self.terminal_write_error = null;
-        return err;
+    pub fn sinkError(self: *const FrameSinkState) ?anyerror {
+        return self.terminal_write_error;
     }
 };
 
@@ -600,9 +592,10 @@ pub const BoundedFrameWrite = struct {
     max_pending_bytes: usize,
 };
 
-pub const BoundedAttachedFrameWrite = struct {
+pub const BoundedFrameAttachmentWrite = struct {
     message_type: protocol.MessageType,
     payload: []const u8,
+    attachment_kind: pb.Frame.Attachment.Kind = .RAW,
     attached_bytes: []const u8,
     max_pending_bytes: usize,
 };
@@ -816,10 +809,13 @@ test "byte sink write errors are separate from capacity" {
 
     try sink.writeBytes("pending");
     try std.testing.expect(!sink.belowWatermark());
-    sink.markWriteError(error.WriteFailed);
+    sink.markSinkError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
-    try std.testing.expect(sink.hasWriteError());
-    try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
+    try std.testing.expect(sink.sinkError() != null);
+    try std.testing.expectEqual(error.WriteFailed, sink.sinkError().?);
+    sink.markSinkError(error.BrokenPipe);
+    try std.testing.expectEqual(error.WriteFailed, sink.sinkError().?);
+    try std.testing.expect(sink.sinkError() != null);
 }
 
 fn queueTestFrame(sink: *FrameSinkState, message_type: protocol.MessageType, payload: []const u8) !void {
@@ -931,10 +927,13 @@ test "frame sink write errors are separate from capacity" {
     defer std.testing.allocator.free(payload);
     try queueTestFrame(&sink, .client_daemon, payload);
     try std.testing.expect(!sink.belowWatermark());
-    sink.markWriteError(error.WriteFailed);
+    sink.markSinkError(error.WriteFailed);
     try std.testing.expect(!sink.belowWatermark());
-    try std.testing.expect(sink.hasWriteError());
-    try std.testing.expectEqual(error.WriteFailed, sink.takeWriteError().?);
+    try std.testing.expect(sink.sinkError() != null);
+    try std.testing.expectEqual(error.WriteFailed, sink.sinkError().?);
+    sink.markSinkError(error.BrokenPipe);
+    try std.testing.expectEqual(error.WriteFailed, sink.sinkError().?);
+    try std.testing.expect(sink.sinkError() != null);
 }
 
 test "frame sink can send an SCM_RIGHTS frame" {

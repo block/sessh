@@ -42,6 +42,15 @@ pub fn decodePendingClientFrame(
             else
                 .continue_reading;
         },
+        .client_remote_item => {
+            var item = try protocol.decodeClientRemoteTerminalEmulatorItemFrame(allocator, frame);
+            errdefer item.deinit(allocator);
+            if (item.payload == null) {
+                item.deinit(allocator);
+                return .unexpected_empty_terminal_item;
+            }
+            return .{ .terminal_item = item };
+        },
         .client_remote => {
             var envelope = try protocol.decodeClientRemoteEnvelope(allocator, frame.payload);
             defer envelope.deinit(allocator);
@@ -103,21 +112,26 @@ test "pending client protocol decodes terminal open item" {
 
 test "pending client protocol treats resize before open as unexpected" {
     const allocator = std.testing.allocator;
-    const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
-    defer allocator.free(envelope_payload);
-    const stream_payload = try protocol.encodeClientRemoteItemPayload(
+    const content_frame = try protocol.encodeClientRemoteItemFrame(
         allocator,
-        protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{ .payload = .{ .resize = .{
+        protocol.clientRemoteItem(.{ .terminal_emulator = .{ .payload = .{ .resize = .{
             .terminal_rows = 24,
             .terminal_cols = 80,
         } } } }),
+        &.{},
     );
-    defer allocator.free(stream_payload);
+    defer allocator.free(content_frame);
+    const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(
+        allocator,
+        protocol.clientRemoteEnvelopeContent(),
+    );
+    defer allocator.free(envelope_payload);
 
     var frame = protocol.OwnedFrame{
         .message_type = .client_remote,
         .payload = envelope_payload,
-        .attached_bytes = stream_payload,
+        .attachment_kind = .FRAME,
+        .attached_bytes = content_frame,
     };
     var decoded = try decodePendingClientFrame(allocator, &frame);
     defer decoded.deinit(allocator);
@@ -144,18 +158,23 @@ test "pending client protocol rejects non terminal first action" {
 
 test "pending client protocol rejects and releases empty terminal item" {
     const allocator = std.testing.allocator;
-    const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(allocator, protocol.clientRemoteEnvelopeContent());
-    defer allocator.free(envelope_payload);
-    const stream_payload = try protocol.encodeClientRemoteItemPayload(
+    const content_frame = try protocol.encodeClientRemoteItemFrame(
         allocator,
-        protocol.clientRemoteItemPayload(0, .{ .terminal_emulator = .{} }),
+        protocol.clientRemoteItem(.{ .terminal_emulator = .{} }),
+        &.{},
     );
-    defer allocator.free(stream_payload);
+    defer allocator.free(content_frame);
+    const envelope_payload = try protocol.encodeClientRemoteEnvelopePayload(
+        allocator,
+        protocol.clientRemoteEnvelopeContent(),
+    );
+    defer allocator.free(envelope_payload);
 
     var frame = protocol.OwnedFrame{
         .message_type = .client_remote,
         .payload = envelope_payload,
-        .attached_bytes = stream_payload,
+        .attachment_kind = .FRAME,
+        .attached_bytes = content_frame,
     };
     var decoded = try decodePendingClientFrame(allocator, &frame);
     defer decoded.deinit(allocator);
