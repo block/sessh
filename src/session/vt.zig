@@ -68,7 +68,17 @@ pub const FeedWithRenderBarriersRequest = struct {
     bytes: []const u8,
     context: *anyopaque,
     callback: RenderBarrierCallback,
+    clipboard_operation: ?ClipboardOperationCallback = null,
 };
+
+pub const ClipboardOperation = struct {
+    kind: u8,
+    data: []const u8,
+};
+
+// Clipboard operations are transient effects, not screen state. The callback must
+// consume the parser-owned payload synchronously; snapshots never retain it.
+pub const ClipboardOperationCallback = *const fn (*anyopaque, ClipboardOperation) anyerror!void;
 
 pub const PlainSnapshot = struct {
     size: tty.WindowSize,
@@ -196,6 +206,7 @@ pub const SessionTerminal = struct {
     display_clear: ?DisplayClear = null,
     render_barrier_context: ?*anyopaque = null,
     render_barrier_callback: ?RenderBarrierCallback = null,
+    clipboard_operation_callback: ?ClipboardOperationCallback = null,
     render_barrier_seen: bool = false,
 
     pub const CreateOptions = struct {
@@ -254,6 +265,7 @@ pub const SessionTerminal = struct {
         self.display_clear = null;
         self.render_barrier_context = null;
         self.render_barrier_callback = null;
+        self.clipboard_operation_callback = null;
         self.render_barrier_seen = false;
         return self;
     }
@@ -275,9 +287,9 @@ pub const SessionTerminal = struct {
     }
 
     /// Feed PTY bytes while letting the caller flush a draw before screen-mode
-    /// transitions such as entering/leaving the alternate screen. Without these
-    /// barriers, bytes before and after the transition could be rendered against
-    /// the wrong screen model.
+    /// transitions or forward transient clipboard operations. A callback can flush
+    /// pending screen output, so the return value also prevents the worker from
+    /// replaying the same input bytes after such a boundary.
     pub fn feedWithRenderBarriers(
         self: *SessionTerminal,
         request: FeedWithRenderBarriersRequest,
@@ -287,10 +299,12 @@ pub const SessionTerminal = struct {
 
         self.render_barrier_context = request.context;
         self.render_barrier_callback = request.callback;
+        self.clipboard_operation_callback = request.clipboard_operation;
         self.render_barrier_seen = false;
         defer {
             self.render_barrier_context = null;
             self.render_barrier_callback = null;
+            self.clipboard_operation_callback = null;
         }
 
         try self.stream.nextSlice(request.bytes);
@@ -521,6 +535,20 @@ pub const SessionTerminal = struct {
         try self.pending_input_responses.appendSlice(self.allocator, bytes);
     }
 
+    fn clipboardOperation(self: *SessionTerminal, value: ghostty_vt.StreamAction.ClipboardContents) !void {
+        // Like ssh, defer permission to read/write the local clipboard to the
+        // actual terminal. '?' requests a read; other payloads set or clear it.
+        // Only validate the reconstructed OSC envelope, not clipboard safety:
+        // control bytes must not escape it and introduce terminal commands.
+        if (std.mem.indexOfScalar(u8, "cpsq01234567", value.kind) == null) return;
+        for (value.data) |byte| {
+            if (!std.ascii.isPrint(byte)) return;
+        }
+        const callback = self.clipboard_operation_callback orelse return;
+        self.render_barrier_seen = true;
+        try callback(self.render_barrier_context.?, .{ .kind = value.kind, .data = value.data });
+    }
+
     fn queueInputResponseFmt(self: *SessionTerminal, comptime fmt: []const u8, args: anytype) !void {
         var buf: [128]u8 = undefined;
         const bytes = try std.fmt.bufPrint(&buf, fmt, args);
@@ -531,8 +559,8 @@ pub const SessionTerminal = struct {
         switch (req) {
             // Device Attributes is the terminal "what are you?" query. The
             // primary reply below identifies a VT220-class terminal with color
-            // text support; sessh does not advertise sixel or clipboard support
-            // because the VT model does not expose those capabilities yet.
+            // text support. Forwarded capabilities such as clipboard access
+            // depend on the actual terminal and are not advertised here.
             .primary => try self.queueInputResponse("\x1b[?62;22c"),
             .secondary => try self.queueInputResponse("\x1b[>1;10;0c"),
             else => {},
@@ -1228,6 +1256,7 @@ const ModelTrackingHandler = struct {
         }
         switch (action) {
             .window_title => try self.session.setTitleFromTerminal(value.title),
+            .clipboard_contents => try self.session.clipboardOperation(value),
             .color_operation => try self.session.colorOperation(value),
             .erase_display_below => try self.session.noteDisplayClear(.below, value),
             .erase_display_above => try self.session.noteDisplayClear(.above, value),
@@ -1616,6 +1645,44 @@ test "session terminal parses VT streams" {
     try std.testing.expectEqual(@as(u16, 1), snapshot.cursor.position.row);
 }
 
+test "clipboard operations survive split OSC and defer payload policy to the terminal" {
+    const terminal = try testing.createDefaultTerminal();
+    defer terminal.destroy();
+    var context = testing.ClipboardContext{};
+    defer context.bytes.deinit(std.testing.allocator);
+
+    try context.feed(terminal, "\x1b]52;c;Y29w");
+    try std.testing.expectEqual(@as(usize, 0), context.bytes.items.len);
+    try context.feed(terminal, "aWVk\x07");
+    try std.testing.expectEqualStrings("c;Y29waWVk\n", context.bytes.items);
+    context.bytes.clearRetainingCapacity();
+
+    try context.feed(terminal, "\x1b]52;p;dGV4dA==\x1b");
+    try context.feed(terminal, "\\\x1b]52;;\x07");
+    try std.testing.expectEqualStrings("p;dGV4dA==\nc;\n", context.bytes.items);
+    context.bytes.clearRetainingCapacity();
+
+    try context.feed(terminal, "\x1b]52;c;?\x07\x1b]52;c;bad;payload\x07");
+    try std.testing.expectEqualStrings("c;?\nc;bad;payload\n", context.bytes.items);
+    context.bytes.clearRetainingCapacity();
+    try context.feed(terminal, "\x1b]52;x;dGV4dA==\x07\x1b]52;c;\x9c\x07");
+    try std.testing.expectEqual(@as(usize, 0), context.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), terminal.pendingInputResponses().len);
+
+    // The parser can grow beyond its initial OSC buffer for larger selections.
+    try context.feed(terminal, "\x1b]52;c;");
+    const payload = [_]u8{'A'} ** 8192;
+    try context.feed(terminal, &payload);
+    try context.feed(terminal, "\x07");
+    try std.testing.expectEqualStrings(&payload, context.bytes.items[2 .. context.bytes.items.len - 1]);
+    context.bytes.clearRetainingCapacity();
+
+    // Output parsed while detached has no clipboard callback to retain/replay.
+    try terminal.feed("\x1b]52;c;dGV4dA==\x07\x1b]52;c;?\x07");
+    try context.feed(terminal, "plain text");
+    try std.testing.expectEqual(@as(usize, 0), context.bytes.items.len);
+}
+
 test "render barrier fires before alternate screen mode mutates the model" {
     const terminal = try testing.createDefaultTerminal();
     defer terminal.destroy();
@@ -1642,6 +1709,28 @@ test "render barrier fires before alternate screen mode mutates the model" {
 const testing = if (builtin.is_test) struct {
     const default_terminal_size = tty.WindowSize{ .rows = 4, .cols = 20 };
     const default_scrollback_rows: u32 = 100;
+
+    const ClipboardContext = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn feed(self: *ClipboardContext, terminal: *SessionTerminal, bytes: []const u8) !void {
+            _ = try terminal.feedWithRenderBarriers(.{
+                .bytes = bytes,
+                .context = self,
+                .callback = ignoreBarrier,
+                .clipboard_operation = write,
+            });
+        }
+
+        fn ignoreBarrier(_: *anyopaque, _: *SessionTerminal, _: RenderBarrier) anyerror!void {}
+
+        fn write(context: *anyopaque, value: ClipboardOperation) anyerror!void {
+            const self: *ClipboardContext = @ptrCast(@alignCast(context));
+            try self.bytes.appendSlice(std.testing.allocator, &.{ value.kind, ';' });
+            try self.bytes.appendSlice(std.testing.allocator, value.data);
+            try self.bytes.append(std.testing.allocator, '\n');
+        }
+    };
 
     const RenderBarrierContext = struct {
         count: usize = 0,

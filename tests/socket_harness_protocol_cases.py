@@ -421,6 +421,95 @@ def run_split_escape_tail_is_not_replayed_as_text_test(base_env):
             cleanup_runtime(env)
 
 
+def run_clipboard_protocol_test(base_env):
+    # Exercise real PTY output/input without accessing the host clipboard. A DSR
+    # reply confirms the worker consumed detached output before we reconnect.
+    with tempfile.TemporaryDirectory(prefix="sessh-clipboard-", dir="/tmp") as tmp:
+        env = isolated_env(tmp)
+        gate = Path(tmp) / "detached-output"
+        done = Path(tmp) / "detached-consumed"
+        os.mkfifo(gate)
+        shell = Path(tmp) / "clipboard-shell"
+        shell.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, os, sys, tty\n"
+            "tty.setraw(0)\n"
+            "def read_until(suffix):\n"
+            "    data = bytearray()\n"
+            "    while not data.endswith(suffix):\n"
+            "        data.extend(os.read(0, 1))\n"
+            "    return bytes(data)\n"
+            "os.write(1, b'\\x1b[?1000;1004;1006h\\x1b[>7uCOPY_READY')\n"
+            "while True:\n"
+            "    command = read_until(b'\\n').strip()\n"
+            "    if command == b'copy':\n"
+            "        os.write(1, b'\\x1b]52;c;Y29waWVkIHRleHQ=\\x07')\n"
+            "    elif command in (b'read_bel', b'read_st'):\n"
+            "        os.write(1, b'\\x1b]52;c;?\\x07')\n"
+            "        suffix = b'\\x07' if command == b'read_bel' else b'\\x1b\\\\'\n"
+            "        response = read_until(suffix)\n"
+            "        os.write(1, b'\\r\\nREPLY:' + hashlib.sha256(response).hexdigest().encode())\n"
+            "    elif command == b'detach':\n"
+            "        os.write(1, b'\\r\\nDETACH_READY')\n"
+            f"        with open({str(gate)!r}) as control: control.read()\n"
+            "        os.write(1, b'\\x1b]52;c;ZGV0YWNoZWQ=\\x07\\x1b]52;c;?\\x07DETACHED_DONE\\x1b[6n')\n"
+            "        assert read_until(b'R').startswith(b'\\x1b[')\n"
+            f"        open({str(done)!r}, 'w').close()\n"
+        )
+        shell.chmod(0o700)
+        cleanup_runtime(env)
+        try:
+            start_daemon(env)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5.0)
+                conn.connect(str(socket_path(env)))
+                send_hello(conn)
+                set_terminal_size()
+                create_and_open_session(conn, shell)
+                ready = assert_session_ready(recv_until_message(conn, SESSION_READY))
+                recv_draw_until(conn, b"COPY_READY")
+                send_frame(conn, INPUT, pack_bytes(b"copy\n"))
+                _, draws = recv_draw_until(conn, b"\x1b]52;c;Y29waWVkIHRleHQ=")
+                output = b"".join(draw["draw_bytes"] for draw in draws)
+                if output.count(b"\x1b]52;") != 1:
+                    raise AssertionError(f"expected one clipboard write: {output!r}")
+
+                for seq, (command, suffix) in enumerate(((b"read_bel", b"\x07"), (b"read_st", b"\x1b\\")), 1):
+                    send_frame(conn, INPUT, pack_bytes(command + b"\n"))
+                    _, draws = recv_draw_until(conn, b"\x1b]52;c;?")
+                    output = b"".join(draw["draw_bytes"] for draw in draws)
+                    if output.count(b"\x1b]52;c;?") != 1:
+                        raise AssertionError(f"expected one clipboard query: {output!r}")
+                    send_frame(conn, REPAINT_REQUEST, pack_repaint(seq, 0))
+                    _, repaint = recv_repaint_response(conn)
+                    if b"\x1b]52;" in repaint["draw_bytes"]:
+                        raise AssertionError(f"repaint repeated clipboard operation: {repaint!r}")
+                    # Fragment the reply, including the escape delimiters, with
+                    # a payload larger than the input parser's pending buffer.
+                    response = b"\x1b]52;c;" + b"dGV4" * 2048 + suffix
+                    for part in (response[:1], response[1:4], response[4:-2], response[-2:-1], response[-1:]):
+                        send_frame(conn, INPUT, pack_bytes(part))
+                    recv_draw_until(conn, b"REPLY:" + hashlib.sha256(response).hexdigest().encode())
+                send_frame(conn, INPUT, pack_bytes(b"detach\n"))
+                recv_draw_until(conn, b"DETACH_READY")
+
+            with gate.open("w") as control:
+                control.write("go")
+            wait_file(done)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reopened:
+                reopened.settimeout(5.0)
+                reopened.connect(str(socket_path(env)))
+                send_hello(reopened)
+                send_frame(reopened, SESSION_OPEN, pack_session_open(session_guid=ready.session_guid))
+                assert_session_ready(recv_until_message(reopened, SESSION_READY))
+                _, draws = recv_draw_until(reopened, b"DETACHED_DONE")
+                for draw in draws:
+                    if b"\x1b]52;" in draw["draw_bytes"] or b"\x1b]52;" in (draw["visible_client_end_restore_bytes"] or b""):
+                        raise AssertionError(f"reconnect replayed clipboard operation: {draw!r}")
+        finally:
+            cleanup_runtime(env)
+
+
 def run_active_screen_protocol_test(base_env):
     with tempfile.TemporaryDirectory(prefix="sessh-active-screen-", dir="/tmp") as tmp:
         env = isolated_env(tmp)

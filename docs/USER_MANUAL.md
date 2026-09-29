@@ -92,6 +92,12 @@ Running `sessh HOST` starts the user's interactive login shell under a remote
 PTY. Remote `sesshd` models that PTY's screen, terminal state, and retained
 scrollback so the original client can recover after a disconnect.
 
+OSC 52 clipboard reads and writes are forwarded to your local terminal, just
+as with `ssh`. The terminal's clipboard permissions decide whether to allow,
+deny, or prompt for access; sessh does not impose a separate clipboard policy.
+Clipboard operations are live requests, not saved screen state, so repainting
+or reconnecting does not repeat them.
+
 Each session has an `s-`-prefixed GUID exported as `$SESSH_GUID`. The session
 also exports `$SESSH_PATH`, the directory containing the sessh binary used by
 remote `sesshd`, and prepends that directory to `$PATH`.

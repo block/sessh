@@ -95,6 +95,20 @@ pub const DrawEmitter = struct {
     pub fn emitRenderBarrier(self: DrawEmitter, barrier: vt.RenderBarrier) !void {
         try queueRenderBarrierDraw(self, barrier);
     }
+
+    // Send clipboard operations once to the currently attached terminal. They do
+    // not belong in screen snapshots, reconnect replays, or exit restoration.
+    pub fn emitClipboardOperation(self: DrawEmitter, clipboard: vt.ClipboardOperation) !void {
+        const model = self.session.terminal_model orelse return;
+        const bytes = try std.fmt.allocPrint(app_allocator.allocator(), "\x1b]52;{c};{s}\x1b\\", .{
+            clipboard.kind, clipboard.data,
+        });
+        defer app_allocator.allocator().free(bytes);
+        try queueDrawFrame(self, .{
+            .scrollback_cursor = try model.scrollbackCursor(),
+            .draw_bytes = bytes,
+        });
+    }
 };
 
 pub fn sendSessionReady(visible_client: *VisibleClient, session: *const Session) !void {

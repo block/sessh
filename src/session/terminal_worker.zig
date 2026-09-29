@@ -1423,6 +1423,24 @@ fn handleSessionRenderBarrier(context: *anyopaque, model: *vt.SessionTerminal, b
     try flushSessionRenderBarrier(barrier_context.terminal_worker, barrier);
 }
 
+fn handleSessionClipboardOperation(context: *anyopaque, clipboard: vt.ClipboardOperation) anyerror!void {
+    const barrier_context: *RenderBarrierContext = @ptrCast(@alignCast(context));
+    const terminal_worker = barrier_context.terminal_worker;
+    // Clipboard operations during detachment must not run on the next attach.
+    if (!hasActiveVisibleClient(terminal_worker)) return;
+    // Commit preceding output before sending a draw with its scrollback cursor.
+    // Otherwise reconnect could treat undelivered scrollback as acknowledged.
+    terminal_worker.session.clearPendingPlainOutput();
+    broadcastSessionPatch(terminal_worker);
+    if (!hasActiveVisibleClient(terminal_worker)) return;
+    const emitter = terminal_worker_render.DrawEmitter.init(&terminal_worker.visible_client, &terminal_worker.session);
+    emitter.emitClipboardOperation(clipboard) catch {
+        disconnectVisibleClient(terminal_worker);
+        return;
+    };
+    flushVisibleClientOutput(terminal_worker);
+}
+
 fn flushSessionRenderBarrier(terminal_worker: *TerminalWorker, barrier: vt.RenderBarrier) !void {
     // Render barriers split PTY output around screen-mode transitions. Flush the
     // VT state before applying the transition so the visible client never draws
@@ -1465,6 +1483,7 @@ fn feedSessionOutputBytes(terminal_worker: *TerminalWorker, bytes: []const u8) !
             .bytes = bytes,
             .context = &barrier_context,
             .callback = handleSessionRenderBarrier,
+            .clipboard_operation = handleSessionClipboardOperation,
         });
         if (!saw_render_barrier and hasActiveVisibleClient(terminal_worker)) {
             try session.appendPendingPlainOutput(.{

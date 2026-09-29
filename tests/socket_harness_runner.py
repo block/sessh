@@ -161,6 +161,7 @@ def main():
             run_plain_screen_protocol_test(env)
             run_split_escape_tail_is_not_replayed_as_text_test(env)
             run_active_screen_protocol_test(env)
+            run_clipboard_protocol_test(env)
             run_active_screen_barrier_protocol_test(env)
             run_terminal_modes_protocol_test(env)
             run_cursor_shape_protocol_test(env)
