@@ -17,6 +17,7 @@ pub const Pending = struct {
     repaint_request_seq: u64 = 0,
     kind: Kind = .none,
     started_at_ms: u64 = 0,
+    resize_timeout_reported: bool = false,
 
     pub fn active(self: Pending) bool {
         return self.repaint_request_seq != 0;
@@ -38,6 +39,7 @@ pub const Pending = struct {
         self.repaint_request_seq = allocateRequestSeq();
         self.kind = kind;
         self.started_at_ms = now_ms;
+        self.resize_timeout_reported = false;
         return self.repaint_request_seq;
     }
 
@@ -45,13 +47,18 @@ pub const Pending = struct {
         return self.repaint_request_seq == repaint_request_seq;
     }
 
-    pub fn resizeTimedOut(self: Pending) bool {
-        return self.resizeTimedOutAt(nowMs());
+    pub fn takeResizeTimeout(self: *Pending) bool {
+        return self.takeResizeTimeoutAt(nowMs());
     }
 
-    pub fn resizeTimedOutAt(self: Pending, now_ms: u64) bool {
-        if (!self.active() or self.kind != .resize) return false;
-        return now_ms -| self.started_at_ms >= resize_timeout_ms;
+    // A slow repaint invalidates the old screen geometry, not the connection.
+    // Clear that screen once while retaining the request so a delayed reply can
+    // restore it, including when the deadline elapsed during laptop sleep.
+    pub fn takeResizeTimeoutAt(self: *Pending, now_ms: u64) bool {
+        if (!self.active() or self.kind != .resize or self.resize_timeout_reported) return false;
+        if (now_ms -| self.started_at_ms < resize_timeout_ms) return false;
+        self.resize_timeout_reported = true;
+        return true;
     }
 
     pub fn requiresRepaintForRecovery(self: Pending) bool {
@@ -62,6 +69,7 @@ pub const Pending = struct {
         self.repaint_request_seq = 0;
         self.kind = .none;
         self.started_at_ms = 0;
+        self.resize_timeout_reported = false;
     }
 };
 
@@ -86,15 +94,23 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
-test "resize repaint timeout waits for short grace period" {
+test "resize timeout is reported once and preserves delayed repaint recovery" {
     var pending = Pending{};
-    _ = pending.startResizeAt(1_000);
+    const seq = pending.startResizeAt(1_000);
 
     try std.testing.expect(pending.requiresRepaintForRecovery());
-    try std.testing.expect(!pending.resizeTimedOutAt(1_999));
-    try std.testing.expect(pending.resizeTimedOutAt(2_000));
+    try std.testing.expect(!pending.takeResizeTimeoutAt(1_999));
+    try std.testing.expect(pending.takeResizeTimeoutAt(2_000));
+    try std.testing.expect(!pending.takeResizeTimeoutAt(3_000));
+    try std.testing.expect(pending.matches(seq));
+    try std.testing.expect(pending.requiresRepaintForRecovery());
+
+    const next_seq = pending.startResizeAt(4_000);
+    try std.testing.expect(!pending.matches(seq));
+    try std.testing.expect(pending.takeResizeTimeoutAt(5_000));
+    try std.testing.expect(pending.matches(next_seq));
 
     pending.clear();
     try std.testing.expect(!pending.requiresRepaintForRecovery());
-    try std.testing.expect(!pending.resizeTimedOutAt(3_000));
+    try std.testing.expect(!pending.takeResizeTimeoutAt(6_000));
 }

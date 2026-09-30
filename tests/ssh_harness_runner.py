@@ -361,6 +361,10 @@ def main(argv=None):
             test_ssh_remote_transport_close_reconnects_in_tty,
         ),
         (
+            "ssh delayed resize repaint keeps session",
+            test_ssh_delayed_resize_repaint_keeps_session,
+        ),
+        (
             "ssh ssh transport process death reconnects in tty",
             test_ssh_transport_process_ssh_death_reconnects_in_tty,
         ),

@@ -115,24 +115,6 @@ test "paste-like input classifier uses read size and short rolling window" {
     try std.testing.expect(window.classify(24));
 }
 
-test "resize repaint timeout clears stale visible client display and enters unresponsive state" {
-    var session = VisibleClientSessionState{ .viewport_offset = 7 };
-    _ = session.pending_repaint.startResizeAt(1_000);
-
-    try std.testing.expectEqual(
-        @as(?VisibleClientEnd, null),
-        checkResizeRepaintTimeoutAt(core_blocking.fromTest(), &session, 1_999),
-    );
-    try std.testing.expectEqual(@as(i32, 7), session.viewport_offset);
-
-    try std.testing.expectEqual(
-        VisibleClientEnd.unresponsive,
-        checkResizeRepaintTimeoutAt(core_blocking.fromTest(), &session, 2_000).?,
-    );
-    try std.testing.expectEqual(@as(i32, 0), session.viewport_offset);
-    try std.testing.expect(session.pending_repaint.requiresRepaintForRecovery());
-}
-
 test "visible client drains pending session end before monitor timeout" {
     try dispatcher_mod.initGlobal(app_allocator.allocator());
     defer dispatcher_mod.deinitGlobal();
@@ -1493,9 +1475,8 @@ const VisibleTerminalLoop = struct {
             .last_size = &self.last_size,
             .session = session,
         });
-        if (try self.checkResizeRepaintTimeout()) |end| {
-            self.setEnd(end);
-            return;
+        if (session.pending_repaint.takeResizeTimeout()) {
+            try self.clearVisibleAfterResizeTimeout();
         }
         if (self.connection_monitor.isUnresponsive()) {
             self.setEnd(.unresponsive);
@@ -1548,12 +1529,6 @@ const VisibleTerminalLoop = struct {
             .overlay_state = &self.help_overlay_state,
         });
         try self.stdout_sink.writeBytes(buffer.items);
-    }
-
-    fn checkResizeRepaintTimeout(self: *VisibleTerminalLoop) !?VisibleClientEnd {
-        if (!self.session.pending_repaint.resizeTimedOut()) return null;
-        try self.clearVisibleAfterResizeTimeout();
-        return .unresponsive;
     }
 
     fn clearVisibleAfterResizeTimeout(self: *VisibleTerminalLoop) !void {
@@ -1854,28 +1829,6 @@ fn finishVisibleClientBlocking(blocking: core_blocking.Blocking, end: VisibleCli
         presentation_guard_mod.restoreVisibleClientEndBytes(blocking, &session.visible_client_end_restore);
     }
     return end;
-}
-
-fn clearVisibleAfterResizeTimeout(blocking: core_blocking.Blocking, session: *VisibleClientSessionState) void {
-    session.viewport_offset = 0;
-    if (c.isatty(posix.STDOUT_FILENO) == 0) return;
-    const renderer = client_renderer.Renderer.init(blocking, posix.STDOUT_FILENO);
-    renderer.restorePresentation(terminal.queryInitialKittyKeyboardFlags(blocking, .{})) catch {};
-    renderer.clearVisible() catch {};
-}
-
-fn checkResizeRepaintTimeout(blocking: core_blocking.Blocking, session: *VisibleClientSessionState) ?VisibleClientEnd {
-    return checkResizeRepaintTimeoutAt(blocking, session, null);
-}
-
-fn checkResizeRepaintTimeoutAt(blocking: core_blocking.Blocking, session: *VisibleClientSessionState, now_ms: ?u64) ?VisibleClientEnd {
-    const timed_out = if (now_ms) |ms|
-        session.pending_repaint.resizeTimedOutAt(ms)
-    else
-        session.pending_repaint.resizeTimedOut();
-    if (!timed_out) return null;
-    clearVisibleAfterResizeTimeout(blocking, session);
-    return .unresponsive;
 }
 
 fn clientHangup() VisibleClientEnd {

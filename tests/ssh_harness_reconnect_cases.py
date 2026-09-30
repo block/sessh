@@ -385,6 +385,72 @@ def test_ssh_transport_process_ssh_death_reconnects_in_tty(tmp):
         raise AssertionError(log_text)
 
 
+def test_ssh_delayed_resize_repaint_keeps_session(tmp):
+    env = isolated_env(tmp)
+    fake_bin = tmp / "fake-ssh-bin"
+    remote_shell = tmp / "remote-shell"
+    marker = b"DELAYED_RESIZE_READY"
+    remote_shell.write_text(
+        "#!/bin/sh\nprintf 'DELAYED_RESIZE_READY\\n'\n"
+        "while IFS= read -r line; do printf 'REMOTE:%s\\n' \"$line\"; done\n"
+    )
+    remote_shell.chmod(0o700)
+    write_fake_ssh(fake_bin / "ssh")
+    env["PATH"] = f"{fake_bin}{os.pathsep}/usr/bin:/bin:/usr/sbin:/sbin"
+    env["SESSH_FAKE_SSH_LOG"] = str(tmp / "fake-ssh.log")
+    env["SHELL"] = str(remote_shell)
+
+    argv = sessh_argv(["test-host"])
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(ROOT)
+        os.execvpe(argv[0], argv, env)
+
+    output = b""
+    waited = False
+    stopped_pids = []
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        output = read_pty_until(fd, output, marker, timeout=30.0)
+        # Hold remote replies while the local daemon remains healthy. Waiting
+        # for the timeout's screen clear makes this independent of test sleeps.
+        for remote_pid in wait_remote_daemon_pids(env):
+            os.kill(remote_pid, signal.SIGSTOP)
+            stopped_pids.append(remote_pid)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 120, 0, 0))
+        delayed_output = read_pty_until(fd, b"", b"\x1b[2J", timeout=10.0)
+        output += delayed_output
+        if b"local daemon connection lost" in delayed_output:
+            raise AssertionError(output)
+        for remote_pid in stopped_pids:
+            os.kill(remote_pid, signal.SIGCONT)
+        stopped_pids.clear()
+        output = read_pty_until_count(fd, output, marker, 2, timeout=10.0)
+        os.write(fd, b"after-delayed-resize\r")
+        output = read_pty_until(fd, output, b"REMOTE:after-delayed-resize", timeout=10.0)
+        os.write(fd, b"\r~.")
+        returncode, output = wait_for_pty_child(pid, fd, output, timeout=10.0, context="delayed resize client")
+        waited = True
+        if returncode != 0 or b"local daemon connection lost" in output:
+            raise AssertionError(output)
+    finally:
+        for remote_pid in stopped_pids:
+            try:
+                os.kill(remote_pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        if not waited:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        os.close(fd)
+
+
 def test_ssh_remote_daemon_death_reports_remote_error(tmp):
     env = isolated_env(tmp)
     fake_bin = tmp / "fake-ssh-bin"
