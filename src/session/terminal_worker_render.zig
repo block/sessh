@@ -42,6 +42,7 @@ const DrawFrame = struct {
     draw_bytes: []const u8,
     app_title_present: ?bool = null,
     visible_client_end_restore_bytes: ?[]const u8 = null,
+    visible_client_failure_restore_bytes: ?[]const u8 = null,
 };
 
 const RepaintResponseFrame = struct {
@@ -158,6 +159,7 @@ fn queueDrawFrame(
         .viewport_offset = visible_client.presentation.protocolViewportOffset(),
         .app_title_present = draw.app_title_present,
         .visible_client_end_restore_bytes = draw.visible_client_end_restore_bytes,
+        .visible_client_failure_restore_bytes = draw.visible_client_failure_restore_bytes,
     } }, draw.draw_bytes);
 }
 
@@ -172,19 +174,36 @@ fn wrapDrawInSynchronizedUpdate(draw_bytes: *std.ArrayList(u8)) !void {
     try draw_bytes.appendSlice(app_allocator.allocator(), "\x1b[?2026l");
 }
 
-fn appendVisibleClientEndRestoreBytes(
+const RestoreBuffers = struct {
+    end: std.ArrayList(u8) = .empty,
+    failure: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *RestoreBuffers) void {
+        self.end.deinit(app_allocator.allocator());
+        self.failure.deinit(app_allocator.allocator());
+    }
+};
+
+const RestoreBytes = struct { end: ?[]const u8 = null, failure: ?[]const u8 = null };
+
+// Cache both exit policies in the client before failure can strand it without
+// the worker's VT model. The extra image is bounded by one alternate screen;
+// normal primary-screen draws do not carry a failure snapshot.
+fn appendVisibleClientRestoreBytes(
     emitter: DrawEmitter,
     draw: ScreenDrawSnapshot,
-    restore_bytes: *std.ArrayList(u8),
-) !?[]const u8 {
+    buffers: *RestoreBuffers,
+) !RestoreBytes {
     if (draw.restore_screen) |primary| {
         var restore_presentation = emitter.visible_client.presentation;
-        const restore_renderer = client_renderer.Renderer.bufferedXtermCompatible(restore_bytes);
+        const restore_renderer = client_renderer.Renderer.bufferedXtermCompatible(&buffers.end);
         try restore_presentation.applyVisibleClientEndRestoreScreen(restore_renderer, emitter.session.size, primary);
-        return restore_bytes.items;
+        const failure_renderer = client_renderer.Renderer.bufferedXtermCompatible(&buffers.failure);
+        try restore_presentation.appendVisibleClientFailureScreen(failure_renderer, primary, draw.screen);
+        return .{ .end = buffers.end.items, .failure = buffers.failure.items };
     }
-    if (draw.screen.active_screen == 0) return "";
-    return null;
+    if (draw.screen.active_screen == 0) return .{ .end = "", .failure = "" };
+    return .{};
 }
 
 fn renderBarrierTargetActiveScreen(barrier: vt.RenderBarrier) u8 {
@@ -225,6 +244,7 @@ fn queueRenderBarrierDraw(
         .scrollback_cursor = scrollback_cursor,
         .draw_bytes = bytes.items,
         .visible_client_end_restore_bytes = renderBarrierVisibleClientEndRestoreBytes(barrier),
+        .visible_client_failure_restore_bytes = "",
     });
 }
 
@@ -306,14 +326,15 @@ fn queueScrollbackRowsAndScreenDraw(
     updateMouseOriginAfterDraw(visible_client, draw.screen);
     try appendDrawCleanup(&bytes);
     try wrapDrawInSynchronizedUpdate(&bytes);
-    var restore_bytes = std.ArrayList(u8).empty;
-    defer restore_bytes.deinit(app_allocator.allocator());
-    const restore = try appendVisibleClientEndRestoreBytes(emitter, draw, &restore_bytes);
+    var restore_buffers = RestoreBuffers{};
+    defer restore_buffers.deinit();
+    const restore = try appendVisibleClientRestoreBytes(emitter, draw, &restore_buffers);
     try queueDrawFrame(emitter, .{
         .scrollback_cursor = draw.scrollback_cursor,
         .draw_bytes = bytes.items,
         .app_title_present = draw.screen.title_present,
-        .visible_client_end_restore_bytes = restore,
+        .visible_client_end_restore_bytes = restore.end,
+        .visible_client_failure_restore_bytes = restore.failure,
     });
 }
 
@@ -423,14 +444,15 @@ fn queueScreenDraw(
     if (bytes.items.len > 0) {
         try appendDrawCleanup(&bytes);
         try wrapDrawInSynchronizedUpdate(&bytes);
-        var restore_bytes = std.ArrayList(u8).empty;
-        defer restore_bytes.deinit(app_allocator.allocator());
-        const restore = try appendVisibleClientEndRestoreBytes(emitter, draw, &restore_bytes);
+        var restore_buffers = RestoreBuffers{};
+        defer restore_buffers.deinit();
+        const restore = try appendVisibleClientRestoreBytes(emitter, draw, &restore_buffers);
         try queueDrawFrame(emitter, .{
             .scrollback_cursor = draw.scrollback_cursor,
             .draw_bytes = bytes.items,
             .app_title_present = draw.screen.title_present,
-            .visible_client_end_restore_bytes = restore,
+            .visible_client_end_restore_bytes = restore.end,
+            .visible_client_failure_restore_bytes = restore.failure,
         });
         return true;
     }
@@ -474,6 +496,7 @@ fn queueRepaintResponseFrame(
             .viewport_offset = visible_client.presentation.protocolViewportOffset(),
             .app_title_present = draw.app_title_present,
             .visible_client_end_restore_bytes = draw.visible_client_end_restore_bytes,
+            .visible_client_failure_restore_bytes = draw.visible_client_failure_restore_bytes,
         },
     } }, draw.draw_bytes);
 }
@@ -518,16 +541,17 @@ fn queueRepaintResponseDraw(
     updateMouseOriginAfterDraw(visible_client, draw.screen);
     try appendDrawCleanup(&bytes);
     try wrapDrawInSynchronizedUpdate(&bytes);
-    var restore_bytes = std.ArrayList(u8).empty;
-    defer restore_bytes.deinit(app_allocator.allocator());
-    const restore = try appendVisibleClientEndRestoreBytes(emitter, draw, &restore_bytes);
+    var restore_buffers = RestoreBuffers{};
+    defer restore_buffers.deinit();
+    const restore = try appendVisibleClientRestoreBytes(emitter, draw, &restore_buffers);
     try queueRepaintResponseFrame(emitter, .{
         .repaint_request_seq = request.repaint_request_seq,
         .draw = .{
             .scrollback_cursor = draw.scrollback_cursor,
             .draw_bytes = bytes.items,
             .app_title_present = draw.screen.title_present,
-            .visible_client_end_restore_bytes = restore,
+            .visible_client_end_restore_bytes = restore.end,
+            .visible_client_failure_restore_bytes = restore.failure,
         },
     });
 }

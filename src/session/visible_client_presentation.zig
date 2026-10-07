@@ -144,6 +144,25 @@ pub const PresentationState = struct {
         self.full_height_rendering = false;
     }
 
+    // A lost full-screen app cannot cleanly return to its shell. After restoring
+    // the primary buffer, append its last visible image below the primary
+    // content so both survive in scrollback. Only cells are rendered: clipboard
+    // operations, application input modes, and the alternate buffer stay out.
+    pub fn appendVisibleClientFailureScreen(
+        self: *PresentationState,
+        renderer: client_renderer.Renderer,
+        primary: *const vt.RenderedScreen,
+        failed: *const vt.RenderedScreen,
+    ) !void {
+        try self.moveToGridPosition(renderer, tty.top_left_position.withRow(targetRenderedRows(primary, 0) - 1));
+        try renderer.newline();
+        for (failed.rows) |row| {
+            try renderer.clearLine();
+            try renderVtRow(renderer, row);
+            try renderer.newline();
+        }
+    }
+
     // Grow the outer terminal transcript until our rendered grid starts at the
     // top of the viewport. This makes mouse coordinates and full-screen redraws
     // line up with the inner terminal screen.
@@ -720,6 +739,65 @@ test "visible-client exit restore leaves outer alternate screen" {
     try presentation.applyVisibleClientEndRestoreScreen(renderer, .{ .rows = 4, .cols = 20 }, &primary_screen);
     try std.testing.expect(std.mem.startsWith(u8, bytes.items, "\x1b[?1049l"));
     try std.testing.expect(std.mem.indexOf(u8, bytes.items, "PRIMARY") != null);
+}
+
+test "failure image preserves primary history and alternate rows in normal scrollback" {
+    const allocator = std.testing.allocator;
+    const size = tty.WindowSize{ .rows = 4, .cols = 30 };
+    const outer = try vt.SessionTerminal.create(.{ .allocator = allocator, .size = size, .scrollback_rows = 40 });
+    defer outer.destroy();
+    try outer.feed("EARLIER0\r\nEARLIER1\r\n");
+
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(app_allocator.allocator());
+    const renderer = client_renderer.Renderer.bufferedXtermCompatible(&bytes);
+    var primary = try testing.renderedScreen(allocator, .{
+        .labels = &.{ "PRIMARY0", "PRIMARY1" },
+        .cursor = .{ .position = .{ .row = 1, .col = 8 } },
+    });
+    defer primary.deinit(allocator);
+    var alternate = try testing.renderedScreen(allocator, .{
+        .active_screen = 1,
+        .labels = &.{ "APP0", "APP1", "APP2", "APP3" },
+        .cursor = .{ .visibility = .hidden },
+    });
+    defer alternate.deinit(allocator);
+    alternate.modes = .{ .mouse_tracking = .normal, .mouse_sgr = true, .kitty_keyboard_flags = 7 };
+
+    var presentation = PresentationState{};
+    for ([_]*const vt.RenderedScreen{ &primary, &alternate }) |screen| {
+        try presentation.applyScreen(renderer, .{ .session_size = size, .screen = screen, .force_redraw = true, .align_viewport = false });
+    }
+    try outer.feed(bytes.items);
+    bytes.clearRetainingCapacity();
+    try presentation.applyVisibleClientEndRestoreScreen(renderer, size, &primary);
+    try presentation.appendVisibleClientFailureScreen(renderer, &primary, &alternate);
+    try renderer.restorePresentation(0);
+    try bytes.appendSlice(app_allocator.allocator(), "sessh: lost\r\nHOST_PROMPT");
+    try outer.feed(bytes.items);
+
+    var history = try outer.scrollbackSnapshot(allocator);
+    defer history.deinit(allocator);
+    var screen = try outer.renderedScreen(allocator);
+    defer screen.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), screen.active_screen);
+    try std.testing.expectEqual(tty.MouseTracking.disabled, screen.modes.mouse_tracking);
+    try std.testing.expectEqual(@as(u5, 0), screen.modes.kitty_keyboard_flags);
+    try std.testing.expectEqual(tty.CursorVisibility.visible, screen.cursor.visibility);
+
+    var transcript = std.ArrayList(u8).empty;
+    defer transcript.deinit(allocator);
+    for ([_][]const vt.RenderedRow{ history.rows, screen.rows }) |rows| {
+        for (rows) |row| {
+            for (row.cells) |cell| try transcript.appendSlice(allocator, cell.text);
+            try transcript.append(allocator, '\n');
+        }
+    }
+    var remaining: []const u8 = transcript.items;
+    for ([_][]const u8{ "EARLIER0", "EARLIER1", "PRIMARY0", "PRIMARY1", "APP0", "APP1", "APP2", "APP3", "sessh: lost", "HOST_PROMPT" }) |label| {
+        const index = std.mem.indexOf(u8, remaining, label) orelse return error.MissingPreservedHistory;
+        remaining = remaining[index + label.len ..];
+    }
 }
 
 test "initial screen render clears target rows before drawing" {

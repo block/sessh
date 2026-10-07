@@ -100,6 +100,7 @@ const DrawPayload = struct {
     draw_bytes: []const u8,
     app_title_present: ?bool,
     visible_client_end_restore_bytes: ?[]const u8,
+    visible_client_failure_restore_bytes: ?[]const u8 = null,
 };
 
 test "paste-like input classifier uses read size and short rolling window" {
@@ -267,6 +268,7 @@ test "repaint response applies only latest outstanding request" {
             .scrollback_cursor = "cursor-v7",
             .viewport_offset = 4,
             .visible_client_end_restore_bytes = "restore-v7",
+            .visible_client_failure_restore_bytes = "failure-v7",
         },
     });
     defer app_allocator.allocator().free(payload);
@@ -277,6 +279,7 @@ test "repaint response applies only latest outstanding request" {
     try std.testing.expect(!try handleRepaintResponseFrame(payload, "", draw_context));
     try std.testing.expectEqual(@as(usize, 0), session.scrollback_cursor.len);
     try std.testing.expectEqual(@as(i32, 0), session.viewport_offset);
+    try std.testing.expectEqualStrings("", session.visible_client_failure_restore.items);
 
     session.pending_repaint = .{ .repaint_request_seq = 8 };
     try std.testing.expect(!try handleRepaintResponseFrame(payload, "", draw_context));
@@ -289,6 +292,7 @@ test "repaint response applies only latest outstanding request" {
     try std.testing.expectEqualStrings("cursor-v7", session.scrollback_cursor.slice());
     try std.testing.expectEqual(@as(i32, 4), session.viewport_offset);
     try std.testing.expectEqualStrings("restore-v7", session.visible_client_end_restore.items);
+    try std.testing.expectEqualStrings("failure-v7", session.visible_client_failure_restore.items);
 }
 
 test "reconnect waits for repaint response before returning" {
@@ -1395,6 +1399,7 @@ const VisibleTerminalLoop = struct {
 
     fn stopAfterStdoutWriteFailed(self: *VisibleTerminalLoop) void {
         self.session.visible_client_end_restore.clearRetainingCapacity();
+        self.session.visible_client_failure_restore.clearRetainingCapacity();
         self.end = .client_hangup;
         self.dispatcher.stop();
     }
@@ -1557,6 +1562,7 @@ const VisibleTerminalLoop = struct {
                 try self.stdout_sink.writeBytes(self.session.visible_client_end_restore.items);
             }
             self.session.visible_client_end_restore.clearRetainingCapacity();
+            self.session.visible_client_failure_restore.clearRetainingCapacity();
         }
         return end;
     }
@@ -1835,7 +1841,7 @@ fn handleVisibleClientTerminalWorkerFrame(loop: *VisibleTerminalLoop) !TerminalW
 
 fn finishVisibleClientBlocking(blocking: core_blocking.Blocking, end: VisibleClientEnd, session: *VisibleClientSessionState) VisibleClientEnd {
     if (end == .client_hangup or end == .session_ended) {
-        presentation_guard_mod.restoreVisibleClientEndBytes(blocking, &session.visible_client_end_restore);
+        session.restoreVisibleClientEndPresentation(blocking);
     }
     return end;
 }
@@ -1980,6 +1986,10 @@ fn handleDrawPayload(
         session.visible_client_end_restore.clearRetainingCapacity();
         try session.visible_client_end_restore.appendSlice(app_allocator.allocator(), restore);
     }
+    if (draw.visible_client_failure_restore_bytes) |restore| {
+        session.visible_client_failure_restore.clearRetainingCapacity();
+        try session.visible_client_failure_restore.appendSlice(app_allocator.allocator(), restore);
+    }
     try session.scrollback_cursor.set(draw.scrollback_cursor);
     session.viewport_offset = draw.viewport_offset;
     if (draw.app_title_present) |present| session.app_title_present = present;
@@ -2100,6 +2110,10 @@ fn drawPayloadFromMessage(message: pb.TerminalEmulatorItem.Draw, draw_bytes: []c
             try app_allocator.allocator().dupe(u8, restore)
         else
             null,
+        .visible_client_failure_restore_bytes = if (message.visible_client_failure_restore_bytes) |restore|
+            try app_allocator.allocator().dupe(u8, restore)
+        else
+            null,
     };
 }
 
@@ -2107,4 +2121,5 @@ fn freeDrawPayload(draw: DrawPayload) void {
     app_allocator.allocator().free(draw.scrollback_cursor);
     app_allocator.allocator().free(draw.draw_bytes);
     if (draw.visible_client_end_restore_bytes) |restore| app_allocator.allocator().free(restore);
+    if (draw.visible_client_failure_restore_bytes) |restore| app_allocator.allocator().free(restore);
 }

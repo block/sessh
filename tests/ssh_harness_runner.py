@@ -385,6 +385,22 @@ def main(argv=None):
             test_ssh_remote_daemon_death_reports_remote_error,
         ),
         (
+            "ssh remote daemon death preserves alternate screen",
+            test_ssh_remote_daemon_death_preserves_alternate_screen,
+        ),
+        (
+            "ssh local daemon death preserves alternate screen",
+            test_ssh_local_daemon_death_preserves_alternate_screen,
+        ),
+        (
+            "ssh normal exit discards alternate screen",
+            test_ssh_normal_exit_discards_alternate_screen,
+        ),
+        (
+            "ssh daemon death after leaving alternate screen keeps primary",
+            test_ssh_daemon_death_after_leaving_alternate_screen_keeps_primary,
+        ),
+        (
             "ssh log level quiet suppresses buffered stderr display",
             test_ssh_log_level_quiet_suppresses_buffered_stderr_display,
         ),

@@ -644,7 +644,7 @@ fn finishHungUpSshSession(blocking: core_blocking.Blocking, session: *visible_cl
 
 fn finishLocalDaemonClosedSshSession(blocking: core_blocking.Blocking, transport: *TerminalTransport, session: *visible_client.VisibleClientSessionState) !void {
     transport.close();
-    session.restoreVisibleClientEndPresentationForExit(blocking);
+    session.restoreVisibleClientFailurePresentationForExit(blocking);
     client_log.flush(blocking, posix.STDERR_FILENO);
     try user_error.cleanTerminalLine(blocking, "local daemon connection lost");
     try tty_transcript.finishActiveOrReport(blocking);
@@ -652,7 +652,7 @@ fn finishLocalDaemonClosedSshSession(blocking: core_blocking.Blocking, transport
 
 fn finishRemoteDaemonDiedSshSession(blocking: core_blocking.Blocking, transport: *TerminalTransport, session: *visible_client.VisibleClientSessionState) !void {
     transport.close();
-    session.restoreVisibleClientEndPresentationForExit(blocking);
+    session.restoreVisibleClientFailurePresentationForExit(blocking);
     client_log.flush(blocking, posix.STDERR_FILENO);
     try user_error.cleanTerminalLine(blocking, "remote daemon died");
     try tty_transcript.finishActiveOrReport(blocking);

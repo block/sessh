@@ -531,13 +531,49 @@ def test_ssh_delayed_resize_repaint_keeps_session(tmp):
 
 
 def test_ssh_remote_daemon_death_reports_remote_error(tmp):
+    run_ssh_terminal_end(tmp, alternate_screen=False)
+
+
+def test_ssh_remote_daemon_death_preserves_alternate_screen(tmp):
+    run_ssh_terminal_end(tmp, alternate_screen=True)
+
+
+def test_ssh_local_daemon_death_preserves_alternate_screen(tmp):
+    run_ssh_terminal_end(tmp, alternate_screen=True, ending="local_daemon")
+
+
+def test_ssh_normal_exit_discards_alternate_screen(tmp):
+    run_ssh_terminal_end(tmp, alternate_screen=True, ending="normal")
+
+
+def test_ssh_daemon_death_after_leaving_alternate_screen_keeps_primary(tmp):
+    run_ssh_terminal_end(tmp, alternate_screen=True, ending="remote_daemon_after_primary")
+
+
+def run_ssh_terminal_end(tmp, *, alternate_screen, ending="remote_daemon"):
     env = isolated_env(tmp)
     fake_bin = tmp / "fake-ssh-bin"
     fake_log = tmp / "fake-ssh.log"
     remote_shell = tmp / "remote-shell"
     marker = "SSH_REMOTE_DAEMON_DEATH_READY"
+    alt_first = b"REMOTE_APP_FIRST"
+    alt_final = b"REMOTE_APP_FINAL"
+    alt_second = b"REMOTE_APP_SECOND"
+    alternate_script = (
+        "IFS= read -r _\n"
+        "printf '\\033[?1049h\\033[2J\\033[HREMOTE_APP_FIRST\\r\\nREMOTE_APP_SECOND\\r\\n'\n"
+        "IFS= read -r _\n"
+        "printf '\\033[H\\033[2KREMOTE_APP_FINAL\\033[?25l\\033[?1000h\\033[?1006h\\033[>7u'\n"
+    ) if alternate_screen else ""
     remote_shell.write_text(
-        f"#!/bin/sh\nprintf '{marker}\\n'\nwhile IFS= read -r line; do printf 'REMOTE:%s\\n' \"$line\"; done\n"
+        f"#!/bin/sh\nprintf '{marker}\\n'\n"
+        + alternate_script
+        + "while IFS= read -r line; do\n"
+        + "  case $line in\n"
+        + "    exit-client) exit 7;;\n"
+        + "    leave-alt) printf '\\033[?1049lRETURNED_PRIMARY\\r\\n';;\n"
+        + "    *) printf 'REMOTE:%s\\n' \"$line\";;\n"
+        + "  esac\ndone\n"
     )
     remote_shell.chmod(0o700)
     write_fake_ssh(fake_bin / "ssh")
@@ -557,12 +593,28 @@ def test_ssh_remote_daemon_death_reports_remote_error(tmp):
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         output = read_pty_until(fd, output, marker.encode("utf-8"), timeout=30.0)
-        remote_pids = wait_remote_daemon_pids(env, timeout=5.0)
-        for remote_pid in remote_pids:
-            os.kill(remote_pid, signal.SIGTERM)
-        output = read_pty_until(fd, output, b"sessh: disconnected: Retry connecting 10sec", timeout=30.0)
-        os.write(fd, b"\x12")
-        output = read_pty_until(fd, output, b"sessh: remote daemon died", timeout=30.0)
+        if alternate_screen:
+            os.write(fd, b"start-alt\r")
+            output = read_pty_until(fd, output, alt_second, timeout=10.0)
+            os.write(fd, b"update-alt\r")
+            output = read_pty_until(fd, output, alt_final, timeout=10.0)
+        if ending == "remote_daemon_after_primary":
+            os.write(fd, b"leave-alt\r")
+            output = read_pty_until(fd, output, b"RETURNED_PRIMARY", timeout=10.0)
+        if ending == "normal":
+            os.write(fd, b"exit-client\r")
+        elif ending == "local_daemon":
+            remote_pids = wait_local_daemon_pids(env, timeout=5.0)
+            for remote_pid in remote_pids:
+                os.kill(remote_pid, signal.SIGTERM)
+            output = read_pty_until(fd, output, b"sessh: local daemon connection lost", timeout=30.0)
+        else:
+            remote_pids = wait_remote_daemon_pids(env, timeout=5.0)
+            for remote_pid in remote_pids:
+                os.kill(remote_pid, signal.SIGTERM)
+            output = read_pty_until(fd, output, b"sessh: disconnected: Retry connecting 10sec", timeout=30.0)
+            os.write(fd, b"\x12")
+            output = read_pty_until(fd, output, b"sessh: remote daemon died", timeout=30.0)
 
         deadline = time.monotonic() + 10.0
         while True:
@@ -593,12 +645,32 @@ def test_ssh_remote_daemon_death_reports_remote_error(tmp):
                 pass
         os.close(fd)
 
-    if returncode != 255:
+    expected_returncode = 7 if ending == "normal" else 255
+    if returncode != expected_returncode:
         raise AssertionError(output.decode("utf-8", "replace"))
-    if b"\r\nsessh: remote daemon died\r\n" not in output:
+    error_line = b"sessh: local daemon connection lost" if ending == "local_daemon" else b"sessh: remote daemon died"
+    if ending != "normal" and b"\r\n" + error_line + b"\r\n" not in output:
         raise AssertionError(output)
-    if b"sessh: local daemon connection lost" in output:
+    if ending != "local_daemon" and b"sessh: local daemon connection lost" in output:
         raise AssertionError(output)
+    if alternate_screen:
+        # The final image must be emitted after leaving the outer alternate
+        # buffer, so it survives in normal terminal history with the error.
+        leave_alt = output.rfind(b"\x1b[?1049l")
+        if leave_alt < output.rfind(b"\x1b[?1049h"):
+            raise AssertionError("client left the local shell in the alternate buffer")
+        preserved = output[leave_alt:]
+        if ending in ("normal", "remote_daemon_after_primary"):
+            if alt_final in preserved or alt_second in preserved:
+                raise AssertionError(f"obsolete alternate screen was replayed: {preserved!r}")
+        else:
+            if alt_final not in preserved or alt_second not in preserved or alt_first in preserved:
+                raise AssertionError(f"last alternate screen was lost or stale: {preserved!r}")
+            if preserved.index(alt_final) > preserved.index(error_line):
+                raise AssertionError(preserved)
+        for restored_mode in (b"\x1b[?25h", b"\x1b[?1000l", b"\x1b[?1006l", b"\x1b[=0u"):
+            if restored_mode not in preserved:
+                raise AssertionError(f"terminal mode was not restored: {restored_mode!r}")
 
 
 def test_ssh_log_level_quiet_suppresses_buffered_stderr_display(tmp):

@@ -580,6 +580,11 @@ message TerminalEmulatorItem {
     // payload active; client close or session-end writes it. Present empty
     // clears a previous restore.
     optional bytes visible_client_end_restore_bytes = 4;
+    // Appends the last alternate-screen image to the restored primary buffer
+    // when the session is lost with its daemon. Kept locally with the matching
+    // end restore so no remote process is needed after failure. Normal exit
+    // ignores this payload; present empty clears a previous failure snapshot.
+    optional bytes visible_client_failure_restore_bytes = 6;
     // Present when this draw includes the current screen title state. True means
     // the remote app has set a terminal title, even if that title is the empty
     // string. False means no app title is known. The client needs this bit so a

@@ -50,6 +50,7 @@ pub const VisibleClientSessionState = struct {
     /// Latest outstanding RepaintRequest sequence. Older responses are stale.
     pending_repaint: repaint.Pending = .{},
     visible_client_end_restore: std.ArrayList(u8) = .empty,
+    visible_client_failure_restore: std.ArrayList(u8) = .empty,
     unresponsive_timeout_floor_ms: i64 = default_responsiveness_timeout_ms,
     input_ack_tracker: input_ack.Tracker = .{},
     input_filter: terminal_input.Filter = .{},
@@ -98,6 +99,7 @@ pub const VisibleClientSessionState = struct {
 
     pub fn restoreVisibleClientEndPresentation(self: *VisibleClientSessionState, blocking: core_blocking.Blocking) void {
         presentation_guard.restoreVisibleClientEndBytes(blocking, &self.visible_client_end_restore);
+        self.visible_client_failure_restore.clearRetainingCapacity();
     }
 
     pub fn restoreVisibleClientEndPresentationForExit(self: *VisibleClientSessionState, blocking: core_blocking.Blocking) void {
@@ -105,9 +107,20 @@ pub const VisibleClientSessionState = struct {
         presentation_guard.restoreLocal(blocking, self.initial_kitty_keyboard_flags);
     }
 
+    // The worker supplied matching primary restoration and failure image bytes
+    // before the connection was lost. Leave alternate mode, then commit the
+    // failed app's image to primary scrollback before restoring shell modes.
+    pub fn restoreVisibleClientFailurePresentationForExit(self: *VisibleClientSessionState, blocking: core_blocking.Blocking) void {
+        presentation_guard.restoreVisibleClientEndBytes(blocking, &self.visible_client_end_restore);
+        presentation_guard.restoreVisibleClientEndBytes(blocking, &self.visible_client_failure_restore);
+        presentation_guard.restoreLocal(blocking, self.initial_kitty_keyboard_flags);
+    }
+
     pub fn deinit(self: *VisibleClientSessionState) void {
         self.visible_client_end_restore.deinit(app_allocator.allocator());
         self.visible_client_end_restore = .empty;
+        self.visible_client_failure_restore.deinit(app_allocator.allocator());
+        self.visible_client_failure_restore = .empty;
     }
 
     pub fn idSlice(self: *const VisibleClientSessionState) []const u8 {
