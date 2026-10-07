@@ -771,6 +771,10 @@ def run_sessh_close_reconnect_probe(args, env, ready, close_bytes=b"~.", timeout
             before_sever()
         sever_session_clients(env, timeout)
         stdout = read_pty_until(fd, stdout, b"sessh: disconnected: Retry connecting 10sec", timeout=timeout)
+        # Enter the delayed SSH attempt before testing its local controls.
+        # Closing during the retry countdown does not exercise bootstrap IO.
+        os.write(fd, b"\x12")
+        wait_for_file_count(Path(env["SESSH_FAKE_SSH_LOG"]), "invoked=1", 2, timeout=timeout)
         if close_bytes == b"~.":
             os.write(fd, b"\r~.")
         else:

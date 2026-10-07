@@ -252,7 +252,6 @@ test {
     _ = @import("protocol/handshake.zig");
     _ = @import("protocol/mod.zig");
     _ = @import("protocol/typed_send.zig");
-    _ = @import("reconnect/control.zig");
     _ = @import("reconnect/mod.zig");
     _ = @import("reconnect/title.zig");
     _ = @import("sessh/cli.zig");
@@ -293,6 +292,7 @@ test {
     _ = @import("tty/settings.zig");
     _ = @import("tty/terminal.zig");
     _ = @import("tty/transcript.zig");
+    _ = @import("tty/input.zig");
     _ = @import("transport/artifact_manifest.zig");
     _ = @import("transport/bootstrap.zig");
     _ = @import("transport/bootstrap_client.zig");

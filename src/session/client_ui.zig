@@ -19,9 +19,9 @@ const io_helpers = @import("../core/io.zig");
 const NonSuspendingTimer = @import("../core/non_suspending_timer.zig").NonSuspendingTimer;
 const overlay = @import("overlay.zig");
 const protocol = @import("../protocol/mod.zig");
-const reconnect_control = @import("../reconnect/control.zig");
 const reconnect_title = @import("../reconnect/title.zig");
 const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 
 const WindowSize = terminal.WindowSize;
 const TerminalFds = terminal.TerminalFds;
@@ -55,6 +55,7 @@ pub const ReconnectUiOptions = struct {
     presentation: ReconnectPresentation = .overlay,
     terminal_fds: TerminalFds = .{},
     line_fd: c.fd_t = posix.STDERR_FILENO,
+    input_filter: ?*terminal_input.Filter = null,
 };
 
 const DiagnosticNotifyPipe = struct {
@@ -113,6 +114,7 @@ pub const ReconnectUi = struct {
     diagnostic_line_count: usize = 0,
     cursor_hidden: bool = false,
     reconnect_input_state: reconnect_input.State = .{},
+    input_filter: ?*terminal_input.Filter = null,
     cancelled: bool = false,
     terminal_fds: TerminalFds = .{},
     line_fd: c.fd_t = posix.STDERR_FILENO,
@@ -142,6 +144,7 @@ pub const ReconnectUi = struct {
             .mode_guard = try terminal.TerminalModeGuard.enable(options.terminal_fds.input),
             .clock = try NonSuspendingTimer.start(),
             .terminal_fds = options.terminal_fds,
+            .input_filter = options.input_filter,
             .line_fd = options.line_fd,
             .title_state = diagnostics_display.TitleState.init(blocking, title_enabled, options.terminal_fds.output),
             .presentation = options.presentation,
@@ -378,6 +381,7 @@ pub const ReconnectUi = struct {
             .timeout_ms = timeout_ms,
             .overlay_presentation = self.presentation == .overlay,
             .now_ms = self.nowMs(),
+            .input_filter = self.input_filter,
         });
     }
 
@@ -708,7 +712,7 @@ test "ReconnectUi reads reconnect controls from configured input fd" {
     defer posix.close(fds[0]);
     defer posix.close(fds[1]);
 
-    try core_blocking.fromTest().writeAll(fds[1], &.{reconnect_control.ctrl_r});
+    try core_blocking.fromTest().writeAll(fds[1], &.{terminal_input.ctrl_r});
     try dispatcher.initGlobal(std.testing.allocator);
     defer dispatcher.deinitGlobal();
 

@@ -440,14 +440,15 @@ pub fn reconnectSessionOnTerminalWorkerCancellableWithTransport(
     worker_fds: TerminalWorkerFds,
     transport: pb.ClientDaemonItem.SshTransportAcquire,
     session: *VisibleClientSessionState,
-    cancelled: *const bool,
+    reconnect_ui: *client_ui.ReconnectUi,
 ) !void {
     try reconnectSessionOnTerminalWorkerInner(.{
         .blocking = blocking,
         .worker_fds = worker_fds,
         .transport = transport,
         .session = session,
-        .cancelled = cancelled,
+        .cancelled = reconnect_ui.cancellationFlag(),
+        .reconnect_ui = reconnect_ui,
         .wait_for_repaint = false,
     });
 }
@@ -462,6 +463,7 @@ const ReconnectTerminalWorkerRequest = struct {
     transport: ?pb.ClientDaemonItem.SshTransportAcquire = null,
     session: *VisibleClientSessionState,
     cancelled: ?*const bool = null,
+    reconnect_ui: ?*client_ui.ReconnectUi = null,
     wait_for_repaint: bool,
 };
 
@@ -601,6 +603,12 @@ const ReconnectTerminalWorkerLoop = struct {
         _ = d;
         _ = task;
         _ = event;
+        // Connection setup can stall independently of the retry countdown.
+        // Keep accepting local controls while it runs: Ctrl-R acknowledges an
+        // immediate switch when ready, and ~. cancels without waiting for SSH.
+        if (self.request.reconnect_ui) |ui| {
+            if (try ui.pollClientHangup(0)) ui.cancel();
+        }
         if (self.cancelled()) {
             self.result = error.ReconnectCancelled;
             self.phase = .done;
@@ -1441,12 +1449,13 @@ const VisibleTerminalLoop = struct {
         if (!self.input_source.available()) return;
         const input = self.input_source.readBytes();
         if (self.mode == .escape_help) {
+            _ = self.session.input_filter.observe(input, .{ .escapes = false });
             try self.dismissEscapeHelpOverlay();
             return;
         }
 
         const session = self.session;
-        const result = session.input_escape_filter.filter(input, &self.filtered_buf);
+        const result = session.input_filter.filter(input, &self.filtered_buf, .{});
         if (result.bytes.len > 0) {
             const paste_like = session.paste_like_input_classifier.classify(result.bytes.len);
             try visible_client_messages.writeInputChunks(.{

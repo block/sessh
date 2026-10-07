@@ -349,6 +349,18 @@ def main(argv=None):
             test_ssh_retry_elapsed_without_input_switches_automatically,
         ),
         (
+            "ssh enhanced ctrl-r retries immediately",
+            test_ssh_enhanced_ctrl_r_retries_immediately,
+        ),
+        (
+            "ssh enhanced ctrl-r switches ready connection",
+            test_ssh_enhanced_ctrl_r_switches_ready_connection,
+        ),
+        (
+            "ssh partial key is discarded across reconnect switch",
+            test_ssh_partial_key_is_discarded_across_reconnect_switch,
+        ),
+        (
             "ssh no-echo input ack prevents false unresponsive",
             test_ssh_no_echo_input_ack_prevents_false_unresponsive,
         ),

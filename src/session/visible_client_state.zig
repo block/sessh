@@ -13,6 +13,7 @@ const presentation_guard = @import("presentation_guard.zig");
 const protocol = @import("../protocol/mod.zig");
 const repaint = @import("repaint.zig");
 const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 const tty_transcript = @import("../tty/transcript.zig");
 
 const pb = protocol.pb;
@@ -51,7 +52,8 @@ pub const VisibleClientSessionState = struct {
     visible_client_end_restore: std.ArrayList(u8) = .empty,
     unresponsive_timeout_floor_ms: i64 = default_responsiveness_timeout_ms,
     input_ack_tracker: input_ack.Tracker = .{},
-    input_escape_filter: terminal.EscapeFilter = .{},
+    input_filter: terminal_input.Filter = .{},
+    diagnostics_input_filter: terminal_input.Filter = .{},
     paste_like_input_classifier: client_loop.PasteLikeInputClassifier = .{},
     ended_process_exit_code: ?u8 = null,
     /// Local-only fallback for the terminal title while this session is active.
@@ -64,6 +66,12 @@ pub const VisibleClientSessionState = struct {
     app_title_present: ?bool = null,
     initial_draw_alignment: InitialDrawAlignment = .{},
     initial_kitty_keyboard_flags: u5 = 0,
+
+    // Input state belongs to the terminal, not the temporary reconnect UI.
+    // An explicit diagnostics tty must not finish a report from visible stdin.
+    pub fn reconnectInputFilter(self: *VisibleClientSessionState, input_fd: std.c.fd_t) *terminal_input.Filter {
+        return if (terminal.sameInput(std.posix.STDIN_FILENO, input_fd)) &self.input_filter else &self.diagnostics_input_filter;
+    }
 
     pub fn adoptReconnectState(self: *VisibleClientSessionState, reconnected: *const VisibleClientSessionState) void {
         self.pending_repaint = reconnected.pending_repaint;

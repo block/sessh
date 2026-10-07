@@ -18,11 +18,11 @@ const user_error = @import("../core/user_error.zig");
 const proxy_diagnostics = @import("../stream/proxy_diagnostics_channel.zig");
 const protocol = @import("../protocol/mod.zig");
 const pty_process = @import("../tty/pty_process.zig");
-const reconnect_control = @import("../reconnect/control.zig");
 const reconnect_title = @import("../reconnect/title.zig");
 const status_output = @import("../stream/status_output.zig");
 const proxy_worker = @import("../stream/proxy_worker.zig");
 const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 const tty_settings = @import("../tty/settings.zig");
 
 const ssh_process_wait_poll_ms: u64 = 100;
@@ -45,6 +45,7 @@ const ProxyClientControl = struct {
     title_visible: bool = false,
     status_visible: bool = false,
     intercept_requested: bool = false,
+    input_filter: terminal_input.Filter = .{},
     ctrl_r_allowed: bool = false,
     onscreen_status: bool = false,
 
@@ -537,18 +538,49 @@ fn refreshLocalPtySize(pty_fd: c.fd_t, size: *terminal.WindowSize) void {
 }
 
 fn writePtyInput(blocking: core_blocking.Blocking, pty_fd: c.fd_t, bytes: []const u8, diagnostics: *ProxyClientControl) !void {
-    if (!diagnostics.shouldInterceptCtrlR()) {
-        try blocking.writeAll(pty_fd, bytes);
-        return;
-    }
-    var start: usize = 0;
-    for (bytes, 0..) |byte, index| {
-        if (byte != reconnect_control.ctrl_r) continue;
-        if (index > start) try blocking.writeAll(pty_fd, bytes[start..index]);
-        diagnostics.sendCtrlR();
-        start = index + 1;
-    }
-    if (start < bytes.len) try blocking.writeAll(pty_fd, bytes[start..]);
+    var filtered: [4096 + terminal_input.filter_extra_bytes]u8 = undefined;
+    const result = diagnostics.input_filter.filter(bytes, &filtered, .{
+        .escapes = false,
+        .reconnect = diagnostics.shouldInterceptCtrlR(),
+    });
+    if (result.reconnect_requested) diagnostics.sendCtrlR();
+    try blocking.writeAll(pty_fd, result.bytes);
+}
+
+test "local SSH relay intercepts split enhanced Ctrl-R only while requested" {
+    const frame_io = @import("foreground_frame_io.zig");
+    const dispatcher = @import("../core/dispatcher.zig");
+    var control_fds: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &control_fds) != 0) return error.SocketPairFailed;
+    defer posix.close(control_fds[1]);
+    const pty_input = try posix.pipe();
+    defer posix.close(pty_input[0]);
+    defer posix.close(pty_input[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+    const blocking = core_blocking.fromTest();
+    var diagnostics = ProxyClientControl{
+        .blocking = blocking,
+        .control_fd = control_fds[0],
+        .control_reader = proxy_diagnostics.Reader.init(std.testing.allocator),
+        .ctrl_r_allowed = true,
+        .intercept_requested = true,
+    };
+    defer diagnostics.deinit();
+    try writePtyInput(blocking, pty_input[1], "\x1b[114;", &diagnostics);
+    try writePtyInput(blocking, pty_input[1], "5uabc", &diagnostics);
+    var frame = try frame_io.readFrame(.{ .blocking = blocking, .allocator = std.testing.allocator, .fd = control_fds[1] });
+    defer frame.deinit(std.testing.allocator);
+    var item = try protocol.decodePayload(protocol.pb.ClientDaemonItem, std.testing.allocator, frame.payload);
+    defer item.deinit(std.testing.allocator);
+    try std.testing.expectEqual(.retry_now, std.meta.activeTag(item.payload.?));
+    var forwarded: [256]u8 = undefined;
+    var count = try posix.read(pty_input[0], &forwarded);
+    try std.testing.expectEqualStrings("abc", forwarded[0..count]);
+    diagnostics.intercept_requested = false;
+    try writePtyInput(blocking, pty_input[1], "\x1b[114;5u", &diagnostics);
+    count = try posix.read(pty_input[0], &forwarded);
+    try std.testing.expectEqualStrings("\x1b[114;5u", forwarded[0..count]);
 }
 
 fn exitAfterTerm(blocking: core_blocking.Blocking, term: std.process.Child.Term, diagnostic_name: []const u8) !noreturn {

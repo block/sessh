@@ -1,5 +1,5 @@
 // Terminal primitives shared by session, diagnostics, and tty helpers: window
-// size, cursor state, terminal probing, local escape controls, and mode
+// size, cursor state, terminal probing, escape-help text, and mode
 // snapshots.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -172,17 +172,6 @@ pub const TerminalProbe = struct {
 var cached_probe: ?TerminalProbe = null;
 var cached_probe_fds: TerminalFds = .{ .input = -1, .output = -1 };
 
-pub const FilterEnd = enum {
-    disconnect,
-    help,
-    repaint,
-};
-
-pub const FilterResult = struct {
-    bytes: []const u8,
-    end: ?FilterEnd = null,
-};
-
 pub const escape_help_lines = [_][]const u8{
     "Supported escape sequences:",
     "~.  close session",
@@ -199,98 +188,26 @@ pub const escape_help_overlay_lines = [_][]const u8{
     "~~  send ~",
 };
 
-/// Local sessh escape sequences are filtered before terminal input reaches the
-/// remote PTY. These are ssh-style line-start escapes so input such as `~r`,
-/// which OpenSSH already owns, still reaches the remote side.
-pub const EscapeFilter = struct {
-    at_line_start: bool = true,
-    pending_tilde: bool = false,
+/// Reopened diagnostics descriptors may still read the visible terminal. Keep
+/// one input decoder for that terminal, and separate state for a different tty.
+pub fn sameInput(left: c.fd_t, right: c.fd_t) bool {
+    if (left == right) return true;
+    if (c.isatty(left) == 0 or c.isatty(right) == 0) return false;
+    const left_stat = posix.fstat(left) catch return false;
+    const right_stat = posix.fstat(right) catch return false;
+    return left_stat.dev == right_stat.dev and left_stat.ino == right_stat.ino;
+}
 
-    pub fn filter(self: *EscapeFilter, input: []const u8, out: []u8) FilterResult {
-        // SSH escape sequences only count at line start, and `~~` is the escape
-        // hatch for sending a literal tilde. Preserve that contract so sessh
-        // controls feel like OpenSSH controls rather than global hotkeys.
-        var written: usize = 0;
-        for (input) |byte| {
-            if (self.pending_tilde) {
-                self.pending_tilde = false;
-                if (byte == '.') return .{ .bytes = out[0..written], .end = .disconnect };
-                if (byte == 'p') return .{ .bytes = out[0..written], .end = .repaint };
-                if (byte == '?') return .{ .bytes = out[0..written], .end = .help };
-                if (byte == '~') {
-                    out[written] = '~';
-                    written += 1;
-                    self.at_line_start = false;
-                    continue;
-                }
-                out[written] = '~';
-                written += 1;
-                self.at_line_start = false;
-            }
-
-            if (self.at_line_start and byte == '~') {
-                self.pending_tilde = true;
-                continue;
-            }
-
-            out[written] = byte;
-            written += 1;
-            self.at_line_start = byte == '\n' or byte == '\r';
-        }
-
-        return .{ .bytes = out[0..written] };
-    }
-};
-
-test "EscapeFilter handles ssh line-start escapes" {
-    var filter = EscapeFilter{};
-    var out: [16]u8 = undefined;
-
-    var result = filter.filter("~.", &out);
-    try std.testing.expectEqualStrings("", result.bytes);
-    try std.testing.expectEqual(FilterEnd.disconnect, result.end.?);
-
-    filter = .{};
-    result = filter.filter("~p", &out);
-    try std.testing.expectEqualStrings("", result.bytes);
-    try std.testing.expectEqual(FilterEnd.repaint, result.end.?);
-
-    filter = .{};
-    result = filter.filter("~?", &out);
-    try std.testing.expectEqualStrings("", result.bytes);
-    try std.testing.expectEqual(FilterEnd.help, result.end.?);
-
-    filter = .{};
-    result = filter.filter("\r~?", &out);
-    try std.testing.expectEqualStrings("\r", result.bytes);
-    try std.testing.expectEqual(FilterEnd.help, result.end.?);
-
-    filter = .{};
-    result = filter.filter("~~hello", &out);
-    try std.testing.expectEqualStrings("~hello", result.bytes);
-    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
-
-    filter = .{};
-    result = filter.filter("x~?", &out);
-    try std.testing.expectEqualStrings("x~?", result.bytes);
-    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
-
-    filter = .{};
-    result = filter.filter("~r", &out);
-    try std.testing.expectEqualStrings("~r", result.bytes);
-    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
-
-    filter = .{ .at_line_start = false };
-    result = filter.filter("~.\n", &out);
-    try std.testing.expectEqualStrings("~.\n", result.bytes);
-    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
-
-    filter = .{};
-    result = filter.filter("echo ", &out);
-    try std.testing.expectEqualStrings("echo ", result.bytes);
-    result = filter.filter("~.\n", &out);
-    try std.testing.expectEqualStrings("~.\n", result.bytes);
-    try std.testing.expectEqual(@as(?FilterEnd, null), result.end);
+test "input identity recognizes duplicate tty descriptors and separates terminals" {
+    const posix_pty = @import("posix_pty.zig");
+    var first = try posix_pty.open();
+    defer first.close();
+    var second = try posix_pty.open();
+    defer second.close();
+    const duplicate = try posix.dup(first.slave_fd);
+    defer posix.close(duplicate);
+    try std.testing.expect(sameInput(first.slave_fd, duplicate));
+    try std.testing.expect(!sameInput(first.slave_fd, second.slave_fd));
 }
 
 /// Restores local tty mode even when the remote PTY leaves itself in raw/no-echo

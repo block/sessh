@@ -1,12 +1,11 @@
-// Local control parsing for proxy streams. It recognizes sessh escape controls
-// without corrupting the raw stream and keeps incomplete escape sequences in a
-// bounded scratch buffer.
+// Local control policy for proxy streams. Stream input and a dedicated terminal
+// diagnostics input have separate decoders: neither can complete the other's
+// reports, and diagnostics availability never makes raw SSH bytes into keys.
 const std = @import("std");
 
-const reconnect_control = @import("../reconnect/control.zig");
-const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 
-const filter_scratch_bytes = 16 * 1024;
+pub const filter_extra_bytes = terminal_input.filter_extra_bytes;
 
 pub const StreamControlAction = enum {
     none,
@@ -18,62 +17,44 @@ pub const StreamControlAction = enum {
 
 pub const StreamInputControl = struct {
     enabled: bool,
+    control_enabled: bool = false,
     escape_enabled: bool = false,
     status_visible: bool = false,
     reconnect_requested: bool = false,
     disconnect_requested: bool = false,
     help_requested: bool = false,
-    escape_filter: terminal.EscapeFilter = .{},
+    input_filter: terminal_input.Filter = .{},
+    control_filter: terminal_input.Filter = .{},
 
     pub fn filter(self: *StreamInputControl, bytes: []const u8, out: []u8) []const u8 {
-        // The proxy byte stream remains raw unless diagnostics UI is visible.
-        // In that window, strip local controls such as Ctrl-R/~? while passing
-        // every other byte through unchanged.
-        var input = bytes;
-        var scratch: [filter_scratch_bytes]u8 = undefined;
-        if (self.escape_enabled) {
-            const result = self.escape_filter.filter(bytes, &scratch);
-            if (result.end) |end| switch (end) {
-                .disconnect => self.disconnect_requested = true,
-                .help => self.help_requested = true,
-                .repaint => {},
-            };
-            input = result.bytes;
+        if (!self.enabled and !self.escape_enabled) {
+            @memcpy(out[0..bytes.len], bytes);
+            return out[0..bytes.len];
         }
-
-        if (!self.enabled or !self.status_visible) {
-            @memcpy(out[0..input.len], input);
-            return out[0..input.len];
-        }
-        var written: usize = 0;
-        for (input) |byte| {
-            if (byte == reconnect_control.ctrl_r) {
-                self.reconnect_requested = true;
-                continue;
-            }
-            out[written] = byte;
-            written += 1;
-        }
-        return out[0..written];
+        // The shared parser owns control recognition; this layer only selects
+        // when reconnect controls are local and records the resulting actions.
+        const result = self.input_filter.filter(bytes, out, .{
+            .escapes = self.escape_enabled,
+            .reconnect = self.enabled and self.status_visible,
+        });
+        self.recordActions(result);
+        return result.bytes;
     }
 
     pub fn observeControlOnly(self: *StreamInputControl, bytes: []const u8) void {
-        var input = bytes;
-        var scratch: [filter_scratch_bytes]u8 = undefined;
-        if (self.escape_enabled) {
-            const result = self.escape_filter.filter(bytes, &scratch);
-            if (result.end) |end| switch (end) {
-                .disconnect => self.disconnect_requested = true,
-                .help => self.help_requested = true,
-                .repaint => {},
-            };
-            input = result.bytes;
-        }
+        self.recordActions(self.control_filter.observe(bytes, .{
+            .escapes = self.escape_enabled,
+            .reconnect = (self.enabled or self.control_enabled) and self.status_visible,
+        }));
+    }
 
-        if (!self.enabled or !self.status_visible) return;
-        for (input) |byte| {
-            if (byte == reconnect_control.ctrl_r) self.reconnect_requested = true;
-        }
+    fn recordActions(self: *StreamInputControl, result: terminal_input.FilterResult) void {
+        if (result.reconnect_requested) self.reconnect_requested = true;
+        if (result.end) |end| switch (end) {
+            .disconnect => self.disconnect_requested = true,
+            .help => self.help_requested = true,
+            .repaint => {},
+        };
     }
 
     pub fn consumeAction(self: *StreamInputControl) StreamControlAction {
@@ -109,6 +90,57 @@ test "stream input control intercepts only reconnect UI controls" {
     control.status_visible = false;
     try std.testing.expectEqualStrings("\x12", control.filter("\x12", &out));
     try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+}
+
+test "stream controls consume enhanced reconnect keys across every split" {
+    for ([_][]const u8{ "\x1b[114;5u", "\x1b[114;5:1u", "\x1b[114;5:2u", "\x1b[114:82:114;69u", "\x1b[27;5;114~" }) |key| {
+        for (1..key.len) |split| {
+            var control = StreamInputControl{ .enabled = true, .status_visible = true };
+            var out: [256]u8 = undefined;
+            try std.testing.expectEqualStrings("", control.filter(key[0..split], &out));
+            try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+            try std.testing.expectEqualStrings("", control.filter(key[split..], &out));
+            try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
+        }
+    }
+}
+
+test "stream controls preserve enhanced keys outside reconnect UI" {
+    var control = StreamInputControl{ .enabled = true };
+    var out: [256]u8 = undefined;
+    const key = "\x1b[114;5u";
+    try std.testing.expectEqualStrings(key, control.filter(key, &out));
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+}
+
+test "stream control-only input recognizes split enhanced keys" {
+    var control = StreamInputControl{ .enabled = true, .status_visible = true };
+    control.observeControlOnly("\x1b[114;");
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+    control.observeControlOnly("5u");
+    try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
+}
+
+test "stream data cannot complete a partial diagnostics key" {
+    var control = StreamInputControl{ .enabled = true, .status_visible = true };
+    var out: [256]u8 = undefined;
+    control.observeControlOnly("\x1b[114;");
+    try std.testing.expectEqualStrings("5u", control.filter("5u", &out));
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+    control.observeControlOnly("5u");
+    try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
+}
+
+test "diagnostics controls never filter raw SSH traffic" {
+    var control = StreamInputControl{ .enabled = false, .control_enabled = true, .status_visible = true };
+    var out: [256]u8 = undefined;
+    const raw = "\x00\x12\x1b[114;5u\xff~.";
+    control.observeControlOnly("\x1b[114;");
+    try std.testing.expectEqualStrings(raw, control.filter(raw, &out));
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+    control.observeControlOnly("5u");
+    try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
+    try std.testing.expectEqualStrings(raw, control.filter(raw, &out));
 }
 
 test "stream control-only input never forwards bytes" {

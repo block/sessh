@@ -1,46 +1,21 @@
-// Translates local terminal input into the coordinate space expected by the
-// remote PTY. Plain bytes pass through; structured escape reports are buffered
-// until complete so they can be rewritten safely.
+// Adapts decoded input reports to the remote PTY: mouse coordinates follow the
+// inner viewport, and xterm keys become Kitty reports when the remote program
+// requests that encoding. Partial reports are held until safe to rewrite.
 const std = @import("std");
 
 const fixed_buffer = @import("../core/fixed_buffer.zig");
 const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 
 const TerminalModes = terminal.TerminalModes;
 const WindowSize = terminal.WindowSize;
 
-pub const PendingInput = fixed_buffer.FixedBuffer(128);
+pub const PendingInput = fixed_buffer.FixedBuffer(terminal_input.max_report_bytes);
 
 pub const ModeState = struct {
     origin: ?terminal.Position = null,
     terminal_modes: TerminalModes = .{},
     terminal_modes_initialized: bool = false,
-};
-
-const SgrMouseReport = struct {
-    button: u32,
-    col: u32,
-    row: u32,
-    suffix: u8,
-    end: usize,
-};
-
-const SgrMouseParse = union(enum) {
-    not_mouse,
-    incomplete,
-    complete: SgrMouseReport,
-};
-
-const XtermModifiedKey = struct {
-    modifier: u32,
-    key_code: u32,
-    end: usize,
-};
-
-const XtermModifiedKeyParse = union(enum) {
-    not_modified,
-    incomplete,
-    complete: XtermModifiedKey,
 };
 
 pub const TranslateOptions = struct {
@@ -89,46 +64,39 @@ pub fn translate(
             continue;
         }
 
-        if (mode.terminal_modes_initialized) {
-            switch (parseSgrMouseReport(input.items, index)) {
-                .complete => |report| {
-                    if (sgrMouseActive(mode)) {
+        switch (terminal_input.parseReport(input.items, index)) {
+            .complete => |report| {
+                switch (report.event) {
+                    .mouse => |mouse| if (sgrMouseActive(mode)) {
                         try appendTranslatedSgrMouseReport(.{
                             .allocator = allocator,
                             .mode = mode,
                             .session_size = session_size,
-                            .report = report,
+                            .report = mouse,
                             .out = out,
                         });
-                    }
-                    index = report.end;
-                    continue;
-                },
-                .incomplete => {
-                    if (sgrMouseActive(mode)) {
-                        try savePendingInput(.{
-                            .allocator = allocator,
-                            .pending_input = pending,
-                            .pending_bytes = input.items[index..],
-                            .out = out,
-                        });
-                        return;
-                    }
-                },
-                .not_mouse => {},
-            }
-        }
-
-        switch (parseFocusReport(input.items, index)) {
-            .complete => |report| {
-                if (focusReportingActive(mode)) {
-                    try out.appendSlice(allocator, input.items[index..report.end]);
+                    },
+                    .focus => if (focusReportingActive(mode)) {
+                        try out.appendSlice(allocator, input.items[index..report.end]);
+                    },
+                    .key => |key| {
+                        if (kittyKeyboardActive(mode) and key.encoding == .xterm) {
+                            try appendKittyKeyboardKey(allocator, key, out);
+                        } else {
+                            try out.appendSlice(allocator, input.items[index..report.end]);
+                        }
+                    },
+                    .other => try out.appendSlice(allocator, input.items[index..report.end]),
                 }
                 index = report.end;
                 continue;
             },
             .incomplete => {
-                if (focusReportingActive(mode)) {
+                // A bare Escape remains immediate unless a mouse/focus report
+                // could follow. Enhanced keyboard translation starts at CSI.
+                const hold = sgrMouseActive(mode) or focusReportingActive(mode) or
+                    (kittyKeyboardActive(mode) and input.items.len - index >= 2);
+                if (hold) {
                     try savePendingInput(.{
                         .allocator = allocator,
                         .pending_input = pending,
@@ -138,27 +106,7 @@ pub fn translate(
                     return;
                 }
             },
-            .not_focus => {},
-        }
-
-        if (kittyKeyboardActive(mode)) {
-            switch (parseXtermModifiedKey(input.items, index)) {
-                .complete => |key| {
-                    try appendKittyKeyboardKey(allocator, key, out);
-                    index = key.end;
-                    continue;
-                },
-                .incomplete => {
-                    try savePendingInput(.{
-                        .allocator = allocator,
-                        .pending_input = pending,
-                        .pending_bytes = input.items[index..],
-                        .out = out,
-                    });
-                    return;
-                },
-                .not_modified => {},
-            }
+            .not_report => {},
         }
 
         try out.append(allocator, input.items[index]);
@@ -203,137 +151,21 @@ fn focusReportingActive(mode: ModeState) bool {
         (mode.terminal_modes.mode_flags & TerminalModes.focus_reporting) != 0;
 }
 
-const FocusReport = struct {
-    end: usize,
-};
-
-const FocusReportParse = union(enum) {
-    not_focus,
-    incomplete,
-    complete: FocusReport,
-};
-
-fn parseFocusReport(input: []const u8, start: usize) FocusReportParse {
-    const prefix = "\x1b[";
-    if (input.len - start < prefix.len) {
-        const available = input[start..];
-        if (available.len >= 1 and std.mem.eql(u8, available, prefix[0..available.len])) return .incomplete;
-        return .not_focus;
-    }
-    if (!std.mem.eql(u8, input[start .. start + prefix.len], prefix)) return .not_focus;
-    if (input.len - start == prefix.len) return .incomplete;
-    const final = input[start + prefix.len];
-    if (final != 'I' and final != 'O') return .not_focus;
-    return .{ .complete = .{ .end = start + prefix.len + 1 } };
-}
-
-fn parseXtermModifiedKey(input: []const u8, start: usize) XtermModifiedKeyParse {
-    // Some terminals encode modified special keys as xterm CSI sequences:
-    // `ESC [ 27 ; modifier ; key_code ~`. When the remote app enabled kitty's
-    // keyboard protocol, sessh translates this to kitty's `CSI key;modifier u`
-    // form so the app sees the protocol it requested from the inner terminal.
-    const prefix = "\x1b[27;";
-    if (input.len - start < prefix.len) {
-        const available = input[start..];
-        if (available.len >= 2 and std.mem.eql(u8, available, prefix[0..available.len])) return .incomplete;
-        return .not_modified;
-    }
-    if (!std.mem.eql(u8, input[start .. start + prefix.len], prefix)) return .not_modified;
-
-    var index = start + prefix.len;
-    const modifier = parseCsiNumber(input, &index) orelse return if (index >= input.len) .incomplete else .not_modified;
-    if (index >= input.len) return .incomplete;
-    if (input[index] != ';') return .not_modified;
-    index += 1;
-
-    const key_code = parseCsiNumber(input, &index) orelse return if (index >= input.len) .incomplete else .not_modified;
-    if (index >= input.len) return .incomplete;
-    if (input[index] != '~') return .not_modified;
-
-    return .{ .complete = .{
-        .modifier = modifier,
-        .key_code = key_code,
-        .end = index + 1,
-    } };
-}
-
-fn parseCsiNumber(input: []const u8, index: *usize) ?u32 {
-    var value: u32 = 0;
-    var digits: usize = 0;
-    while (index.* < input.len) : (index.* += 1) {
-        const byte = input[index.*];
-        if (byte < '0' or byte > '9') break;
-        if (value > 1_000_000) return null;
-        value = value * 10 + @as(u32, byte - '0');
-        digits += 1;
-    }
-    if (digits == 0) return null;
-    return value;
-}
-
 fn appendKittyKeyboardKey(
     allocator: std.mem.Allocator,
-    key: XtermModifiedKey,
+    key: terminal_input.KeyReport,
     out: *std.ArrayList(u8),
 ) !void {
     var buf: [32]u8 = undefined;
-    const encoded = try std.fmt.bufPrint(&buf, "\x1b[{};{}u", .{ key.key_code, key.modifier });
+    const encoded = try std.fmt.bufPrint(&buf, "\x1b[{};{}u", .{ key.codepoint, key.modifiers });
     try out.appendSlice(allocator, encoded);
-}
-
-fn parseSgrMouseReport(input: []const u8, start: usize) SgrMouseParse {
-    // SGR mouse mode is the modern xterm pointer-event format:
-    // `ESC [ < button ; col ; row M/m`. sessh parses it because the visible
-    // terminal and inner PTY can have different viewport origins, so 1-based
-    // outer coordinates may need translation before forwarding.
-    if (input[start] != 0x1b) return .not_mouse;
-    if (start + 1 >= input.len) return .incomplete;
-    if (input[start + 1] != '[') return .not_mouse;
-    if (start + 2 >= input.len) return .incomplete;
-    if (input[start + 2] != '<') return .not_mouse;
-    var index = start + 3;
-
-    const button = parseSgrMouseNumber(input, &index) orelse return if (index >= input.len) .incomplete else .not_mouse;
-    if (index >= input.len) return .incomplete;
-    if (input[index] != ';') return .not_mouse;
-    index += 1;
-    const col = parseSgrMouseNumber(input, &index) orelse return if (index >= input.len) .incomplete else .not_mouse;
-    if (index >= input.len) return .incomplete;
-    if (input[index] != ';') return .not_mouse;
-    index += 1;
-    const row = parseSgrMouseNumber(input, &index) orelse return if (index >= input.len) .incomplete else .not_mouse;
-    if (index >= input.len) return .incomplete;
-    const suffix = input[index];
-    if (suffix != 'M' and suffix != 'm') return .not_mouse;
-
-    return .{ .complete = .{
-        .button = button,
-        .col = col,
-        .row = row,
-        .suffix = suffix,
-        .end = index + 1,
-    } };
-}
-
-fn parseSgrMouseNumber(input: []const u8, index: *usize) ?u32 {
-    var value: u32 = 0;
-    var digits: usize = 0;
-    while (index.* < input.len) : (index.* += 1) {
-        const byte = input[index.*];
-        if (byte < '0' or byte > '9') break;
-        if (value > 1_000_000) return null;
-        value = value * 10 + @as(u32, byte - '0');
-        digits += 1;
-    }
-    if (digits == 0) return null;
-    return value;
 }
 
 const TranslatedSgrMouseReportOptions = struct {
     allocator: std.mem.Allocator,
     mode: ModeState,
     session_size: WindowSize,
-    report: SgrMouseReport,
+    report: terminal_input.MouseReport,
     out: *std.ArrayList(u8),
 };
 
@@ -598,4 +430,42 @@ test "bare escape is not held by kitty keyboard translation" {
     });
     try std.testing.expectEqualStrings("\x1b", out.items);
     try std.testing.expect(pending.isEmpty());
+}
+
+test "shared input reports translate consistently across read boundaries" {
+    const cases = [_]struct { input: []const u8, output: []const u8 }{
+        .{ .input = "\x1b[<0;12;5M", .output = "\x1b[<0;12;1M" },
+        .{ .input = "\x1b[I", .output = "\x1b[I" },
+        .{ .input = "\x1b[27;5;114~", .output = "\x1b[114;5u" },
+        .{ .input = "\x1b[114;5:3u", .output = "\x1b[114;5:3u" },
+        .{ .input = "\x1b[A", .output = "\x1b[A" },
+    };
+    const mode = ModeState{
+        .origin = terminal.top_left_position.withRow(4),
+        .terminal_modes = .{
+            .mouse_tracking = .normal,
+            .mouse_sgr = true,
+            .kitty_keyboard_flags = 7,
+            .mode_flags = TerminalModes.focus_reporting,
+        },
+        .terminal_modes_initialized = true,
+    };
+    for (cases) |case| {
+        for (1..case.input.len) |split| {
+            var pending = PendingInput{};
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(std.testing.allocator);
+            for ([_][]const u8{ case.input[0..split], case.input[split..] }) |bytes| {
+                try translate(std.testing.allocator, .{
+                    .pending = &pending,
+                    .mode = mode,
+                    .session_size = .{ .rows = 24, .cols = 80 },
+                    .bytes = bytes,
+                    .out = &out,
+                });
+            }
+            try std.testing.expectEqualStrings(case.output, out.items);
+            try std.testing.expect(pending.isEmpty());
+        }
+    }
 }

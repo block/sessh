@@ -97,6 +97,85 @@ def test_ssh_retry_elapsed_with_input_waits_before_switch(tmp):
         raise AssertionError("timer reconnect did not force ssh BatchMode=yes")
 
 
+def test_ssh_enhanced_ctrl_r_retries_immediately(tmp):
+    run_enhanced_ctrl_r_reconnect(tmp, ready_first=False)
+
+
+def test_ssh_enhanced_ctrl_r_switches_ready_connection(tmp):
+    run_enhanced_ctrl_r_reconnect(tmp, ready_first=True)
+
+
+def test_ssh_partial_key_is_discarded_across_reconnect_switch(tmp):
+    run_enhanced_ctrl_r_reconnect(tmp, ready_first=True, finish_after_switch=True)
+
+
+def run_enhanced_ctrl_r_reconnect(tmp, *, ready_first, finish_after_switch=False):
+    env = isolated_env(tmp)
+    fake_bin = tmp / "fake-ssh-bin"
+    remote_shell = tmp / "remote-shell"
+    marker = b"ENHANCED_RECONNECT_READY"
+    # Model a terminal with inherited enhanced keyboard reporting, which sessh
+    # restores during reconnect. The PTY driver sends Ghostty's encoded Ctrl-R.
+    remote_shell.write_text(
+        "#!/bin/sh\nprintf '\\033[>7uENHANCED_RECONNECT_READY\\n'\n"
+        "while IFS= read -r line; do printf 'REMOTE:%s\\n' \"$line\"; done\n"
+    )
+    remote_shell.chmod(0o700)
+    write_fake_ssh(fake_bin / "ssh")
+    env["PATH"] = f"{fake_bin}{os.pathsep}/usr/bin:/bin:/usr/sbin:/sbin"
+    env["SESSH_FAKE_SSH_LOG"] = str(tmp / "fake-ssh.log")
+    env["SHELL"] = str(remote_shell)
+
+    argv = sessh_argv(["test-host"])
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(ROOT)
+        os.execvpe(argv[0], argv, env)
+
+    output = b""
+    waited = False
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        output = read_pty_until(fd, output, b"\x1b[?u", timeout=10.0)
+        os.write(fd, b"\x1b[?7u")
+        output = read_pty_until(fd, output, marker, timeout=10.0)
+        sever_session_clients(env, 30.0)
+        output = read_pty_until(fd, output, b"Retry connecting 10sec", timeout=10.0)
+        if ready_first:
+            os.write(fd, b"during-disconnect")
+            output = read_pty_until(fd, output, b"Connection ready. Switch 10sec", timeout=15.0)
+        if finish_after_switch:
+            # Leave a report incomplete while the switch countdown expires.
+            # Its suffix belongs to the discarded reconnect input, even after
+            # normal session input resumes on the same terminal.
+            os.write(fd, b"\x1b[114;")
+            output = read_pty_until_count(fd, output, marker, 2, timeout=15.0)
+            os.write(fd, b"5u")
+        else:
+            os.write(fd, b"\x1b[114;5u")
+            # A successful Ctrl-R bypasses either ten-second countdown. Require
+            # a second marker so the initial screen cannot satisfy this check.
+            output = read_pty_until_count(fd, output, marker, 2, timeout=5.0)
+        os.write(fd, b"after-enhanced-reconnect\r")
+        output = read_pty_until(fd, output, b"REMOTE:after-enhanced-reconnect", timeout=5.0)
+        os.write(fd, b"\r~.")
+        returncode, output = wait_for_pty_child(pid, fd, output, timeout=10.0, context="enhanced Ctrl-R client")
+        waited = True
+        if returncode != 0 or b"REMOTE:during-disconnect" in output:
+            raise AssertionError(output)
+    finally:
+        if not waited:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        os.close(fd)
+
+
 def test_ssh_retry_elapsed_without_input_switches_automatically(tmp):
     env = isolated_env(tmp)
     fake_bin = tmp / "fake-ssh-bin"

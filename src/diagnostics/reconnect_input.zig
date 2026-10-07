@@ -9,8 +9,8 @@ const core_blocking = @import("../core/blocking.zig");
 const core_fds = @import("../core/fds.zig");
 const dispatch_io = @import("../core/dispatch_io.zig");
 const dispatcher = @import("../core/dispatcher.zig");
-const reconnect_control = @import("../reconnect/control.zig");
 const terminal = @import("../tty/terminal.zig");
+const terminal_input = @import("../tty/input.zig");
 
 const disconnected_input_flash_ms = 35;
 
@@ -23,7 +23,7 @@ pub const Decision = enum {
 pub const State = struct {
     reconnect_acknowledged: bool = false,
     input_during_disconnect: bool = false,
-    escape_filter: terminal.EscapeFilter = .{},
+    input_filter: terminal_input.Filter = .{},
     disconnected_input_flash_until_ms: u64 = 0,
 
     pub fn hasReconnectAcknowledgement(self: *const State) bool {
@@ -205,25 +205,22 @@ const PollWait = struct {
     }
 
     fn readInput(self: *PollWait) !Decision {
-        var filtered: [512]u8 = undefined;
         if (self.input_source.eof()) return .client_hangup;
         if (!self.input_source.available()) return .wait_elapsed;
         const bytes = self.input_source.readBytes();
 
-        switch (reconnect_control.scanInput(bytes)) {
-            .reconnect_now => {
-                self.state.reconnect_acknowledged = true;
-                return .reconnect_now;
-            },
-            .none => {},
-        }
-        const result = self.state.escape_filter.filter(bytes, &filtered);
+        const input_filter = self.options.input_filter orelse &self.state.input_filter;
+        const result = input_filter.observe(bytes, .{ .reconnect = true });
         if (result.end) |end| switch (end) {
             .disconnect => return .client_hangup,
             .help => {},
             .repaint => {},
         };
-        if (bytes.len > 0) {
+        if (result.reconnect_requested) {
+            self.state.reconnect_acknowledged = true;
+            return .reconnect_now;
+        }
+        if (result.discarded_input) {
             self.state.input_during_disconnect = true;
             try self.state.alertDisconnectedInput(self.blocking, self.options.terminal_fds.output, self.options.now_ms);
         }
@@ -237,6 +234,7 @@ pub const PollOptions = struct {
     timeout_ms: i32,
     overlay_presentation: bool,
     now_ms: u64,
+    input_filter: ?*terminal_input.Filter = null,
 };
 
 fn drainDiagnosticNotifierSource(source: dispatcher.ByteSource) void {
@@ -261,7 +259,7 @@ test "reconnect input returns reconnect_now for ctrl-r" {
     defer posix.close(output[0]);
     defer posix.close(output[1]);
 
-    try core_blocking.fromTest().writeAll(input[1], &.{reconnect_control.ctrl_r});
+    try core_blocking.fromTest().writeAll(input[1], &.{terminal_input.ctrl_r});
     try dispatcher.initGlobal(std.testing.allocator);
     defer dispatcher.deinitGlobal();
 
@@ -314,4 +312,36 @@ test "reconnect input records ordinary input during disconnect" {
     var buf: [8]u8 = undefined;
     const n = try posix.read(output[0], &buf);
     try std.testing.expectEqualStrings("\x07", buf[0..n]);
+}
+
+test "reconnect polling shares split-key parsing and disconnect precedence" {
+    const cases = [_]struct { first: []const u8, last: []const u8, decision: Decision }{
+        .{ .first = "\x1b[114;", .last = "5u", .decision = .reconnect_now },
+        .{ .first = "\x1b[27;5;", .last = "114~", .decision = .reconnect_now },
+        .{ .first = "\x1b[114;", .last = "5u~.", .decision = .client_hangup },
+    };
+    for (cases) |case| {
+        const input = try posix.pipe();
+        defer posix.close(input[0]);
+        defer posix.close(input[1]);
+        const output = try posix.pipe();
+        defer posix.close(output[0]);
+        defer posix.close(output[1]);
+        try dispatcher.initGlobal(std.testing.allocator);
+        defer dispatcher.deinitGlobal();
+        var state = State{};
+        const options = PollOptions{
+            .terminal_fds = .{ .input = input[0], .output = output[1] },
+            .diagnostic_notify_read_fd = -1,
+            .timeout_ms = 0,
+            .overlay_presentation = false,
+            .now_ms = 1_000,
+        };
+        try core_blocking.fromTest().writeAll(input[1], case.first);
+        try std.testing.expectEqual(Decision.wait_elapsed, try state.poll(core_blocking.fromTest(), options));
+        try std.testing.expect(!state.input_during_disconnect);
+        try core_blocking.fromTest().writeAll(input[1], case.last);
+        try std.testing.expectEqual(case.decision, try state.poll(core_blocking.fromTest(), options));
+        try std.testing.expect(!state.input_during_disconnect);
+    }
 }

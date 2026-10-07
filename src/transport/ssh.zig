@@ -447,6 +447,7 @@ fn reconnectRemoteSessionClient(ctx: RemoteClientContext) !void {
             }),
             .terminal_fds = diagnostics_terminal_fds,
             .line_fd = diagnostics_line_fd,
+            .input_filter = ctx.session.reconnectInputFilter(diagnostics_terminal_fds.input),
         },
     );
     var reconnect_ui_active = true;
@@ -528,8 +529,14 @@ fn reconnectRemoteSessionClient(ctx: RemoteClientContext) !void {
             },
             replacement_acquire,
             ctx.session,
-            reconnect_ui.cancellationFlag(),
+            &reconnect_ui,
         ) catch |err| switch (err) {
+            error.ReconnectCancelled => {
+                finishReconnectUi(&reconnect_ui, &reconnect_ui_active);
+                replacement.close();
+                try finishHungUpSshSession(ctx.blocking, ctx.session);
+                return process_exit.request(0);
+            },
             error.RemoteDaemonDied => {
                 finishReconnectUi(&reconnect_ui, &reconnect_ui_active);
                 try finishRemoteDaemonDiedSshSession(ctx.blocking, &replacement, ctx.session);

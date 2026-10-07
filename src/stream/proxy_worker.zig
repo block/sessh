@@ -459,7 +459,9 @@ const StreamActiveClient = struct {
         }
         if (self.reconnect_input_source.isInitialized() and self.options.control_input != null) {
             if (self.options.control_input) |control| {
-                if (reconnectInputPollEnabled(control)) {
+                // Observe dedicated terminal input even while connected so a
+                // partial report cannot acquire reconnect meaning after loss.
+                if (control.enabled or control.control_enabled or control.escape_enabled) {
                     try task.requireSource(self.reconnect_input_source);
                 }
             }
@@ -699,7 +701,7 @@ fn drainStreamSourceFromDispatcher(
 
 fn appendStreamSourceBytes(state: *StreamState, source: StreamSource, bytes: []const u8) !void {
     if (source.input_control) |control| {
-        var filtered: [max_chunk_bytes]u8 = undefined;
+        var filtered: [max_chunk_bytes + stream_input_control.filter_extra_bytes]u8 = undefined;
         const filtered_bytes = control.filter(bytes, &filtered);
         try state.appendOutbound(filtered_bytes);
     } else {
@@ -920,7 +922,8 @@ pub fn runLocalStream(
     });
     defer state.deinit();
     var input_control = StreamInputControl{
-        .enabled = options.intercept_ctrl_r or options.reconnect_input_fd >= 0,
+        .enabled = options.intercept_ctrl_r,
+        .control_enabled = options.reconnect_input_fd >= 0,
         .escape_enabled = options.intercept_escape,
     };
     const ctrl_r_status_enabled = options.ctrl_r_status_enabled orelse (options.intercept_ctrl_r or options.reconnect_input_fd >= 0);
@@ -1633,7 +1636,7 @@ const ReconnectInputDispatcherPoll = struct {
 };
 
 fn reconnectInputPollEnabled(input_control: *const StreamInputControl) bool {
-    return (input_control.enabled or input_control.escape_enabled) and input_control.status_visible;
+    return (input_control.enabled or input_control.control_enabled or input_control.escape_enabled) and input_control.status_visible;
 }
 
 fn readReconnectInputSource(
@@ -1647,7 +1650,7 @@ fn readReconnectInputSource(
         return input_control.consumeAction();
     }
     if (!source.available()) return input_control.consumeAction();
-    var filtered: [max_chunk_bytes]u8 = undefined;
+    var filtered: [max_chunk_bytes + stream_input_control.filter_extra_bytes]u8 = undefined;
     const filtered_bytes = input_control.filter(source.readBytes(), &filtered);
     state.appendOutbound(filtered_bytes) catch {};
     return input_control.consumeAction();
@@ -1965,6 +1968,59 @@ test "disconnected proxy stream drains open source without eof" {
     try std.testing.expect(!state.source_eof);
     try std.testing.expect(!state.outbound.outbound_eof);
     try std.testing.expectEqualStrings("after", state.outbound.outbound.items);
+}
+
+test "disconnected raw proxy traffic stays opaque with a diagnostics key in progress" {
+    const source = try posix.pipe();
+    defer posix.close(source[0]);
+    defer posix.close(source[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+    var state = test_support.streamState();
+    defer state.deinit();
+    var control = StreamInputControl{ .enabled = false, .control_enabled = true, .status_visible = true };
+    control.observeControlOnly("\x1b[114;");
+    const raw = "5u\x00\x12\x1b[114;5u\xff";
+    try core_blocking.fromTest().writeAll(source[1], raw);
+    try std.testing.expect(!try disconnectedSourceClosed(core_blocking.fromTest(), &state, source[0], &control));
+    try std.testing.expectEqualStrings(raw, state.outbound.outbound.items);
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+    control.observeControlOnly("5u");
+    try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
+}
+
+test "connected proxy observes diagnostics framing before reconnect UI becomes active" {
+    const diagnostics = try posix.pipe();
+    defer posix.close(diagnostics[0]);
+    defer posix.close(diagnostics[1]);
+    const transport_in = try posix.pipe();
+    defer posix.close(transport_in[0]);
+    defer posix.close(transport_in[1]);
+    const transport_out = try posix.pipe();
+    defer posix.close(transport_out[0]);
+    defer posix.close(transport_out[1]);
+    try dispatcher.initGlobal(std.testing.allocator);
+    defer dispatcher.deinitGlobal();
+    var state = test_support.streamState();
+    defer state.deinit();
+    var control = StreamInputControl{ .enabled = false, .control_enabled = true };
+    var client = try StreamActiveClient.init(&state, .{ .read = transport_in[0], .write = transport_out[1] }, .{
+        .blocking = core_blocking.fromTest(),
+        .reconnect_input_fd = diagnostics[0],
+        .control_input = &control,
+    });
+    defer client.deinit();
+    try core_blocking.fromTest().writeAll(diagnostics[1], "\x1b[114;");
+    _ = try client.step(1000);
+    try std.testing.expect(control.control_filter.decoder.inReport());
+    control.status_visible = true;
+    try core_blocking.fromTest().writeAll(diagnostics[1], "5u");
+    _ = try client.step(1000);
+    try std.testing.expect(!control.control_filter.decoder.inReport());
+    try std.testing.expectEqual(StreamControlAction.none, control.consumeAction());
+    try core_blocking.fromTest().writeAll(diagnostics[1], "\x1b[114;5u");
+    _ = try client.step(1000);
+    try std.testing.expectEqual(StreamControlAction.reconnect, control.consumeAction());
 }
 
 test "proxy stream treats fd eof as transport closed" {
