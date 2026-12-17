@@ -14,12 +14,13 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
 
       - name: Install Node 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5.0.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Install system dependencies
         run: |
@@ -133,12 +134,13 @@ jobs:
 
       - name: Generate token for tap release
         id: generate_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v1.12.0
         with:
           app-id: ${{ secrets.BLOCK_HOMEBREW_TAP_APP_ID }}
           private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
           owner: block
           repositories: homebrew-tap
+          permission-actions: write
 
       - name: Trigger Homebrew formula bump
         env:
