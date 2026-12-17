@@ -17,9 +17,10 @@ jobs:
         uses: actions/checkout@v4.4.0
 
       - name: Install Node 24
-        uses: actions/setup-node@v4.4.0
+        uses: actions/setup-node@v5.0.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Install system dependencies
         run: |
@@ -139,6 +140,7 @@ jobs:
           private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
           owner: block
           repositories: homebrew-tap
+          permission-actions: write
 
       - name: Trigger Homebrew formula bump
         env:
